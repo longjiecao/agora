@@ -7,7 +7,9 @@ import type {
   CollabMode,
   DetectedHarness,
   HubEvent,
+  McpGatewaySnapshot,
   McpServerRecord,
+  McpToolSchema,
   MergeOutcome,
   MergePrecheck,
   MeshInfoPayload,
@@ -20,6 +22,7 @@ import type {
   SkillCompareResult,
   SkillDiffItem,
   SkillRecord,
+  StatelessMcpTemplate,
   WorktreeDiff,
 } from "./types";
 
@@ -154,6 +157,27 @@ export const api = {
       roomId,
       nodeExclusive,
     }),
+  mcpGatewaySnapshot: () => invoke<McpGatewaySnapshot>("cmd_mcp_gateway_snapshot"),
+  mcpToggleExpose: (serverId: string, exposed: boolean) =>
+    invoke<string>("cmd_mcp_toggle_expose", { serverId, exposed }),
+  mcpProbeServer: (serverId: string) =>
+    invoke<McpToolSchema[]>("cmd_mcp_probe_server", { serverId }),
+  mcpProxyCall: (
+    targetNodeId: string,
+    serverId: string,
+    toolName: string,
+    argumentsObj: Record<string, unknown>,
+  ) =>
+    invoke<unknown>("cmd_mcp_proxy_call", {
+      targetNodeId,
+      serverId,
+      toolName,
+      arguments: argumentsObj,
+    }),
+  mcpImportTemplate: (
+    template: StatelessMcpTemplate,
+    envValues: Record<string, string>,
+  ) => invoke<string>("cmd_mcp_import_template", { template, envValues }),
   savePastedImage: (bytes: number[]) =>
     invoke<string>("cmd_save_pasted_image", { bytes }),
   subscribeEvents: (cb: (ev: HubEvent) => void): Promise<UnlistenFn> =>

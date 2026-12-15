@@ -14,6 +14,7 @@
 //! - Sequence-numbered `TaskEvent` deduplication & replay
 
 use crate::assets::{self, SkillManifestEntry};
+use crate::mcp_gateway::{McpGateway, RemoteMcpCatalogEntry, StatelessMcpTemplate};
 use crate::models::{now_ms, Agent, RemoteNodeProfile};
 use crate::proc::hidden_command;
 use crate::runner::AgentEvent;
@@ -183,6 +184,28 @@ pub enum MeshFrame {
         content: String,
         content_hash: String,
         scope: String,
+    },
+    /// P2: Peer reports its whitelisted local MCP tool catalog & secret-free stateless templates.
+    McpCatalogReport {
+        node_id: String,
+        node_name: String,
+        entries: Vec<RemoteMcpCatalogEntry>,
+        #[serde(default)]
+        templates: Vec<StatelessMcpTemplate>,
+    },
+    /// P2: Location-transparent remote MCP `tools/call` executed in-place on the owning machine.
+    McpToolCallRequest {
+        request_id: String,
+        server_id: String,
+        tool_name: String,
+        arguments: Value,
+        caller_node: String,
+    },
+    /// P2: Result of an in-place remote MCP `tools/call`.
+    McpToolCallResponse {
+        request_id: String,
+        result: Option<Value>,
+        error: Option<String>,
     },
 }
 
@@ -481,6 +504,7 @@ pub fn mesh_bind_addr() -> String {
 pub struct MeshRegistry {
     pub token: String,
     pub bind_addr: String,
+    pub mcp_gateway: Arc<McpGateway>,
     nodes: Mutex<HashMap<String, ConnectedNode>>,
     task_sinks: Mutex<HashMap<String, (mpsc::UnboundedSender<AgentEvent>, u64)>>,
     pairing_codes: Mutex<HashMap<String, i64>>,
@@ -488,6 +512,10 @@ pub struct MeshRegistry {
     /// Remote peer skill manifests keyed by `node_id` -> `(node_name, skills)`.
     remote_skills: Mutex<HashMap<String, (String, Vec<SkillManifestEntry>)>>,
     pending_skill_fetches: Mutex<HashMap<String, oneshot::Sender<Result<(String, String)>>>>,
+    /// P2: Remote peer MCP catalogs keyed by `node_id` -> `(node_name, entries, templates)`.
+    remote_mcp_catalogs:
+        Mutex<HashMap<String, (String, Vec<RemoteMcpCatalogEntry>, Vec<StatelessMcpTemplate>)>>,
+    pending_mcp_calls: Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>,
 }
 
 impl MeshRegistry {
@@ -495,13 +523,99 @@ impl MeshRegistry {
         Arc::new(Self {
             token: load_or_create_mesh_token(),
             bind_addr: mesh_bind_addr(),
+            mcp_gateway: McpGateway::new(),
             nodes: Mutex::new(HashMap::new()),
             task_sinks: Mutex::new(HashMap::new()),
             pairing_codes: Mutex::new(HashMap::new()),
             remote_diffs: Mutex::new(HashMap::new()),
             remote_skills: Mutex::new(HashMap::new()),
             pending_skill_fetches: Mutex::new(HashMap::new()),
+            remote_mcp_catalogs: Mutex::new(HashMap::new()),
+            pending_mcp_calls: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// P2: Return all connected remote peers' exposed MCP catalogs & stateless templates.
+    pub fn list_remote_mcp_catalogs(
+        &self,
+    ) -> Vec<(String, String, Vec<RemoteMcpCatalogEntry>, Vec<StatelessMcpTemplate>)> {
+        self.remote_mcp_catalogs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, (name, entries, tpls))| {
+                (id.clone(), name.clone(), entries.clone(), tpls.clone())
+            })
+            .collect()
+    }
+
+    /// P2: Broadcast this machine's whitelisted MCP catalog & secret-free templates to all peers.
+    pub fn broadcast_mcp_catalog(&self) {
+        let self_info = self.self_node_info();
+        let entries = self
+            .mcp_gateway
+            .build_exposed_catalog(&self_info.node_id, &self_info.node_name);
+        let templates = self.mcp_gateway.build_stateless_templates();
+        let frame = MeshFrame::McpCatalogReport {
+            node_id: self_info.node_id,
+            node_name: self_info.node_name,
+            entries,
+            templates,
+        };
+        let nodes = self.nodes.lock().unwrap();
+        for conn in nodes.values() {
+            let _ = conn.tx.send(frame.clone());
+        }
+    }
+
+    /// P2: Proxy an MCP `tools/call` to a remote peer for in-place execution.
+    pub async fn call_remote_mcp_tool(
+        &self,
+        node_id: &str,
+        server_id: &str,
+        tool_name: &str,
+        arguments: Value,
+    ) -> Result<Value> {
+        let req_id = uuid::Uuid::new_v4().to_string();
+        let caller_node = self.self_node_info().node_name;
+        let (tx, rx) = oneshot::channel();
+        self.pending_mcp_calls
+            .lock()
+            .unwrap()
+            .insert(req_id.clone(), tx);
+
+        let send_res = {
+            let nodes = self.nodes.lock().unwrap();
+            nodes.get(node_id).map(|conn| {
+                conn.tx.send(MeshFrame::McpToolCallRequest {
+                    request_id: req_id.clone(),
+                    server_id: server_id.to_string(),
+                    tool_name: tool_name.to_string(),
+                    arguments,
+                    caller_node,
+                })
+            })
+        };
+        match send_res {
+            None => {
+                self.pending_mcp_calls.lock().unwrap().remove(&req_id);
+                bail!("远端节点 {node_id} 当前未在线");
+            }
+            Some(Err(_)) => {
+                self.pending_mcp_calls.lock().unwrap().remove(&req_id);
+                bail!("发送远程 MCP 调用失败：连接已断开");
+            }
+            Some(Ok(())) => {}
+        }
+
+        match tokio::time::timeout(std::time::Duration::from_secs(35), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => bail!("远端节点取消了 MCP 工具调用"),
+            Err(_) => {
+                self.pending_mcp_calls.lock().unwrap().remove(&req_id);
+                bail!("远端节点执行 MCP 工具 '{server_id}:{tool_name}' 超时（35s）");
+            }
+        }
     }
 
     /// Return all remote peers' reported Skill manifests: `(node_id, node_name, skills)`.
@@ -694,6 +808,75 @@ impl MeshRegistry {
                         skills,
                     });
                     notify();
+                }
+                true
+            }
+            MeshFrame::McpCatalogReport {
+                node_id,
+                node_name,
+                entries,
+                templates,
+            } => {
+                let effective_id = if node_id.is_empty() {
+                    peer_node_id.to_string()
+                } else {
+                    node_id
+                };
+                let effective_name = if node_name.is_empty() {
+                    peer_node_name.to_string()
+                } else {
+                    node_name
+                };
+                self.remote_mcp_catalogs
+                    .lock()
+                    .unwrap()
+                    .insert(effective_id, (effective_name, entries, templates));
+                notify();
+                true
+            }
+            MeshFrame::McpToolCallRequest {
+                request_id,
+                server_id,
+                tool_name,
+                arguments,
+                caller_node,
+            } => {
+                let gw = Arc::clone(&self.mcp_gateway);
+                let reply_tx = out_tx.clone();
+                tokio::spawn(async move {
+                    info!(
+                        "executing remote MCP call from '{caller_node}' in-place: {server_id}:{tool_name}"
+                    );
+                    let resp = match gw
+                        .call_local_tool(&server_id, &tool_name, arguments, true)
+                        .await
+                    {
+                        Ok(val) => MeshFrame::McpToolCallResponse {
+                            request_id,
+                            result: Some(val),
+                            error: None,
+                        },
+                        Err(e) => MeshFrame::McpToolCallResponse {
+                            request_id,
+                            result: None,
+                            error: Some(e.to_string()),
+                        },
+                    };
+                    let _ = reply_tx.send(resp);
+                });
+                true
+            }
+            MeshFrame::McpToolCallResponse {
+                request_id,
+                result,
+                error,
+            } => {
+                if let Some(tx) = self.pending_mcp_calls.lock().unwrap().remove(&request_id) {
+                    if let Some(err) = error {
+                        let _ = tx.send(Err(anyhow!(err)));
+                    } else {
+                        let _ = tx.send(Ok(result.unwrap_or(Value::Null)));
+                    }
                 }
                 true
             }
@@ -917,11 +1100,19 @@ impl MeshRegistry {
                                 tx: out_tx.clone(),
                             },
                         );
-                        // Immediately report our local Skill manifest to the peer
+                        // Immediately report our local Skill manifest & exposed MCP catalog to the peer
                         let _ = out_tx.send(MeshFrame::SkillManifest {
                             node_id: self_info.node_id.clone(),
                             node_name: self_info.node_name.clone(),
                             skills: assets::build_local_skill_manifest(None, &self_info.node_name),
+                        });
+                        let _ = out_tx.send(MeshFrame::McpCatalogReport {
+                            node_id: self_info.node_id.clone(),
+                            node_name: self_info.node_name.clone(),
+                            entries: reg
+                                .mcp_gateway
+                                .build_exposed_catalog(&self_info.node_id, &self_info.node_name),
+                            templates: reg.mcp_gateway.build_stateless_templates(),
                         });
                         notify();
 
@@ -994,6 +1185,7 @@ impl MeshRegistry {
                         writer.abort();
                         reg.nodes.lock().unwrap().remove(&remote_id);
                         reg.remote_skills.lock().unwrap().remove(&remote_id);
+                        reg.remote_mcp_catalogs.lock().unwrap().remove(&remote_id);
                         notify();
                         return;
                     }
@@ -1131,12 +1323,20 @@ impl MeshRegistry {
                     .lock()
                     .unwrap()
                     .insert(node_id.clone(), ConnectedNode { info, tx: out_tx.clone() });
-                // Immediately send our local Skill manifest to the newly connected peer
+                // Immediately send our local Skill manifest & exposed MCP catalog to the newly connected peer
                 let local_self = reg.self_node_info();
                 let _ = out_tx.send(MeshFrame::SkillManifest {
-                    node_id: local_self.node_id,
+                    node_id: local_self.node_id.clone(),
                     node_name: local_self.node_name.clone(),
                     skills: assets::build_local_skill_manifest(None, &local_self.node_name),
+                });
+                let _ = out_tx.send(MeshFrame::McpCatalogReport {
+                    node_id: local_self.node_id.clone(),
+                    node_name: local_self.node_name.clone(),
+                    entries: reg
+                        .mcp_gateway
+                        .build_exposed_catalog(&local_self.node_id, &local_self.node_name),
+                    templates: reg.mcp_gateway.build_stateless_templates(),
                 });
                 info!("peer connected: {node_name} ({node_id}) from {peer}");
                 notify();
@@ -1222,6 +1422,7 @@ impl MeshRegistry {
                 write_task.abort();
                 reg.nodes.lock().unwrap().remove(&node_id);
                 reg.remote_skills.lock().unwrap().remove(&node_id);
+                reg.remote_mcp_catalogs.lock().unwrap().remove(&node_id);
                 info!("peer disconnected: {node_name} ({node_id})");
                 notify();
             });
@@ -1309,5 +1510,42 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].0, "mac-1");
         assert_eq!(listed[0].2[0].name, "rust-debug");
+    }
+
+    #[test]
+    fn mcp_catalog_frame_updates_registry_and_roundtrips() {
+        let reg = MeshRegistry::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let frame = MeshFrame::McpCatalogReport {
+            node_id: "office-pc".into(),
+            node_name: "Office-PC".into(),
+            entries: vec![RemoteMcpCatalogEntry {
+                node_id: "office-pc".into(),
+                node_name: "Office-PC".into(),
+                server_id: "corp-db".into(),
+                transport: "stdio".into(),
+                tools: vec![crate::mcp_gateway::McpToolSchema {
+                    server_id: "corp-db".into(),
+                    name: "query_orders".into(),
+                    description: "Query internal orders DB".into(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                }],
+                exposed: true,
+            }],
+            templates: vec![StatelessMcpTemplate {
+                server_id: "github".into(),
+                transport: "stdio".into(),
+                command: Some("npx".into()),
+                args: vec!["-y".into(), "@modelcontextprotocol/server-github".into()],
+                env_keys: vec!["GITHUB_PERSONAL_ACCESS_TOKEN".into()],
+            }],
+        };
+        let s = serde_json::to_string(&frame).unwrap();
+        let back: MeshFrame = serde_json::from_str(&s).unwrap();
+        assert!(reg.handle_skill_frame("office-pc", "Office-PC", back, &tx, &|| {}));
+        let catalogs = reg.list_remote_mcp_catalogs();
+        assert_eq!(catalogs.len(), 1);
+        assert_eq!(catalogs[0].2[0].server_id, "corp-db");
+        assert_eq!(catalogs[0].3[0].server_id, "github");
     }
 }

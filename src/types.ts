@@ -243,6 +243,50 @@ export interface SkillCompareResult {
   unified_diff: string;
 }
 
+export interface McpToolSchema {
+  server_id: string;
+  name: string;
+  description: string;
+  input_schema: Record<string, unknown>;
+}
+
+export interface LocalMcpServerStatus {
+  id: string;
+  transport: string;
+  exposed: boolean;
+  tools: McpToolSchema[];
+  last_error: string | null;
+}
+
+export interface RemoteMcpCatalogEntry {
+  node_id: string;
+  node_name: string;
+  server_id: string;
+  transport: string;
+  tools: McpToolSchema[];
+  exposed: boolean;
+}
+
+export interface StatelessMcpTemplate {
+  server_id: string;
+  transport: string;
+  command: string | null;
+  args: string[];
+  env_keys: string[];
+}
+
+export interface RemoteNodeMcpCatalog {
+  node_id: string;
+  node_name: string;
+  entries: RemoteMcpCatalogEntry[];
+  templates: StatelessMcpTemplate[];
+}
+
+export interface McpGatewaySnapshot {
+  local_servers: LocalMcpServerStatus[];
+  remote_nodes: RemoteNodeMcpCatalog[];
+}
+
 export type HubEvent =
   | { type: "room_updated"; room_id: string }
   | {

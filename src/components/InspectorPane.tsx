@@ -17,6 +17,7 @@ import { api } from "../api";
 import type {
   Agent,
   CheckpointInfo,
+  McpGatewaySnapshot,
   McpServerRecord,
   MergePrecheck,
   MeshInfoPayload,
@@ -118,6 +119,9 @@ export function InspectorPane({
   const [skillCompare, setSkillCompare] = useState<SkillCompareResult | null>(null);
   const [mergedSkillDraft, setMergedSkillDraft] = useState("");
   const [skillSyncHint, setSkillSyncHint] = useState<string | null>(null);
+  const [mcpGw, setMcpGw] = useState<McpGatewaySnapshot | null>(null);
+  const [mcpHint, setMcpHint] = useState<string | null>(null);
+  const [mcpCallOutput, setMcpCallOutput] = useState<string | null>(null);
 
   useEffect(() => {
     api.listRemoteNodeProfiles().then(setNodeProfiles).catch(() => {});
@@ -125,7 +129,8 @@ export function InspectorPane({
       .listCrossMachineSkillDiffs(room?.id ?? null)
       .then(setSkillDiffs)
       .catch(() => setSkillDiffs([]));
-  }, [meshInfo, room, skills]);
+    api.mcpGatewaySnapshot().then(setMcpGw).catch(() => {});
+  }, [meshInfo, room, skills, mcpServers]);
 
   useEffect(() => {
     if (!room) {
@@ -773,27 +778,161 @@ export function InspectorPane({
             <div className="flex items-center justify-between">
               <span className="font-semibold inline-flex items-center gap-1.5">
                 <Plug className="w-3.5 h-3.5 text-[var(--primary)]" />
-                本机 MCP 网关 ({mcpServers.length})
+                分布式 MCP 复用网关 ({mcpGw?.local_servers.length ?? mcpServers.length})
               </span>
               <button
-                onClick={onSyncAssets}
+                onClick={async () => {
+                  onSyncAssets();
+                  const snap = await api.mcpGatewaySnapshot();
+                  setMcpGw(snap);
+                }}
                 className="text-[var(--muted)] hover:text-[var(--fg)] inline-flex items-center gap-1"
               >
                 <RefreshCw className="w-3 h-3" /> 同步
               </button>
             </div>
+
+            {mcpHint && <div className="text-[#22c55e]">{mcpHint}</div>}
+
             <div className="space-y-1.5 text-[var(--muted)]">
-              {mcpServers.length === 0 ? (
-                <div>点击“同步”导入本机 mcp_config.json</div>
+              {(mcpGw?.local_servers.length ?? 0) === 0 ? (
+                <div>点击“同步”加载本机 mcp_config.json（一次托管，全 Agent 复用）</div>
               ) : (
-                mcpServers.map((m) => (
-                  <div key={m.id} className="flex items-center justify-between">
-                    <span className="truncate font-mono text-[var(--fg)]">{m.id}</span>
-                    <span className="text-[#22c55e] shrink-0">{m.transport}</span>
+                mcpGw!.local_servers.map((m) => (
+                  <div
+                    key={m.id}
+                    className="p-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="truncate font-mono text-[var(--fg)]">{m.id}</span>
+                      <span className="text-[10px] text-[var(--muted)] shrink-0">
+                        {m.transport} · {m.tools.length} 工具
+                      </span>
+                    </div>
+                    {m.last_error && (
+                      <div className="text-[10px] text-[#f87171] truncate">{m.last_error}</div>
+                    )}
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <button
+                        onClick={async () => {
+                          try {
+                            setMcpHint(`正在探测 ${m.id} 工具列表...`);
+                            const tools = await api.mcpProbeServer(m.id);
+                            setMcpHint(`${m.id} 探测成功：发现 ${tools.length} 个工具`);
+                            setMcpGw(await api.mcpGatewaySnapshot());
+                          } catch (e) {
+                            setMcpHint(`探测失败: ${String(e)}`);
+                          }
+                        }}
+                        className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--fg)]/30 text-[10px]"
+                      >
+                        探测工具
+                      </button>
+                      <button
+                        onClick={async () => {
+                          const msg = await api.mcpToggleExpose(m.id, !m.exposed);
+                          setMcpHint(msg);
+                          setMcpGw(await api.mcpGatewaySnapshot());
+                        }}
+                        className={`px-2 py-0.5 rounded text-[10px] border ${
+                          m.exposed
+                            ? "border-[#22c55e]/50 bg-[#22c55e]/15 text-[#22c55e]"
+                            : "border-[var(--border)] bg-[var(--card)] text-[var(--muted)]"
+                        }`}
+                      >
+                        {m.exposed ? "已允许跨机代理" : "仅本机复用"}
+                      </button>
+                    </div>
                   </div>
                 ))
               )}
             </div>
+
+            {/* P2: Cross-machine Remote MCP Catalog (Run-in-place + Proxy Call) */}
+            {(mcpGw?.remote_nodes.length ?? 0) > 0 && (
+              <div className="pt-2 border-t border-[var(--border)] space-y-1.5">
+                <div className="font-medium text-[var(--fg)]">
+                  远端节点 MCP 目录（原地运行 + 代理调用）
+                </div>
+                {mcpGw!.remote_nodes.map((rn) => (
+                  <div
+                    key={rn.node_id}
+                    className="p-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] space-y-1.5"
+                  >
+                    <div className="font-mono text-[11px] text-[var(--primary)]">
+                      {rn.node_name} ({rn.entries.length} 个已暴露服务)
+                    </div>
+                    {rn.entries.map((ent) => (
+                      <div key={ent.server_id} className="space-y-1 pl-1 border-l border-[var(--border)]">
+                        <div className="font-mono text-[var(--fg)]">
+                          {rn.node_name}:{ent.server_id} ({ent.tools.length} 工具)
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          {ent.tools.slice(0, 6).map((t) => (
+                            <button
+                              key={t.name}
+                              title={t.description || t.name}
+                              onClick={async () => {
+                                try {
+                                  setMcpCallOutput(`正在代理调用 ${rn.node_name}:${ent.server_id}/${t.name}...`);
+                                  const res = await api.mcpProxyCall(
+                                    rn.node_id,
+                                    ent.server_id,
+                                    t.name,
+                                    {},
+                                  );
+                                  setMcpCallOutput(JSON.stringify(res, null, 2));
+                                } catch (e) {
+                                  setMcpCallOutput(`代理调用失败: ${String(e)}`);
+                                }
+                              }}
+                              className="px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] font-mono text-[10px]"
+                            >
+                              {t.name}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                    {rn.templates.length > 0 && (
+                      <div className="pt-1 border-t border-[var(--border)]/60 space-y-1">
+                        <div className="text-[10px] text-[var(--muted)]">
+                          可复用无状态模板（密钥留本地）：
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          {rn.templates.map((tpl) => (
+                            <button
+                              key={tpl.server_id}
+                              onClick={async () => {
+                                const msg = await api.mcpImportTemplate(tpl, {});
+                                setMcpHint(msg);
+                                setMcpGw(await api.mcpGatewaySnapshot());
+                                onSyncAssets();
+                              }}
+                              className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] text-[10px]"
+                            >
+                              + 导入 {tpl.server_id}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {mcpCallOutput && (
+              <div className="p-2 rounded border border-[var(--border)] bg-[var(--bg)] space-y-1">
+                <div className="flex items-center justify-between text-[10px] text-[var(--muted)]">
+                  <span>远程 MCP 代理调用返回</span>
+                  <button onClick={() => setMcpCallOutput(null)}>关闭</button>
+                </div>
+                <pre className="font-mono text-[10px] max-h-28 overflow-auto whitespace-pre-wrap">
+                  {mcpCallOutput}
+                </pre>
+              </div>
+            )}
           </div>
 
           <div className="p-3 rounded-xl border border-[var(--border)] bg-[var(--card)] space-y-2">

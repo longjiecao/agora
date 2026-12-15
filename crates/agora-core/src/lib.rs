@@ -15,6 +15,7 @@ pub mod assets;
 pub mod db;
 pub mod hub;
 pub mod ipc;
+pub mod mcp_gateway;
 pub mod mesh;
 pub mod models;
 pub mod proc;

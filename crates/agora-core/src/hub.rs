@@ -1444,6 +1444,25 @@ impl AgoraHub {
                 "name": "hermes_usage",
                 "description": "查询 Agora 今日 Token 与成本账本。",
                 "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "mcp_gateway_list",
+                "description": "P2 分布式 MCP 复用网关：列出本机托管以及所有在线远端节点暴露的 MCP 工具目录（原地运行、脱敏 Schema）。",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "mcp_gateway_call",
+                "description": "P2 位置透明 MCP 代理调用：在目标机器原地执行指定 MCP Server 的工具（target_node 为 'local' 或远端 node_id）。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "target_node": { "type": "string", "description": "'local' 或远端节点 node_id" },
+                        "server_id": { "type": "string" },
+                        "tool_name": { "type": "string" },
+                        "arguments": { "type": "object" }
+                    },
+                    "required": ["target_node", "server_id", "tool_name"]
+                }
             }
         ])
     }
@@ -1709,6 +1728,52 @@ impl AgoraHub {
                     "today": sum,
                     "daily_limit_usd": self.daily_cost_limit
                 }))
+            }
+            "mcp_gateway_list" => {
+                let local = self.mesh.mcp_gateway.list_local_status();
+                let remote: Vec<Value> = self
+                    .mesh
+                    .list_remote_mcp_catalogs()
+                    .into_iter()
+                    .map(|(node_id, node_name, entries, templates)| {
+                        json!({
+                            "node_id": node_id,
+                            "node_name": node_name,
+                            "entries": entries,
+                            "stateless_templates": templates,
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "local_servers": local,
+                    "remote_nodes": remote,
+                }))
+            }
+            "mcp_gateway_call" => {
+                let target_node = args
+                    .get("target_node")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("local");
+                let server_id = args
+                    .get("server_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("server_id required"))?;
+                let tool_name = args
+                    .get("tool_name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("tool_name required"))?;
+                let tool_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+
+                if target_node == "local" || target_node == self.mesh.self_node_info().node_id {
+                    self.mesh
+                        .mcp_gateway
+                        .call_local_tool(server_id, tool_name, tool_args, false)
+                        .await
+                } else {
+                    self.mesh
+                        .call_remote_mcp_tool(target_node, server_id, tool_name, tool_args)
+                        .await
+                }
             }
             other => {
                 warn!("unknown mcp tool: {other}");

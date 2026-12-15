@@ -8,6 +8,9 @@ use agora_core::assets::{self, SkillCompareResult, SkillDiffItem};
 use agora_core::db::{Db, McpServerRecord, SkillRecord};
 use agora_core::hub::{AgoraHub, HubEvent};
 use agora_core::ipc;
+use agora_core::mcp_gateway::{
+    LocalMcpServerStatus, McpToolSchema, RemoteMcpCatalogEntry, StatelessMcpTemplate,
+};
 use agora_core::mesh::{apply_remote_patch, PairingCodeInfo, RemoteDiffRecord, RemoteNodeInfo};
 use agora_core::models::*;
 use agora_core::runners::generic_cli::{detect_installed_harnesses, DetectedHarness};
@@ -725,6 +728,118 @@ fn cmd_set_skill_node_scope(
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct RemoteNodeMcpCatalog {
+    node_id: String,
+    node_name: String,
+    entries: Vec<RemoteMcpCatalogEntry>,
+    templates: Vec<StatelessMcpTemplate>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct McpGatewaySnapshot {
+    local_servers: Vec<LocalMcpServerStatus>,
+    remote_nodes: Vec<RemoteNodeMcpCatalog>,
+}
+
+#[tauri::command]
+fn cmd_mcp_gateway_snapshot(state: State<'_, AppState>) -> McpGatewaySnapshot {
+    state.hub.mesh.mcp_gateway.reload_local_servers();
+    let local_servers = state.hub.mesh.mcp_gateway.list_local_status();
+    let remote_nodes = state
+        .hub
+        .mesh
+        .list_remote_mcp_catalogs()
+        .into_iter()
+        .map(|(node_id, node_name, entries, templates)| RemoteNodeMcpCatalog {
+            node_id,
+            node_name,
+            entries,
+            templates,
+        })
+        .collect();
+    McpGatewaySnapshot {
+        local_servers,
+        remote_nodes,
+    }
+}
+
+#[tauri::command]
+fn cmd_mcp_toggle_expose(
+    state: State<'_, AppState>,
+    server_id: String,
+    exposed: bool,
+) -> Result<String, String> {
+    state.hub.mesh.mcp_gateway.set_exposed(&server_id, exposed);
+    state.hub.mesh.broadcast_mcp_catalog();
+    state.hub.emit(HubEvent::NodesUpdated);
+    if exposed {
+        Ok(format!("已将本机 MCP '{server_id}' 加入跨机代理白名单"))
+    } else {
+        Ok(format!("已取消本机 MCP '{server_id}' 的跨机代理权限"))
+    }
+}
+
+#[tauri::command]
+async fn cmd_mcp_probe_server(
+    state: State<'_, AppState>,
+    server_id: String,
+) -> Result<Vec<McpToolSchema>, String> {
+    let tools = state
+        .hub
+        .mesh
+        .mcp_gateway
+        .probe_server_tools(&server_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    state.hub.mesh.broadcast_mcp_catalog();
+    state.hub.emit(HubEvent::NodesUpdated);
+    Ok(tools)
+}
+
+#[tauri::command]
+async fn cmd_mcp_proxy_call(
+    state: State<'_, AppState>,
+    target_node_id: String,
+    server_id: String,
+    tool_name: String,
+    arguments: Value,
+) -> Result<Value, String> {
+    if target_node_id == "local" || target_node_id == state.hub.mesh.self_node_info().node_id {
+        state
+            .hub
+            .mesh
+            .mcp_gateway
+            .call_local_tool(&server_id, &tool_name, arguments, false)
+            .await
+            .map_err(|e| e.to_string())
+    } else {
+        state
+            .hub
+            .mesh
+            .call_remote_mcp_tool(&target_node_id, &server_id, &tool_name, arguments)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
+fn cmd_mcp_import_template(
+    state: State<'_, AppState>,
+    template: StatelessMcpTemplate,
+    env_values: std::collections::HashMap<String, String>,
+) -> Result<String, String> {
+    let msg = state
+        .hub
+        .mesh
+        .mcp_gateway
+        .import_stateless_template(&template, env_values)
+        .map_err(|e| e.to_string())?;
+    state.hub.mesh.broadcast_mcp_catalog();
+    state.hub.emit(HubEvent::NodesUpdated);
+    Ok(msg)
+}
+
 #[tauri::command]
 fn cmd_save_pasted_image(bytes: Vec<u8>) -> Result<String, String> {
     let path = std::env::temp_dir().join(format!("agora_paste_{}.png", new_id()));
@@ -850,6 +965,11 @@ pub fn run() {
             cmd_pull_remote_skill,
             cmd_push_local_skill,
             cmd_set_skill_node_scope,
+            cmd_mcp_gateway_snapshot,
+            cmd_mcp_toggle_expose,
+            cmd_mcp_probe_server,
+            cmd_mcp_proxy_call,
+            cmd_mcp_import_template,
             cmd_save_pasted_image,
         ])
         .run(tauri::generate_context!())
