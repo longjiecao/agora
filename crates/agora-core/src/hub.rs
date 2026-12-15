@@ -125,6 +125,7 @@ impl AgoraHub {
             anti_sycophancy: true,
             rolling_summary: String::new(),
             worktree_env_files: vec![".env".to_string(), ".env.local".to_string()],
+            local_only: false,
             status: RoomStatus::Idle,
             created_at: now_ms(),
         };
@@ -362,6 +363,16 @@ impl AgoraHub {
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| s.to_string())
             {
+                if room_clone.local_only {
+                    let _ = hub.record_system_error(
+                        &room_clone.id,
+                        &chain_id,
+                        &format!("当前房间已开启「仅限本机」合规隔离锁，已阻止向远端节点 {remote_node_id} 发送任务。"),
+                    );
+                    hub.cancels.lock().unwrap().remove(&cancel_key);
+                    let _ = hub.db.update_agent_status(&agent.id, AgentStatus::Idle);
+                    return;
+                }
                 // Dispatch to a connected remote `agora-node` over WebSocket Mesh
                 let mesh = Arc::clone(&hub.mesh);
                 let tid = new_id();

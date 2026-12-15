@@ -28,6 +28,7 @@ export interface Room {
   anti_sycophancy: boolean;
   rolling_summary: string;
   worktree_env_files: string[];
+  local_only: boolean;
   status: RoomStatus;
   created_at: number;
 }
@@ -159,6 +160,21 @@ export interface McpServerRecord {
   lazy: boolean;
   allowed_agents: string[];
   enabled: boolean;
+}
+
+export interface PairingCodeInfo {
+  code: string;
+  expires_at: number;
+}
+
+export interface RemoteNodeProfile {
+  node_id: string;
+  node_name: string;
+  endpoints: string[];
+  proxy_url: string | null;
+  transport_mode: string;
+  enabled: boolean;
+  updated_at: number;
 }
 
 export interface RemoteNodeInfo {

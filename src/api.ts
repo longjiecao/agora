@@ -11,6 +11,8 @@ import type {
   MergePrecheck,
   MeshInfoPayload,
   Message,
+  PairingCodeInfo,
+  RemoteNodeProfile,
   Room,
   RoomSnapshot,
   SkillRecord,
@@ -64,6 +66,15 @@ export const api = {
   detectHarnesses: () => invoke<DetectedHarness[]>("cmd_detect_harnesses"),
   generateIdeMcpConfig: (clientHandle: string) =>
     invoke<string>("cmd_generate_ide_mcp_config", { clientHandle }),
+  setRoomLocalOnly: (roomId: string, localOnly: boolean) =>
+    invoke<Room>("cmd_set_room_local_only", { roomId, localOnly }),
+  createPairingCode: () => invoke<PairingCodeInfo>("cmd_create_pairing_code"),
+  listRemoteNodeProfiles: () =>
+    invoke<RemoteNodeProfile[]>("cmd_list_remote_node_profiles"),
+  upsertRemoteNodeProfile: (profile: RemoteNodeProfile) =>
+    invoke<RemoteNodeProfile>("cmd_upsert_remote_node_profile", { profile }),
+  deleteRemoteNodeProfile: (nodeId: string) =>
+    invoke<void>("cmd_delete_remote_node_profile", { nodeId }),
   savePastedImage: (bytes: number[]) =>
     invoke<string>("cmd_save_pasted_image", { bytes }),
   subscribeEvents: (cb: (ev: HubEvent) => void): Promise<UnlistenFn> =>

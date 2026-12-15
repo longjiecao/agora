@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::{
     adapter, new_id, now_ms, Agent, AgentStatus, ChainStatus, CollabMode, DispatchPlan, Message,
-    MsgType, Room, RoomStatus, TurnChain, UsageEntry, UsageSummary, VerifyStatus, WorktreeRecord,
-    WorktreeStatus, WriteMode,
+    MsgType, RemoteNodeProfile, Room, RoomStatus, TurnChain, UsageEntry, UsageSummary,
+    VerifyStatus, WorktreeRecord, WorktreeStatus, WriteMode,
 };
 
 /// A thread-safe SQLite database handle.
@@ -46,7 +46,8 @@ pub struct McpServerRecord {
 
 // Column lists keep SELECT statements in sync with the row mappers below.
 const ROOM_COLS: &str = "id, name, repo_path, base_branch, collab_mode, lead_agent_id, \
-     max_auto_hops, anti_sycophancy, rolling_summary, worktree_env_files, status, created_at";
+     max_auto_hops, anti_sycophancy, rolling_summary, worktree_env_files, local_only, status, \
+     created_at";
 const AGENT_COLS: &str = "id, room_id, handle, display_name, adapter_type, model, reasoning, \
      write_mode, system_prompt, external_session_id, adapter_config_json, capabilities_json, status";
 const WORKTREE_COLS: &str = "id, room_id, agent_id, branch_name, worktree_path, base_commit, \
@@ -89,6 +90,7 @@ fn room_from_row(row: &rusqlite::Row) -> rusqlite::Result<Room> {
         anti_sycophancy: row.get("anti_sycophancy")?,
         rolling_summary: row.get("rolling_summary")?,
         worktree_env_files: json_or_default(&env),
+        local_only: row.get("local_only")?,
         status: RoomStatus::parse(&row.get::<_, String>("status")?),
         created_at: row.get("created_at")?,
     })
@@ -219,6 +221,7 @@ impl Db {
                 anti_sycophancy   INTEGER NOT NULL DEFAULT 1,
                 rolling_summary   TEXT NOT NULL DEFAULT '',
                 worktree_env_files TEXT NOT NULL DEFAULT '[]',
+                local_only        INTEGER NOT NULL DEFAULT 0,
                 status            TEXT NOT NULL DEFAULT 'idle',
                 created_at        INTEGER NOT NULL
             );
@@ -308,8 +311,26 @@ impl Db {
                 lazy                INTEGER NOT NULL DEFAULT 0,
                 allowed_agents_json TEXT NOT NULL DEFAULT '[]',
                 enabled             INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS remote_nodes (
+                node_id        TEXT PRIMARY KEY,
+                node_name      TEXT NOT NULL,
+                endpoints_json TEXT NOT NULL DEFAULT '[]',
+                proxy_url      TEXT,
+                transport_mode TEXT NOT NULL DEFAULT 'auto',
+                enabled        INTEGER NOT NULL DEFAULT 1,
+                updated_at     INTEGER NOT NULL
             );",
         )?;
+
+        // v0.3 migration: add `local_only` to pre-existing databases. The column
+        // already exists in freshly-created databases, so the duplicate-column
+        // error is expected and safely ignored.
+        let _ = conn.execute(
+            "ALTER TABLE rooms ADD COLUMN local_only INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(())
     }
 
@@ -331,8 +352,8 @@ impl Db {
         conn.execute(
             "INSERT INTO rooms (id, name, repo_path, base_branch, collab_mode, lead_agent_id,
                                 max_auto_hops, anti_sycophancy, rolling_summary,
-                                worktree_env_files, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                                worktree_env_files, local_only, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 room.id,
                 room.name,
@@ -344,6 +365,7 @@ impl Db {
                 room.anti_sycophancy,
                 room.rolling_summary,
                 to_json(&room.worktree_env_files)?,
+                room.local_only,
                 room.status.as_str(),
                 room.created_at,
             ],
@@ -397,6 +419,15 @@ impl Db {
                 anti_sycophancy,
                 to_json(&worktree_env_files.to_vec())?,
             ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_room_local_only(&self, room_id: &str, local_only: bool) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE rooms SET local_only = ?2 WHERE id = ?1",
+            params![room_id, local_only],
         )?;
         Ok(())
     }
@@ -1026,6 +1057,71 @@ impl Db {
 }
 
 // ---------------------------------------------------------------------------
+// Remote nodes
+// ---------------------------------------------------------------------------
+
+impl Db {
+    pub fn upsert_remote_node_profile(&self, p: &RemoteNodeProfile) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO remote_nodes (node_id, node_name, endpoints_json, proxy_url,
+                                       transport_mode, enabled, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(node_id) DO UPDATE SET
+                 node_name = excluded.node_name,
+                 endpoints_json = excluded.endpoints_json,
+                 proxy_url = excluded.proxy_url,
+                 transport_mode = excluded.transport_mode,
+                 enabled = excluded.enabled,
+                 updated_at = excluded.updated_at",
+            params![
+                p.node_id,
+                p.node_name,
+                to_json(&p.endpoints)?,
+                p.proxy_url.as_deref(),
+                p.transport_mode,
+                p.enabled,
+                p.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_remote_node_profiles(&self) -> Result<Vec<RemoteNodeProfile>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT node_id, node_name, endpoints_json, proxy_url, transport_mode, enabled,
+                    updated_at
+             FROM remote_nodes ORDER BY node_id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let endpoints: String = row.get(2)?;
+                Ok(RemoteNodeProfile {
+                    node_id: row.get(0)?,
+                    node_name: row.get(1)?,
+                    endpoints: json_or_default(&endpoints),
+                    proxy_url: row.get(3)?,
+                    transport_mode: row.get(4)?,
+                    enabled: row.get(5)?,
+                    updated_at: row.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_remote_node_profile(&self, node_id: &str) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "DELETE FROM remote_nodes WHERE node_id = ?1",
+            params![node_id],
+        )?;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -1047,6 +1143,7 @@ mod tests {
             anti_sycophancy: true,
             rolling_summary: String::new(),
             worktree_env_files: vec![".env".to_string()],
+            local_only: false,
             status: RoomStatus::Idle,
             created_at: now_ms(),
         }
@@ -1264,5 +1361,60 @@ mod tests {
         // Idempotent: a second pass changes nothing.
         let (r2, a2) = db.recover_interrupted_on_startup().unwrap();
         assert_eq!((r2, a2), (0, 0));
+    }
+
+    #[test]
+    fn remote_node_profiles_and_local_only_roundtrip() {
+        let db = Db::open_in_memory().unwrap();
+        let room = test_room();
+        db.create_room(&room).unwrap();
+
+        // `local_only` defaults to false and flips via `set_room_local_only`.
+        assert!(!db.get_room(&room.id).unwrap().unwrap().local_only);
+        db.set_room_local_only(&room.id, true).unwrap();
+        assert!(db.get_room(&room.id).unwrap().unwrap().local_only);
+        assert!(db.list_rooms().unwrap()[0].local_only);
+
+        // Round-trip a remote node profile with a per-node proxy.
+        let p = RemoteNodeProfile {
+            node_id: "node-a".to_string(),
+            node_name: "Alpha".to_string(),
+            endpoints: vec![
+                "ws://192.168.1.10:19420".to_string(),
+                "wss://relay.example.com/ws".to_string(),
+            ],
+            proxy_url: Some("socks5://127.0.0.1:1080".to_string()),
+            transport_mode: "auto".to_string(),
+            enabled: true,
+            updated_at: now_ms(),
+        };
+        db.upsert_remote_node_profile(&p).unwrap();
+
+        let listed = db.list_remote_node_profiles().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].node_id, "node-a");
+        assert_eq!(&listed[0].endpoints, &p.endpoints);
+        assert_eq!(
+            listed[0].proxy_url.as_deref(),
+            Some("socks5://127.0.0.1:1080")
+        );
+        assert_eq!(listed[0].transport_mode, "auto");
+        assert!(listed[0].enabled);
+
+        // Upsert updates in place (no duplicate row).
+        let mut updated = p.clone();
+        updated.node_name = "Alpha (updated)".to_string();
+        updated.proxy_url = None;
+        updated.enabled = false;
+        db.upsert_remote_node_profile(&updated).unwrap();
+        let listed = db.list_remote_node_profiles().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].node_name, "Alpha (updated)");
+        assert_eq!(listed[0].proxy_url, None);
+        assert!(!listed[0].enabled);
+
+        // Delete removes the row.
+        db.delete_remote_node_profile("node-a").unwrap();
+        assert!(db.list_remote_node_profiles().unwrap().is_empty());
     }
 }

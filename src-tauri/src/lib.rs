@@ -8,7 +8,7 @@ use agora_core::assets;
 use agora_core::db::{Db, McpServerRecord, SkillRecord};
 use agora_core::hub::{AgoraHub, HubEvent};
 use agora_core::ipc;
-use agora_core::mesh::RemoteNodeInfo;
+use agora_core::mesh::{apply_remote_patch, PairingCodeInfo, RemoteDiffRecord, RemoteNodeInfo};
 use agora_core::models::*;
 use agora_core::runners::generic_cli::{detect_installed_harnesses, DetectedHarness};
 use agora_core::worktree::{MergeOutcome, MergePrecheck, WorktreeDiff};
@@ -347,6 +347,95 @@ fn cmd_generate_ide_mcp_config(client_handle: String) -> String {
 }
 
 #[tauri::command]
+fn cmd_set_room_local_only(
+    state: State<'_, AppState>,
+    room_id: String,
+    local_only: bool,
+) -> Result<Room, String> {
+    state
+        .hub
+        .db
+        .set_room_local_only(&room_id, local_only)
+        .map_err(|e| e.to_string())?;
+    state.hub.emit(HubEvent::RoomUpdated {
+        room_id: room_id.clone(),
+    });
+    state
+        .hub
+        .db
+        .get_room(&room_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "room not found".to_string())
+}
+
+#[tauri::command]
+fn cmd_create_pairing_code(state: State<'_, AppState>) -> PairingCodeInfo {
+    state.hub.mesh.create_pairing_code()
+}
+
+#[tauri::command]
+fn cmd_list_remote_node_profiles(
+    state: State<'_, AppState>,
+) -> Result<Vec<RemoteNodeProfile>, String> {
+    state
+        .hub
+        .db
+        .list_remote_node_profiles()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cmd_upsert_remote_node_profile(
+    state: State<'_, AppState>,
+    profile: RemoteNodeProfile,
+) -> Result<RemoteNodeProfile, String> {
+    state
+        .hub
+        .db
+        .upsert_remote_node_profile(&profile)
+        .map_err(|e| e.to_string())?;
+    state.hub.emit(HubEvent::NodesUpdated);
+    Ok(profile)
+}
+
+#[tauri::command]
+fn cmd_delete_remote_node_profile(
+    state: State<'_, AppState>,
+    node_id: String,
+) -> Result<(), String> {
+    state
+        .hub
+        .db
+        .delete_remote_node_profile(&node_id)
+        .map_err(|e| e.to_string())?;
+    state.hub.emit(HubEvent::NodesUpdated);
+    Ok(())
+}
+
+#[tauri::command]
+fn cmd_list_remote_diffs(
+    state: State<'_, AppState>,
+    room_id: String,
+) -> Vec<RemoteDiffRecord> {
+    state.hub.mesh.list_remote_diffs(&room_id)
+}
+
+#[tauri::command]
+fn cmd_apply_remote_patch(
+    state: State<'_, AppState>,
+    room_id: String,
+    patch_bundle: String,
+) -> Result<String, String> {
+    let room = state
+        .hub
+        .db
+        .get_room(&room_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "room not found".to_string())?;
+    apply_remote_patch(&room.repo_path, &patch_bundle).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn cmd_save_pasted_image(bytes: Vec<u8>) -> Result<String, String> {
     let path = std::env::temp_dir().join(format!("agora_paste_{}.png", new_id()));
     std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
@@ -393,16 +482,24 @@ pub fn run() {
                 });
             }
 
-            // 2. Start cross-machine WebSocket Mesh server (LAN / Tailscale / WSS relay)
+            // 2. Start cross-machine WebSocket Mesh server (LAN / Tailscale / WSS relay + IDE cascade)
             {
                 let h = Arc::clone(&hub_for_mesh);
                 let mesh = Arc::clone(&h.mesh);
                 tauri::async_runtime::spawn(async move {
                     let h_notify = Arc::clone(&h);
+                    let h_mcp = Arc::clone(&h);
+                    let mcp_handler = Arc::new(move |msg: Value| {
+                        let hub = Arc::clone(&h_mcp);
+                        async move { hub.handle_mcp_jsonrpc(msg).await }
+                    });
                     if let Err(e) = mesh
-                        .serve(move || {
-                            h_notify.emit(HubEvent::NodesUpdated);
-                        })
+                        .serve(
+                            move || {
+                                h_notify.emit(HubEvent::NodesUpdated);
+                            },
+                            mcp_handler,
+                        )
                         .await
                     {
                         tracing::error!("mesh ws server exited: {e:#}");
@@ -441,6 +538,13 @@ pub fn run() {
             cmd_mesh_info,
             cmd_detect_harnesses,
             cmd_generate_ide_mcp_config,
+            cmd_set_room_local_only,
+            cmd_create_pairing_code,
+            cmd_list_remote_node_profiles,
+            cmd_upsert_remote_node_profile,
+            cmd_delete_remote_node_profile,
+            cmd_list_remote_diffs,
+            cmd_apply_remote_patch,
             cmd_save_pasted_image,
         ])
         .run(tauri::generate_context!())

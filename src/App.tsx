@@ -3,6 +3,7 @@ import {
   ChevronDown,
   Folder,
   LayoutGrid,
+  Lock,
   Paperclip,
   Plus,
   Send,
@@ -439,6 +440,22 @@ export default function App() {
                     ? `主导 · @${leadAgent?.handle ?? "agy"}`
                     : "平等协作"}
                 </span>
+              </button>
+
+              <button
+                onClick={async () => {
+                  await api.setRoomLocalOnly(room.id, !room.local_only);
+                  await loadSnapshot(room.id);
+                }}
+                title="开启后禁止向任何远端节点发送提示词或代码"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border font-medium transition ${
+                  room.local_only
+                    ? "border-[#eab308]/60 bg-[#eab308]/15 text-[#eab308]"
+                    : "border-[var(--border)] bg-[var(--bg)] text-[var(--muted)]"
+                }`}
+              >
+                <Lock className="w-3.5 h-3.5" />
+                <span>{room.local_only ? "仅限本机" : "允许跨机"}</span>
               </button>
 
               <button

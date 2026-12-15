@@ -86,8 +86,26 @@ pub struct Room {
     pub rolling_summary: String,
     /// Ignored files copied from the main checkout into each new worktree.
     pub worktree_env_files: Vec<String>,
+    /// Compliance lock: when true, no prompts/code/events may leave this machine.
+    #[serde(default)]
+    pub local_only: bool,
     pub status: RoomStatus,
     pub created_at: i64,
+}
+
+/// Persistent per-node configuration (multi-endpoint failover + per-node proxy).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteNodeProfile {
+    pub node_id: String,
+    pub node_name: String,
+    /// Ordered failover endpoints, e.g. ["ws://192.168.1.10:19420", "ws://100.64.0.5:19420", "wss://relay.example.com/ws"].
+    pub endpoints: Vec<String>,
+    /// Per-node proxy override: None / "direct" / "system" / "http://127.0.0.1:7890" / "socks5://127.0.0.1:1080".
+    pub proxy_url: Option<String>,
+    /// "auto" | "ws" | "https_sse"
+    pub transport_mode: String,
+    pub enabled: bool,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

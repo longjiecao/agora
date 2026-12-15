@@ -18,6 +18,8 @@ import type {
   McpServerRecord,
   MergePrecheck,
   MeshInfoPayload,
+  PairingCodeInfo,
+  RemoteNodeProfile,
   Room,
   SkillRecord,
   WorktreeDiff,
@@ -97,6 +99,16 @@ export function InspectorPane({
   const [skillBody, setSkillBody] = useState("");
   const [ideClient, setIdeClient] = useState("agy");
   const [copiedHint, setCopiedHint] = useState<string | null>(null);
+  const [pairing, setPairing] = useState<PairingCodeInfo | null>(null);
+  const [nodeProfiles, setNodeProfiles] = useState<RemoteNodeProfile[]>([]);
+  const [nodeEditorOpen, setNodeEditorOpen] = useState(false);
+  const [profName, setProfName] = useState("");
+  const [profEndpoints, setProfEndpoints] = useState("ws://192.168.1.10:19420,ws://100.64.0.10:19420");
+  const [profProxy, setProfProxy] = useState("direct");
+
+  useEffect(() => {
+    api.listRemoteNodeProfiles().then(setNodeProfiles).catch(() => {});
+  }, [meshInfo]);
 
   const activeWorktrees = useMemo(
     () => worktrees.filter((w) => w.status !== "cleaned"),
@@ -426,19 +438,112 @@ export function InspectorPane({
             {copiedHint && <div className="text-[#22c55e]">{copiedHint}</div>}
           </div>
 
-          {/* Multi-Machine Remote Node Pairing */}
+          {/* Multi-Machine Remote Node Pairing & Per-Node Proxy */}
           <div className="p-3 rounded-xl border border-[var(--border)] bg-[var(--card)] space-y-2">
             <div className="flex items-center justify-between">
               <span className="font-semibold inline-flex items-center gap-1.5">
                 <Laptop className="w-3.5 h-3.5 text-[var(--primary)]" />
                 跨机节点 ({meshInfo?.nodes.length ?? 0} 在线)
               </span>
-              <span className="font-mono text-[var(--muted)]">:19420</span>
+              <button
+                onClick={() => setNodeEditorOpen((v) => !v)}
+                className="text-[var(--primary)] hover:underline"
+              >
+                + 节点代理
+              </button>
             </div>
+
+            {nodeEditorOpen && (
+              <div className="p-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] space-y-1.5">
+                <input
+                  value={profName}
+                  onChange={(e) => setProfName(e.target.value)}
+                  placeholder="节点名 (如 company-pc / macbook)"
+                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] text-xs focus:outline-none"
+                />
+                <input
+                  value={profEndpoints}
+                  onChange={(e) => setProfEndpoints(e.target.value)}
+                  placeholder="多链路地址 (逗号分隔: ws://局域网,ws://Tailscale,wss://中转)"
+                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] font-mono text-xs focus:outline-none"
+                />
+                <input
+                  value={profProxy}
+                  onChange={(e) => setProfProxy(e.target.value)}
+                  placeholder="单节点代理 (direct / system / http://127.0.0.1:7890 / socks5://127.0.0.1:1080)"
+                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] font-mono text-xs focus:outline-none"
+                />
+                <button
+                  onClick={async () => {
+                    if (!profName.trim()) return;
+                    const id = profName.trim().toLowerCase().replace(/\s+/g, "-");
+                    await api.upsertRemoteNodeProfile({
+                      node_id: id,
+                      node_name: profName.trim(),
+                      endpoints: profEndpoints
+                        .split(",")
+                        .map((s) => s.trim())
+                        .filter(Boolean),
+                      proxy_url: profProxy.trim() || null,
+                      transport_mode: "auto",
+                      enabled: true,
+                      updated_at: Date.now(),
+                    });
+                    setNodeProfiles(await api.listRemoteNodeProfiles());
+                    setNodeEditorOpen(false);
+                    setProfName("");
+                  }}
+                  className="w-full py-1 rounded bg-[var(--primary)] text-white font-medium"
+                >
+                  保存节点配置
+                </button>
+              </div>
+            )}
+
+            {nodeProfiles.map((p) => (
+              <div
+                key={p.node_id}
+                className="p-2 rounded-lg bg-[var(--bg)] border border-[var(--border)] space-y-1"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-medium text-[var(--fg)]">{p.node_name}</span>
+                  <span className="font-mono text-[var(--muted)]">
+                    代理: {p.proxy_url || "system"}
+                  </span>
+                </div>
+                <div className="flex gap-1">
+                  <button
+                    onClick={async () => {
+                      const codeInfo = pairing ?? (await api.createPairingCode());
+                      setPairing(codeInfo);
+                      const eps = p.endpoints.join(",");
+                      const px = p.proxy_url ? ` --proxy "${p.proxy_url}"` : "";
+                      const cmd = `agora-node --endpoints "${eps}"${px} --pair-code ${codeInfo.code} --name ${p.node_name}`;
+                      await navigator.clipboard.writeText(cmd);
+                      setCopiedHint(`已复制 ${p.node_name} 启动命令（含配对码与代理）`);
+                      setTimeout(() => setCopiedHint(null), 2500);
+                    }}
+                    className="flex-1 py-1 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--fg)]/30"
+                  >
+                    复制带代理配对命令
+                  </button>
+                  <button
+                    onClick={async () => {
+                      await api.deleteRemoteNodeProfile(p.node_id);
+                      setNodeProfiles(await api.listRemoteNodeProfiles());
+                    }}
+                    className="px-2 py-1 rounded border border-[var(--border)] text-[#ef4444]"
+                  >
+                    删
+                  </button>
+                </div>
+              </div>
+            ))}
+
             {(meshInfo?.nodes ?? []).map((n) => (
               <div
                 key={n.node_id}
-                className="p-2 rounded-lg bg-[var(--bg)] border border-[var(--border)] space-y-0.5"
+                className="p-2 rounded-lg bg-[var(--bg)] border border-[#22c55e]/35 space-y-0.5"
               >
                 <div className="flex items-center justify-between">
                   <span className="font-medium text-[var(--fg)]">{n.node_name}</span>
@@ -449,19 +554,18 @@ export function InspectorPane({
                 </div>
               </div>
             ))}
-            {meshInfo && (
+
+            <div className="flex gap-1.5">
               <button
                 onClick={async () => {
-                  const cmd = `agora-node --hub ws://<主机局域网或Tailscale_IP>:19420 --token ${meshInfo.token} --name node-2`;
-                  await navigator.clipboard.writeText(cmd);
-                  setCopiedHint("已复制副机接入命令");
-                  setTimeout(() => setCopiedHint(null), 2500);
+                  const info = await api.createPairingCode();
+                  setPairing(info);
                 }}
-                className="w-full py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 inline-flex items-center justify-center gap-1.5 font-medium"
+                className="flex-1 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 font-medium"
               >
-                <Copy className="w-3 h-3" /> 复制副机 agora-node 配对命令
+                {pairing ? `配对码: ${pairing.code}` : "生成 6 位配对码"}
               </button>
-            )}
+            </div>
           </div>
 
           <div className="p-3 rounded-xl border border-[var(--border)] bg-[var(--card)] space-y-2">
