@@ -4,7 +4,7 @@
 //! endpoint (`\\.\pipe\agora-hub`), forwards `HubEvent` broadcasts to the React
 //! frontend via `agora://event`, and exposes typed Tauri commands.
 
-use agora_core::assets;
+use agora_core::assets::{self, SkillCompareResult, SkillDiffItem};
 use agora_core::db::{Db, McpServerRecord, SkillRecord};
 use agora_core::hub::{AgoraHub, HubEvent};
 use agora_core::ipc;
@@ -313,6 +313,7 @@ fn cmd_save_distilled_skill(
 ) -> Result<SkillRecord, String> {
     let rec = assets::save_distilled_skill(&name, &scope, &markdown).map_err(|e| e.to_string())?;
     state.hub.db.upsert_skill(&rec).map_err(|e| e.to_string())?;
+    state.hub.mesh.broadcast_local_skills(None);
     Ok(rec)
 }
 
@@ -577,6 +578,154 @@ fn cmd_distill_room_skill(
 }
 
 #[tauri::command]
+fn cmd_list_cross_machine_skill_diffs(
+    state: State<'_, AppState>,
+    room_id: Option<String>,
+) -> Result<Vec<SkillDiffItem>, String> {
+    let repo_path = room_id
+        .as_deref()
+        .and_then(|rid| state.hub.db.get_room(rid).ok().flatten())
+        .map(|r| r.repo_path);
+    let self_info = state.hub.mesh.self_node_info();
+    let local_manifest =
+        assets::build_local_skill_manifest(repo_path.as_deref(), &self_info.node_name);
+    let mut all_diffs = Vec::new();
+    for (remote_id, remote_name, remote_skills) in state.hub.mesh.list_remote_skills() {
+        all_diffs.extend(assets::compute_skill_diff(
+            &local_manifest,
+            &remote_id,
+            &remote_name,
+            &remote_skills,
+        ));
+    }
+    Ok(all_diffs)
+}
+
+#[tauri::command]
+async fn cmd_compare_remote_skill(
+    state: State<'_, AppState>,
+    node_id: String,
+    skill_name: String,
+    room_id: Option<String>,
+) -> Result<SkillCompareResult, String> {
+    let repo_path = room_id
+        .as_deref()
+        .and_then(|rid| state.hub.db.get_room(rid).ok().flatten())
+        .map(|r| r.repo_path);
+    let local_content =
+        assets::read_local_skill_content(&skill_name, repo_path.as_deref()).unwrap_or_default();
+    let (remote_content, _) = state
+        .hub
+        .mesh
+        .fetch_remote_skill(&node_id, &skill_name)
+        .await
+        .map_err(|e| e.to_string())?;
+    let remote_name = state
+        .hub
+        .mesh
+        .list_nodes()
+        .into_iter()
+        .find(|n| n.node_id == node_id)
+        .map(|n| n.node_name)
+        .unwrap_or_else(|| node_id.clone());
+    let local_name = state.hub.mesh.self_node_info().node_name;
+    let unified_diff = assets::generate_skill_unified_diff(
+        &skill_name,
+        &local_name,
+        &local_content,
+        &remote_name,
+        &remote_content,
+    );
+    Ok(SkillCompareResult {
+        name: skill_name,
+        remote_node_id: node_id,
+        remote_node_name: remote_name,
+        local_content,
+        remote_content,
+        unified_diff,
+    })
+}
+
+#[tauri::command]
+async fn cmd_pull_remote_skill(
+    state: State<'_, AppState>,
+    node_id: String,
+    skill_name: String,
+    merged_content: Option<String>,
+) -> Result<SkillRecord, String> {
+    let content = match merged_content {
+        Some(c) if !c.trim().is_empty() => c,
+        _ => {
+            let (remote_c, _) = state
+                .hub
+                .mesh
+                .fetch_remote_skill(&node_id, &skill_name)
+                .await
+                .map_err(|e| e.to_string())?;
+            remote_c
+        }
+    };
+    let rec = assets::save_distilled_skill(&skill_name, "shared", &content)
+        .map_err(|e| e.to_string())?;
+    state.hub.db.upsert_skill(&rec).map_err(|e| e.to_string())?;
+    state.hub.mesh.broadcast_local_skills(None);
+    state.hub.emit(HubEvent::NodesUpdated);
+    Ok(rec)
+}
+
+#[tauri::command]
+fn cmd_push_local_skill(
+    state: State<'_, AppState>,
+    node_id: String,
+    skill_name: String,
+    room_id: Option<String>,
+) -> Result<String, String> {
+    let repo_path = room_id
+        .as_deref()
+        .and_then(|rid| state.hub.db.get_room(rid).ok().flatten())
+        .map(|r| r.repo_path);
+    let content = assets::read_local_skill_content(&skill_name, repo_path.as_deref())
+        .map_err(|e| e.to_string())?;
+    if assets::parse_skill_node_scope(&content).is_some() {
+        return Err("该 Skill 已标记为本机专属（node_scope），禁止跨机推送".to_string());
+    }
+    state
+        .hub
+        .mesh
+        .push_skill_to_peer(&node_id, &skill_name, &content, "shared")
+        .map_err(|e| e.to_string())?;
+    Ok(format!("已将共享 Skill '{skill_name}' 推送至远端节点"))
+}
+
+#[tauri::command]
+fn cmd_set_skill_node_scope(
+    state: State<'_, AppState>,
+    skill_name: String,
+    room_id: Option<String>,
+    node_exclusive: bool,
+) -> Result<String, String> {
+    let repo_path = room_id
+        .as_deref()
+        .and_then(|rid| state.hub.db.get_room(rid).ok().flatten())
+        .map(|r| r.repo_path);
+    let self_name = state.hub.mesh.self_node_info().node_name;
+    let scope_opt = if node_exclusive {
+        Some(self_name.as_str())
+    } else {
+        None
+    };
+    assets::set_skill_node_scope(&skill_name, repo_path.as_deref(), scope_opt)
+        .map_err(|e| e.to_string())?;
+    state.hub.mesh.broadcast_local_skills(repo_path.as_deref());
+    state.hub.emit(HubEvent::NodesUpdated);
+    if node_exclusive {
+        Ok(format!("已将 '{skill_name}' 标记为本机专属（{self_name}）"))
+    } else {
+        Ok(format!("已将 '{skill_name}' 恢复为跨机共享"))
+    }
+}
+
+#[tauri::command]
 fn cmd_save_pasted_image(bytes: Vec<u8>) -> Result<String, String> {
     let path = std::env::temp_dir().join(format!("agora_paste_{}.png", new_id()));
     std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
@@ -696,6 +845,11 @@ pub fn run() {
             cmd_rollback_file,
             cmd_request_auto_rebase,
             cmd_distill_room_skill,
+            cmd_list_cross_machine_skill_diffs,
+            cmd_compare_remote_skill,
+            cmd_pull_remote_skill,
+            cmd_push_local_skill,
+            cmd_set_skill_node_scope,
             cmd_save_pasted_image,
         ])
         .run(tauri::generate_context!())

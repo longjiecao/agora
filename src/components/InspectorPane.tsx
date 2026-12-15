@@ -24,6 +24,8 @@ import type {
   RemoteDiffRecord,
   RemoteNodeProfile,
   Room,
+  SkillCompareResult,
+  SkillDiffItem,
   SkillRecord,
   WorktreeDiff,
   WorktreeRecord,
@@ -112,10 +114,18 @@ export function InspectorPane({
   const [remoteDiffs, setRemoteDiffs] = useState<RemoteDiffRecord[]>([]);
   const [checkpoints, setCheckpoints] = useState<CheckpointInfo[]>([]);
   const [showCheckpoints, setShowCheckpoints] = useState(false);
+  const [skillDiffs, setSkillDiffs] = useState<SkillDiffItem[]>([]);
+  const [skillCompare, setSkillCompare] = useState<SkillCompareResult | null>(null);
+  const [mergedSkillDraft, setMergedSkillDraft] = useState("");
+  const [skillSyncHint, setSkillSyncHint] = useState<string | null>(null);
 
   useEffect(() => {
     api.listRemoteNodeProfiles().then(setNodeProfiles).catch(() => {});
-  }, [meshInfo]);
+    api
+      .listCrossMachineSkillDiffs(room?.id ?? null)
+      .then(setSkillDiffs)
+      .catch(() => setSkillDiffs([]));
+  }, [meshInfo, room, skills]);
 
   useEffect(() => {
     if (!room) {
@@ -836,15 +846,195 @@ export function InspectorPane({
               </div>
             )}
 
-            <div className="space-y-1.5 max-h-[260px] overflow-y-auto scroll-thin text-[var(--muted)]">
+            <div className="space-y-1.5 max-h-[220px] overflow-y-auto scroll-thin text-[var(--muted)]">
               {skills.map((s) => (
-                <div key={s.name} className="flex items-center justify-between gap-2">
+                <div key={s.name} className="flex items-center justify-between gap-1.5">
                   <span className="truncate text-[var(--fg)]">{s.name}</span>
-                  <span className="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--border)] shrink-0">
-                    {s.scope}
-                  </span>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      onClick={async () => {
+                        const makeExclusive = s.scope !== "node_only";
+                        const msg = await api.setSkillNodeScope(
+                          s.name,
+                          room?.id ?? null,
+                          makeExclusive,
+                        );
+                        setSkillSyncHint(msg);
+                        onSyncAssets();
+                      }}
+                      title="切换本机专属(node_scope) / 跨机共享"
+                      className="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--border)] hover:border-[var(--primary)] text-[10px]"
+                    >
+                      {s.scope === "node_only" ? "本机专属" : s.scope}
+                    </button>
+                  </div>
                 </div>
               ))}
+            </div>
+
+            {/* P1-3: Cross-machine Skill Diff, Merge & Hash Delta Sync */}
+            <div className="pt-2 border-t border-[var(--border)] space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-[var(--fg)]">
+                  跨机 Skill 对比与同步 ({skillDiffs.length})
+                </span>
+                <button
+                  onClick={() =>
+                    api
+                      .listCrossMachineSkillDiffs(room?.id ?? null)
+                      .then(setSkillDiffs)
+                      .catch(() => {})
+                  }
+                  className="text-[var(--muted)] hover:text-[var(--fg)] inline-flex items-center gap-1"
+                >
+                  <RefreshCw className="w-3 h-3" /> 刷新
+                </button>
+              </div>
+              {skillSyncHint && <div className="text-[#22c55e]">{skillSyncHint}</div>}
+              {skillDiffs.length === 0 ? (
+                <div className="text-[var(--muted)]">
+                  连接其他机器的 Agora 后自动上报 Skill 清单并按 hash 对比差量
+                </div>
+              ) : (
+                <div className="space-y-1.5 max-h-[200px] overflow-y-auto scroll-thin">
+                  {skillDiffs.map((d) => (
+                    <div
+                      key={`${d.remote_node_id}:${d.name}`}
+                      className="p-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="font-mono text-[var(--fg)] truncate">
+                          {d.name}
+                        </span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] shrink-0 ${
+                            d.status === "conflict"
+                              ? "bg-[#f59e0b]/15 text-[#f59e0b]"
+                              : d.status === "remote_only"
+                                ? "bg-[var(--primary)]/15 text-[var(--primary)]"
+                                : d.status === "local_only"
+                                  ? "bg-[#3b82f6]/15 text-[#60a5fa]"
+                                  : d.status === "node_exclusive"
+                                    ? "bg-[var(--card)] text-[var(--muted)]"
+                                    : "bg-[#22c55e]/15 text-[#22c55e]"
+                          }`}
+                        >
+                          {d.status === "conflict"
+                            ? "同名冲突"
+                            : d.status === "remote_only"
+                              ? `仅 ${d.remote_node_name}`
+                              : d.status === "local_only"
+                                ? "仅本机"
+                                : d.status === "node_exclusive"
+                                  ? "机器专属(隔离)"
+                                  : "已同步"}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {d.status === "remote_only" && (
+                          <button
+                            onClick={async () => {
+                              await api.pullRemoteSkill(d.remote_node_id, d.name, null);
+                              setSkillSyncHint(`已从 ${d.remote_node_name} 拉取并挂载 ${d.name}`);
+                              onSyncAssets();
+                            }}
+                            className="px-2 py-0.5 rounded bg-[var(--primary)] text-white text-[11px]"
+                          >
+                            拉取到本机
+                          </button>
+                        )}
+                        {d.status === "local_only" && (
+                          <button
+                            onClick={async () => {
+                              const msg = await api.pushLocalSkill(
+                                d.remote_node_id,
+                                d.name,
+                                room?.id ?? null,
+                              );
+                              setSkillSyncHint(msg);
+                            }}
+                            className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] text-[11px]"
+                          >
+                            推送至 {d.remote_node_name}
+                          </button>
+                        )}
+                        {d.status === "conflict" && (
+                          <button
+                            onClick={async () => {
+                              const cmp = await api.compareRemoteSkill(
+                                d.remote_node_id,
+                                d.name,
+                                room?.id ?? null,
+                              );
+                              setSkillCompare(cmp);
+                              setMergedSkillDraft(cmp.remote_content);
+                            }}
+                            className="px-2 py-0.5 rounded bg-[#f59e0b]/20 text-[#f59e0b] hover:bg-[#f59e0b]/30 text-[11px]"
+                          >
+                            对比 Diff & 合并
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {skillCompare && (
+                <div className="p-2 rounded-lg border border-[#f59e0b]/50 bg-[var(--bg)] space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-mono font-medium text-[#f59e0b]">
+                      {skillCompare.name} · 本机 vs {skillCompare.remote_node_name}
+                    </span>
+                    <button
+                      onClick={() => setSkillCompare(null)}
+                      className="text-[var(--muted)] hover:text-[var(--fg)]"
+                    >
+                      关闭
+                    </button>
+                  </div>
+                  <pre className="p-2 rounded bg-[var(--card)] border border-[var(--border)] font-mono text-[10px] max-h-32 overflow-auto whitespace-pre-wrap">
+                    {skillCompare.unified_diff}
+                  </pre>
+                  <textarea
+                    rows={4}
+                    value={mergedSkillDraft}
+                    onChange={(e) => setMergedSkillDraft(e.target.value)}
+                    className="w-full p-1.5 rounded border border-[var(--border)] bg-[var(--card)] font-mono text-[10px] focus:outline-none"
+                  />
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      onClick={async () => {
+                        await api.pullRemoteSkill(
+                          skillCompare.remote_node_id,
+                          skillCompare.name,
+                          mergedSkillDraft,
+                        );
+                        setSkillSyncHint(`已保存合并后的 ${skillCompare.name} 至本机共享库`);
+                        setSkillCompare(null);
+                        onSyncAssets();
+                      }}
+                      className="px-2 py-1 rounded bg-[var(--primary)] text-white text-[11px]"
+                    >
+                      保存合并版
+                    </button>
+                    <button
+                      onClick={async () => {
+                        const msg = await api.pushLocalSkill(
+                          skillCompare.remote_node_id,
+                          skillCompare.name,
+                          room?.id ?? null,
+                        );
+                        setSkillSyncHint(msg);
+                        setSkillCompare(null);
+                      }}
+                      className="px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] text-[11px]"
+                    >
+                      以本机覆盖远端
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </div>

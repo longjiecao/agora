@@ -13,6 +13,7 @@
 //! - 6-digit one-time pairing codes (5-minute TTL) + multi-endpoint failover
 //! - Sequence-numbered `TaskEvent` deduplication & replay
 
+use crate::assets::{self, SkillManifestEntry};
 use crate::models::{now_ms, Agent, RemoteNodeProfile};
 use crate::proc::hidden_command;
 use crate::runner::AgentEvent;
@@ -26,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tracing::{info, warn};
@@ -156,6 +157,32 @@ pub enum MeshFrame {
     McpReply {
         req_id: String,
         payload: Option<Value>,
+    },
+    /// Peer broadcasts its local deduplicated Skill manifest (name + hash + node_scope).
+    SkillManifest {
+        node_id: String,
+        node_name: String,
+        skills: Vec<SkillManifestEntry>,
+    },
+    /// Request full `SKILL.md` content for a specific skill from a peer (for diff/pull).
+    SkillFetchRequest {
+        request_id: String,
+        skill_name: String,
+    },
+    /// Response carrying `SKILL.md` content and hash.
+    SkillFetchResponse {
+        request_id: String,
+        skill_name: String,
+        content: Option<String>,
+        content_hash: Option<String>,
+        error: Option<String>,
+    },
+    /// Push a shared skill directly to a peer's `shared-skills` directory.
+    SkillPush {
+        skill_name: String,
+        content: String,
+        content_hash: String,
+        scope: String,
     },
 }
 
@@ -458,6 +485,9 @@ pub struct MeshRegistry {
     task_sinks: Mutex<HashMap<String, (mpsc::UnboundedSender<AgentEvent>, u64)>>,
     pairing_codes: Mutex<HashMap<String, i64>>,
     remote_diffs: Mutex<HashMap<String, Vec<RemoteDiffRecord>>>,
+    /// Remote peer skill manifests keyed by `node_id` -> `(node_name, skills)`.
+    remote_skills: Mutex<HashMap<String, (String, Vec<SkillManifestEntry>)>>,
+    pending_skill_fetches: Mutex<HashMap<String, oneshot::Sender<Result<(String, String)>>>>,
 }
 
 impl MeshRegistry {
@@ -469,7 +499,206 @@ impl MeshRegistry {
             task_sinks: Mutex::new(HashMap::new()),
             pairing_codes: Mutex::new(HashMap::new()),
             remote_diffs: Mutex::new(HashMap::new()),
+            remote_skills: Mutex::new(HashMap::new()),
+            pending_skill_fetches: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Return all remote peers' reported Skill manifests: `(node_id, node_name, skills)`.
+    pub fn list_remote_skills(&self) -> Vec<(String, String, Vec<SkillManifestEntry>)> {
+        self.remote_skills
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, (name, skills))| (id.clone(), name.clone(), skills.clone()))
+            .collect()
+    }
+
+    /// Broadcast this machine's local Skill manifest to all currently connected peers.
+    pub fn broadcast_local_skills(&self, repo_path: Option<&str>) {
+        let self_info = self.self_node_info();
+        let skills = assets::build_local_skill_manifest(repo_path, &self_info.node_name);
+        let frame = MeshFrame::SkillManifest {
+            node_id: self_info.node_id,
+            node_name: self_info.node_name,
+            skills,
+        };
+        let nodes = self.nodes.lock().unwrap();
+        for conn in nodes.values() {
+            let _ = conn.tx.send(frame.clone());
+        }
+    }
+
+    /// Fetch the full `SKILL.md` content + hash of a specific skill from a connected remote peer.
+    pub async fn fetch_remote_skill(
+        &self,
+        node_id: &str,
+        skill_name: &str,
+    ) -> Result<(String, String)> {
+        let req_id = uuid::Uuid::new_v4().to_string();
+        let (tx, rx) = oneshot::channel();
+        self.pending_skill_fetches
+            .lock()
+            .unwrap()
+            .insert(req_id.clone(), tx);
+
+        let send_res = {
+            let nodes = self.nodes.lock().unwrap();
+            nodes.get(node_id).map(|conn| {
+                conn.tx.send(MeshFrame::SkillFetchRequest {
+                    request_id: req_id.clone(),
+                    skill_name: skill_name.to_string(),
+                })
+            })
+        };
+        match send_res {
+            None => {
+                self.pending_skill_fetches.lock().unwrap().remove(&req_id);
+                bail!("远端节点 {node_id} 当前未在线");
+            }
+            Some(Err(_)) => {
+                self.pending_skill_fetches.lock().unwrap().remove(&req_id);
+                bail!("发送 SkillFetchRequest 失败：连接已断开");
+            }
+            Some(Ok(())) => {}
+        }
+
+        match tokio::time::timeout(std::time::Duration::from_secs(15), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => bail!("远端节点取消了 Skill 拉取请求"),
+            Err(_) => {
+                self.pending_skill_fetches.lock().unwrap().remove(&req_id);
+                bail!("拉取远端 Skill '{skill_name}' 超时（15s）");
+            }
+        }
+    }
+
+    /// Push a local `shared` skill directly to a connected remote peer.
+    pub fn push_skill_to_peer(
+        &self,
+        node_id: &str,
+        skill_name: &str,
+        content: &str,
+        scope: &str,
+    ) -> Result<()> {
+        let content_hash = assets::compute_skill_hash(content);
+        let nodes = self.nodes.lock().unwrap();
+        let conn = nodes
+            .get(node_id)
+            .ok_or_else(|| anyhow!("远端节点 {node_id} 当前未在线"))?;
+        conn.tx
+            .send(MeshFrame::SkillPush {
+                skill_name: skill_name.to_string(),
+                content: content.to_string(),
+                content_hash,
+                scope: scope.to_string(),
+            })
+            .map_err(|_| anyhow!("推送 Skill 失败：连接已断开"))?;
+        Ok(())
+    }
+
+    /// Shared handler for Skill sync frames (used identically on both inbound and outbound links).
+    fn handle_skill_frame(
+        &self,
+        peer_node_id: &str,
+        peer_node_name: &str,
+        frame: MeshFrame,
+        out_tx: &mpsc::UnboundedSender<MeshFrame>,
+        notify: &(dyn Fn() + Send + Sync),
+    ) -> bool {
+        match frame {
+            MeshFrame::SkillManifest {
+                node_id,
+                node_name,
+                skills,
+            } => {
+                let effective_id = if node_id.is_empty() {
+                    peer_node_id.to_string()
+                } else {
+                    node_id
+                };
+                let effective_name = if node_name.is_empty() {
+                    peer_node_name.to_string()
+                } else {
+                    node_name
+                };
+                self.remote_skills
+                    .lock()
+                    .unwrap()
+                    .insert(effective_id, (effective_name, skills));
+                notify();
+                true
+            }
+            MeshFrame::SkillFetchRequest {
+                request_id,
+                skill_name,
+            } => {
+                let resp = match assets::read_local_skill_content(&skill_name, None) {
+                    Ok(content) => {
+                        let hash = assets::compute_skill_hash(&content);
+                        MeshFrame::SkillFetchResponse {
+                            request_id,
+                            skill_name,
+                            content: Some(content),
+                            content_hash: Some(hash),
+                            error: None,
+                        }
+                    }
+                    Err(e) => MeshFrame::SkillFetchResponse {
+                        request_id,
+                        skill_name,
+                        content: None,
+                        content_hash: None,
+                        error: Some(e.to_string()),
+                    },
+                };
+                let _ = out_tx.send(resp);
+                true
+            }
+            MeshFrame::SkillFetchResponse {
+                request_id,
+                content,
+                content_hash,
+                error,
+                ..
+            } => {
+                if let Some(tx) = self.pending_skill_fetches.lock().unwrap().remove(&request_id) {
+                    if let Some(err) = error {
+                        let _ = tx.send(Err(anyhow!(err)));
+                    } else if let (Some(c), Some(h)) = (content, content_hash) {
+                        let _ = tx.send(Ok((c, h)));
+                    } else {
+                        let _ = tx.send(Err(anyhow!("empty skill response")));
+                    }
+                }
+                true
+            }
+            MeshFrame::SkillPush {
+                skill_name,
+                content,
+                scope,
+                ..
+            } => {
+                let effective_scope = if scope.is_empty() { "shared" } else { &scope };
+                if let Err(e) = assets::save_distilled_skill(&skill_name, effective_scope, &content)
+                {
+                    warn!("failed to save pushed skill {skill_name}: {e:#}");
+                } else {
+                    info!("received & mounted pushed skill '{skill_name}' from {peer_node_name}");
+                    // Broadcast refreshed local skill manifest back so both peers stay in sync
+                    let self_info = self.self_node_info();
+                    let skills = assets::build_local_skill_manifest(None, &self_info.node_name);
+                    let _ = out_tx.send(MeshFrame::SkillManifest {
+                        node_id: self_info.node_id,
+                        node_name: self_info.node_name,
+                        skills,
+                    });
+                    notify();
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Build this machine's own `RemoteNodeInfo` capability profile (toolchains + harnesses).
@@ -678,6 +907,7 @@ impl MeshRegistry {
                             online: true,
                         });
                         let remote_id = remote_info.node_id.clone();
+                        let remote_name = remote_info.node_name.clone();
 
                         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<MeshFrame>();
                         reg.nodes.lock().unwrap().insert(
@@ -687,6 +917,12 @@ impl MeshRegistry {
                                 tx: out_tx.clone(),
                             },
                         );
+                        // Immediately report our local Skill manifest to the peer
+                        let _ = out_tx.send(MeshFrame::SkillManifest {
+                            node_id: self_info.node_id.clone(),
+                            node_name: self_info.node_name.clone(),
+                            skills: assets::build_local_skill_manifest(None, &self_info.node_name),
+                        });
                         notify();
 
                         let writer = tokio::spawn(async move {
@@ -741,7 +977,15 @@ impl MeshRegistry {
                                         | MeshFrame::CancelTask { .. } => {
                                             dispatcher(frame, out_tx.clone());
                                         }
-                                        _ => {}
+                                        other => {
+                                            reg.handle_skill_frame(
+                                                &remote_id,
+                                                &remote_name,
+                                                other,
+                                                &out_tx,
+                                                &*notify,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -749,6 +993,7 @@ impl MeshRegistry {
 
                         writer.abort();
                         reg.nodes.lock().unwrap().remove(&remote_id);
+                        reg.remote_skills.lock().unwrap().remove(&remote_id);
                         notify();
                         return;
                     }
@@ -886,6 +1131,13 @@ impl MeshRegistry {
                     .lock()
                     .unwrap()
                     .insert(node_id.clone(), ConnectedNode { info, tx: out_tx.clone() });
+                // Immediately send our local Skill manifest to the newly connected peer
+                let local_self = reg.self_node_info();
+                let _ = out_tx.send(MeshFrame::SkillManifest {
+                    node_id: local_self.node_id,
+                    node_name: local_self.node_name.clone(),
+                    skills: assets::build_local_skill_manifest(None, &local_self.node_name),
+                });
                 info!("peer connected: {node_name} ({node_id}) from {peer}");
                 notify();
 
@@ -953,7 +1205,15 @@ impl MeshRegistry {
                                 | MeshFrame::CancelTask { .. } => {
                                     disp(frame, out_tx.clone());
                                 }
-                                _ => {}
+                                other => {
+                                    reg.handle_skill_frame(
+                                        &node_id,
+                                        &node_name,
+                                        other,
+                                        &out_tx,
+                                        &*notify,
+                                    );
+                                }
                             }
                         }
                     }
@@ -961,6 +1221,7 @@ impl MeshRegistry {
 
                 write_task.abort();
                 reg.nodes.lock().unwrap().remove(&node_id);
+                reg.remote_skills.lock().unwrap().remove(&node_id);
                 info!("peer disconnected: {node_name} ({node_id})");
                 notify();
             });
@@ -1023,5 +1284,30 @@ mod tests {
             }
             _ => panic!("unexpected frame"),
         }
+    }
+
+    #[test]
+    fn skill_manifest_frame_updates_registry_and_roundtrips() {
+        let reg = MeshRegistry::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let frame = MeshFrame::SkillManifest {
+            node_id: "mac-1".into(),
+            node_name: "Home-Mac".into(),
+            skills: vec![SkillManifestEntry {
+                name: "rust-debug".into(),
+                scope: "shared".into(),
+                node_scope: None,
+                content_hash: "deadbeef".into(),
+                description: "Rust debugging playbook".into(),
+                updated_at: 123,
+            }],
+        };
+        let s = serde_json::to_string(&frame).unwrap();
+        let back: MeshFrame = serde_json::from_str(&s).unwrap();
+        assert!(reg.handle_skill_frame("mac-1", "Home-Mac", back, &tx, &|| {}));
+        let listed = reg.list_remote_skills();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, "mac-1");
+        assert_eq!(listed[0].2[0].name, "rust-debug");
     }
 }

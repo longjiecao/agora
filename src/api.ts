@@ -17,6 +17,8 @@ import type {
   RemoteNodeProfile,
   Room,
   RoomSnapshot,
+  SkillCompareResult,
+  SkillDiffItem,
   SkillRecord,
   WorktreeDiff,
 } from "./types";
@@ -110,6 +112,48 @@ export const api = {
     }),
   distillRoomSkill: (roomId: string) =>
     invoke<[string, string]>("cmd_distill_room_skill", { roomId }),
+  listCrossMachineSkillDiffs: (roomId: string | null = null) =>
+    invoke<SkillDiffItem[]>("cmd_list_cross_machine_skill_diffs", { roomId }),
+  compareRemoteSkill: (
+    nodeId: string,
+    skillName: string,
+    roomId: string | null = null,
+  ) =>
+    invoke<SkillCompareResult>("cmd_compare_remote_skill", {
+      nodeId,
+      skillName,
+      roomId,
+    }),
+  pullRemoteSkill: (
+    nodeId: string,
+    skillName: string,
+    mergedContent: string | null = null,
+  ) =>
+    invoke<SkillRecord>("cmd_pull_remote_skill", {
+      nodeId,
+      skillName,
+      mergedContent,
+    }),
+  pushLocalSkill: (
+    nodeId: string,
+    skillName: string,
+    roomId: string | null = null,
+  ) =>
+    invoke<string>("cmd_push_local_skill", {
+      nodeId,
+      skillName,
+      roomId,
+    }),
+  setSkillNodeScope: (
+    skillName: string,
+    roomId: string | null,
+    nodeExclusive: boolean,
+  ) =>
+    invoke<string>("cmd_set_skill_node_scope", {
+      skillName,
+      roomId,
+      nodeExclusive,
+    }),
   savePastedImage: (bytes: number[]) =>
     invoke<string>("cmd_save_pasted_image", { bytes }),
   subscribeEvents: (cb: (ev: HubEvent) => void): Promise<UnlistenFn> =>

@@ -369,6 +369,11 @@ pub fn cleanup_worktree(
     if delete_branch {
         if let Some(b) = branch_name {
             let _ = run_git(repo, &["branch", "-D", b]);
+            // Prune local checkpoints belonging to this agent's worktree. Branch
+            // names are `agora/<handle>/<slug>-<suffix>`; the handle is the wt_id.
+            if let Some(handle) = b.strip_prefix("agora/").and_then(|r| r.split('/').next()) {
+                let _ = prune_checkpoints(repo, handle);
+            }
         }
     }
     Ok(())

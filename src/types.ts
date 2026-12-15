@@ -222,6 +222,27 @@ export interface DetectedHarness {
   available: boolean;
 }
 
+export interface SkillDiffItem {
+  name: string;
+  remote_node_id: string;
+  remote_node_name: string;
+  status: "synced" | "remote_only" | "local_only" | "conflict" | "node_exclusive" | string;
+  local_hash: string | null;
+  remote_hash: string | null;
+  local_node_scope: string | null;
+  remote_node_scope: string | null;
+  description: string;
+}
+
+export interface SkillCompareResult {
+  name: string;
+  remote_node_id: string;
+  remote_node_name: string;
+  local_content: string;
+  remote_content: string;
+  unified_diff: string;
+}
+
 export type HubEvent =
   | { type: "room_updated"; room_id: string }
   | {
