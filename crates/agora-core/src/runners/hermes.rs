@@ -1,0 +1,582 @@
+//! Hermes CLI runner (`cli_hermes`).
+//!
+//! Always uses `hermes chat --query-file <tmp_utf8> --format stream-json -Q --source <src>`
+//! so it never hits Windows' 8191-char CLI limit, never trips `-` option parsing,
+//! streams live tool events, tracks exact token usage, enforces a loop circuit-breaker,
+//! and binds the subprocess to a Windows Job Object so Stop kills the whole tree.
+
+use crate::models::{adapter, parse_mentions, AgentStatus, DecisionOption};
+use crate::proc::hidden_tokio_command;
+use crate::runner::{AgentEvent, AgentRunner, BoxFuture, RunRequest};
+use anyhow::{Context, Result};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::{mpsc, watch};
+
+/// Conservative fallback pricing ($/1K tokens) when stream-json does not include cost.
+const FALLBACK_COST_PER_1K: f64 = 0.001;
+/// Number of repeated similar tool errors before triggering loop circuit-breaker.
+const LOOP_BREAKER_THRESHOLD: usize = 3;
+
+pub struct HermesCliRunner {
+    pub default_bin: String,
+}
+
+impl Default for HermesCliRunner {
+    fn default() -> Self {
+        let bin = std::env::var("HERMES_BIN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                let known = r"G:\Hermes\hermes-agent\.hermes\bin\hermes";
+                if std::path::Path::new(known).exists() {
+                    known.to_string()
+                } else {
+                    "hermes".to_string()
+                }
+            });
+        Self { default_bin: bin }
+    }
+}
+
+impl HermesCliRunner {
+    pub fn new(bin: impl Into<String>) -> Self {
+        Self {
+            default_bin: bin.into(),
+        }
+    }
+
+    fn resolve_bin(&self, req: &RunRequest) -> String {
+        req.agent
+            .adapter_config
+            .get("bin_path")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| self.default_bin.clone())
+    }
+}
+
+/// Parse a single JSONL line emitted by `hermes chat --format stream-json`.
+/// Pure function so it is 100% unit-testable without spawning Hermes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamLine {
+    ToolUse { tool: String, summary: String },
+    ToolError { key: String, message: String },
+    TextDelta(String),
+    FinalText(String),
+    Usage { input: i64, output: i64, cost_usd: Option<f64> },
+    SessionId(String),
+    Ignored,
+}
+
+pub fn parse_stream_json_line(line: &str) -> StreamLine {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return StreamLine::Ignored;
+    }
+    if let Some(rest) = trimmed.strip_prefix("session_id:") {
+        return StreamLine::SessionId(rest.trim().to_string());
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        // Non-JSON plain text fallback line
+        return StreamLine::TextDelta(trimmed.to_string());
+    };
+
+    if let Some(sid) = val.get("session_id").and_then(|v| v.as_str()) {
+        if val.get("type").is_none() && val.get("event").is_none() {
+            return StreamLine::SessionId(sid.to_string());
+        }
+    }
+
+    let kind = val
+        .get("type")
+        .or_else(|| val.get("event"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    match kind {
+        "session" | "session_start" => {
+            if let Some(sid) = val.get("session_id").and_then(|v| v.as_str()) {
+                return StreamLine::SessionId(sid.to_string());
+            }
+            StreamLine::Ignored
+        }
+        "tool_call" | "tool_use" | "tool_start" => {
+            let tool = val
+                .get("tool")
+                .or_else(|| val.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("tool")
+                .to_string();
+            let summary = val
+                .get("summary")
+                .or_else(|| val.get("preview"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| {
+                    val.get("arguments")
+                        .or_else(|| val.get("input"))
+                        .map(|a| {
+                            let s = a.to_string();
+                            s.chars().take(120).collect()
+                        })
+                        .unwrap_or_default()
+                });
+            StreamLine::ToolUse { tool, summary }
+        }
+        "tool_result" | "tool_error" => {
+            let is_err = kind == "tool_error"
+                || val.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false)
+                || val.get("error").is_some();
+            if is_err {
+                let tool = val
+                    .get("tool")
+                    .or_else(|| val.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("tool");
+                let msg = val
+                    .get("error")
+                    .or_else(|| val.get("content"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("tool failed")
+                    .to_string();
+                let key = format!(
+                    "{}:{}",
+                    tool,
+                    msg.lines().next().unwrap_or("").chars().take(60).collect::<String>()
+                );
+                return StreamLine::ToolError { key, message: msg };
+            }
+            StreamLine::Ignored
+        }
+        "delta" | "text_delta" | "content_block_delta" => {
+            let text = val
+                .get("text")
+                .or_else(|| val.get("delta").and_then(|d| d.get("text")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if text.is_empty() {
+                StreamLine::Ignored
+            } else {
+                StreamLine::TextDelta(text)
+            }
+        }
+        "usage" => {
+            let input = val
+                .get("input_tokens")
+                .or_else(|| val.get("prompt_tokens"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let output = val
+                .get("output_tokens")
+                .or_else(|| val.get("completion_tokens"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let cost = val.get("cost_usd").and_then(|v| v.as_f64());
+            StreamLine::Usage {
+                input,
+                output,
+                cost_usd: cost,
+            }
+        }
+        "final" | "result" | "assistant_message" | "done" => {
+            let text = val
+                .get("content")
+                .or_else(|| val.get("response"))
+                .or_else(|| val.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if text.is_empty() {
+                StreamLine::Ignored
+            } else {
+                StreamLine::FinalText(text)
+            }
+        }
+        _ => StreamLine::Ignored,
+    }
+}
+
+/// Detect whether an agent's final reply contains an explicit `@human` escalation
+/// with optional structured options.
+pub fn extract_escalation(text: &str) -> Option<(String, Vec<DecisionOption>)> {
+    let mentions = parse_mentions(text);
+    if !mentions.iter().any(|m| m == "human") {
+        return None;
+    }
+    let reason = text
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("需要人工决策")
+        .trim()
+        .chars()
+        .take(200)
+        .collect::<String>();
+
+    let options = vec![
+        DecisionOption {
+            id: "continue".to_string(),
+            label: "批准继续执行".to_string(),
+            detail: "按当前建议方向继续推进".to_string(),
+            recommended: true,
+        },
+        DecisionOption {
+            id: "extend_2".to_string(),
+            label: "延长 2 轮讨论".to_string(),
+            detail: "允许成员间再协作 2 轮".to_string(),
+            recommended: false,
+        },
+    ];
+    Some((reason, options))
+}
+
+impl AgentRunner for HermesCliRunner {
+    fn adapter_type(&self) -> &'static str {
+        adapter::CLI_HERMES
+    }
+
+    fn run<'a>(
+        &'a self,
+        req: RunRequest,
+        tx: mpsc::UnboundedSender<AgentEvent>,
+        mut cancel: watch::Receiver<bool>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let bin = self.resolve_bin(&req);
+            let _ = tx.send(AgentEvent::StatusChanged {
+                status: AgentStatus::Thinking,
+                label: "正在构建任务上下文".to_string(),
+            });
+
+            // Build prompt with anti-sycophancy & structured output guardrails.
+            let mut full_prompt = String::new();
+            if !req.agent.system_prompt.trim().is_empty() {
+                full_prompt.push_str("【角色定位】\n");
+                full_prompt.push_str(req.agent.system_prompt.trim());
+                full_prompt.push_str("\n\n");
+            }
+            if req.anti_sycophancy {
+                full_prompt.push_str(
+                    "【严格审查约束】禁止空泛赞美；若发现边界条件、并发、性能或安全风险，必须明确指出至少 2 点具体问题。\n\n",
+                );
+            }
+            full_prompt.push_str(&req.prompt);
+            full_prompt.push_str(
+                "\n\n【协作规范】若遇到根本性需求歧义、权限受限或无法独立解决的阻塞，请在回复中明确 @human 说明卡点与可选方案。最终回复控制在 500 字以内。",
+            );
+
+            // Write prompt to temp UTF-8 file (avoids Windows 8191-char limit & leading `-` bugs).
+            let prompt_path: PathBuf = std::env::temp_dir()
+                .join(format!("agora_prompt_{}.txt", uuid::Uuid::new_v4()));
+            tokio::fs::write(&prompt_path, full_prompt.as_bytes())
+                .await
+                .with_context(|| format!("write temp prompt file {}", prompt_path.display()))?;
+
+            let session_source = req
+                .agent
+                .adapter_config
+                .get("session_source")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tool");
+
+            let mut cmd = hidden_tokio_command(&bin);
+            cmd.env("PYTHONIOENCODING", "utf-8")
+                .env("PYTHONUTF8", "1")
+                .arg("chat")
+                .arg("--query-file")
+                .arg(&prompt_path)
+                .arg("-Q")
+                .arg("--oneshot")
+                .arg("--format")
+                .arg("stream-json")
+                .arg("--source")
+                .arg(session_source)
+                .arg("--in")
+                .arg(&req.cwd)
+                .arg("--yolo")
+                .arg("--max-turns")
+                .arg(req.max_turns.to_string())
+                .arg("--run-budget")
+                .arg(req.run_budget_secs.to_string());
+
+            if req.agent.write_mode == crate::models::WriteMode::Worktree {
+                cmd.arg("--checkpoints");
+            }
+            if let Some(m) = req.agent.model.as_deref().filter(|s| !s.is_empty()) {
+                cmd.arg("-m").arg(m);
+            }
+            if let Some(r) = req.agent.reasoning.as_deref().filter(|s| !s.is_empty()) {
+                cmd.arg("--reasoning").arg(r);
+            }
+            if let Some(img) = req.image_path.as_deref().filter(|s| !s.is_empty()) {
+                cmd.arg("--image").arg(img);
+            }
+            if let Some(sid) = req
+                .agent
+                .external_session_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                cmd.arg("--resume").arg(sid);
+            }
+
+            cmd.stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&prompt_path).await;
+                    let _ = tx.send(AgentEvent::Error {
+                        message: format!("无法启动 Hermes ({bin}): {e}"),
+                    });
+                    return Err(e.into());
+                }
+            };
+
+            // Bind child process to Windows Job Object so Stop/Drop kills entire tree.
+            #[cfg(windows)]
+            let _job_guard = match crate::runner::WindowsJobGuard::new() {
+                Ok(g) => {
+                    if let Some(pid) = child.id() {
+                        let _ = g.assign_pid(pid);
+                    }
+                    Some(g)
+                }
+                Err(_) => None,
+            };
+
+            let _ = tx.send(AgentEvent::StatusChanged {
+                status: AgentStatus::Working,
+                label: "正在执行任务".to_string(),
+            });
+
+            let stdout = child.stdout.take().expect("piped stdout");
+            // Drain stderr concurrently so the OS pipe buffer can never fill and deadlock the child.
+            let stderr_task = child.stderr.take().map(|stderr| {
+                tokio::spawn(async move {
+                    let mut err_lines = BufReader::new(stderr).lines();
+                    let mut buf = String::new();
+                    while let Ok(Some(l)) = err_lines.next_line().await {
+                        if buf.len() < 2048 {
+                            buf.push_str(&l);
+                            buf.push('\n');
+                        }
+                    }
+                    buf
+                })
+            });
+            let mut lines = BufReader::new(stdout).lines();
+
+            let mut accumulated = String::new();
+            let mut final_text: Option<String> = None;
+            let mut exact_usage = false;
+            let mut error_counts: HashMap<String, usize> = HashMap::new();
+            let mut loop_tripped = false;
+
+            let deadline = tokio::time::sleep(std::time::Duration::from_secs(
+                req.run_budget_secs + 30,
+            ));
+            tokio::pin!(deadline);
+
+            loop {
+                tokio::select! {
+                    _ = &mut deadline => {
+                        let _ = child.kill().await;
+                        let _ = tx.send(AgentEvent::Error {
+                            message: format!("任务超过预算时长 ({}s)，已自动熔断", req.run_budget_secs),
+                        });
+                        let _ = tokio::fs::remove_file(&prompt_path).await;
+                        return Ok(());
+                    }
+                    _ = cancel.changed() => {
+                        if *cancel.borrow() {
+                            let _ = child.kill().await;
+                            let _ = tx.send(AgentEvent::Error {
+                                message: "任务已被用户中止".to_string(),
+                            });
+                            let _ = tokio::fs::remove_file(&prompt_path).await;
+                            return Ok(());
+                        }
+                    }
+                    next = lines.next_line() => {
+                        match next {
+                            Ok(Some(line)) => {
+                                match parse_stream_json_line(&line) {
+                                    StreamLine::SessionId(sid) => {
+                                        let _ = tx.send(AgentEvent::SessionId { session_id: sid });
+                                    }
+                                    StreamLine::ToolUse { tool, summary } => {
+                                        let _ = tx.send(AgentEvent::ToolUse { tool, summary });
+                                    }
+                                    StreamLine::ToolError { key, message } => {
+                                        let count = error_counts.entry(key).or_insert(0);
+                                        *count += 1;
+                                        let _ = tx.send(AgentEvent::ToolUse {
+                                            tool: "error".to_string(),
+                                            summary: message.chars().take(120).collect(),
+                                        });
+                                        if *count >= LOOP_BREAKER_THRESHOLD {
+                                            loop_tripped = true;
+                                            let _ = child.kill().await;
+                                            let _ = tx.send(AgentEvent::DecisionRequested {
+                                                reason: format!(
+                                                    "检测到 @{} 连续 {} 次遇到相同错误，已触发死循环熔断：{}",
+                                                    req.agent.handle,
+                                                    LOOP_BREAKER_THRESHOLD,
+                                                    message.chars().take(120).collect::<String>()
+                                                ),
+                                                options: vec![
+                                                    DecisionOption {
+                                                        id: "ask_agy".to_string(),
+                                                        label: "呼叫 @agy 会诊".to_string(),
+                                                        detail: "将错误上下文交给 @agy 诊断".to_string(),
+                                                        recommended: true,
+                                                    },
+                                                    DecisionOption {
+                                                        id: "retry".to_string(),
+                                                        label: "人工补充提示后重试".to_string(),
+                                                        detail: "在下方输入框给出新约束".to_string(),
+                                                        recommended: false,
+                                                    },
+                                                ],
+                                            });
+                                            break;
+                                        }
+                                    }
+                                    StreamLine::TextDelta(t) => {
+                                        if !accumulated.is_empty() {
+                                            accumulated.push('\n');
+                                        }
+                                        accumulated.push_str(&t);
+                                        let _ = tx.send(AgentEvent::TextDelta { text: t });
+                                    }
+                                    StreamLine::FinalText(t) => {
+                                        final_text = Some(t);
+                                    }
+                                    StreamLine::Usage { input, output, cost_usd } => {
+                                        exact_usage = true;
+                                        let cost = cost_usd.unwrap_or_else(|| {
+                                            ((input + output) as f64 / 1000.0) * FALLBACK_COST_PER_1K
+                                        });
+                                        let _ = tx.send(AgentEvent::Usage {
+                                            input_tokens: input,
+                                            output_tokens: output,
+                                            cost_usd: cost,
+                                            source: "stream_json".to_string(),
+                                        });
+                                    }
+                                    StreamLine::Ignored => {}
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                let _ = tx.send(AgentEvent::Error {
+                                    message: format!("读取输出流失败: {e}"),
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let status = child.wait().await;
+            let stderr_tail = match stderr_task {
+                Some(h) => h.await.unwrap_or_default(),
+                None => String::new(),
+            };
+            let _ = tokio::fs::remove_file(&prompt_path).await;
+
+            if loop_tripped {
+                return Ok(());
+            }
+
+            let reply = final_text.unwrap_or(accumulated).trim().to_string();
+            if !exact_usage {
+                let est_in = (full_prompt.chars().count() as i64 / 3).max(1);
+                let est_out = (reply.chars().count() as i64 / 3).max(1);
+                let cost = ((est_in + est_out) as f64 / 1000.0) * FALLBACK_COST_PER_1K;
+                let _ = tx.send(AgentEvent::Usage {
+                    input_tokens: est_in,
+                    output_tokens: est_out,
+                    cost_usd: cost,
+                    source: "estimate".to_string(),
+                });
+            }
+
+            if reply.is_empty() {
+                if let Ok(st) = status {
+                    if !st.success() {
+                        let detail = stderr_tail.trim();
+                        let msg = if detail.is_empty() {
+                            format!("Hermes 异常退出 (code: {:?})", st.code())
+                        } else {
+                            format!("Hermes 异常退出 (code: {:?}): {}", st.code(), detail)
+                        };
+                        let _ = tx.send(AgentEvent::Error { message: msg });
+                        return Ok(());
+                    }
+                }
+            }
+
+            if let Some((reason, options)) = extract_escalation(&reply) {
+                let _ = tx.send(AgentEvent::DecisionRequested { reason, options });
+            }
+
+            let mentions = parse_mentions(&reply);
+            let _ = tx.send(AgentEvent::FinalReply {
+                summary: reply,
+                mentions,
+            });
+            let _ = tx.send(AgentEvent::StatusChanged {
+                status: AgentStatus::Idle,
+                label: "空闲".to_string(),
+            });
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_stream_json_events() {
+        assert_eq!(
+            parse_stream_json_line(r#"{"type":"tool_call","name":"read_file","summary":"src/main.rs"}"#),
+            StreamLine::ToolUse {
+                tool: "read_file".into(),
+                summary: "src/main.rs".into()
+            }
+        );
+        assert_eq!(
+            parse_stream_json_line(r#"{"type":"usage","input_tokens":1200,"output_tokens":300}"#),
+            StreamLine::Usage {
+                input: 1200,
+                output: 300,
+                cost_usd: None
+            }
+        );
+        assert_eq!(
+            parse_stream_json_line("session_id: sess_abc123"),
+            StreamLine::SessionId("sess_abc123".into())
+        );
+        assert_eq!(
+            parse_stream_json_line(r#"{"type":"final","content":"Done @agy"}"#),
+            StreamLine::FinalText("Done @agy".into())
+        );
+    }
+
+    #[test]
+    fn detects_human_escalation() {
+        assert!(extract_escalation("一切正常 @agy").is_none());
+        let esc = extract_escalation("@human 数据库迁移有破坏性风险，请确认");
+        assert!(esc.is_some());
+    }
+}

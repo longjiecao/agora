@@ -1,14 +1,24 @@
 //! Agora core library.
 //!
-//! Layering (no Tauri dependency here so everything is unit-testable):
+//! Layering (zero Tauri dependency so every module is unit-testable):
 //! - [`models`]   shared domain types
 //! - [`proc`]     Windows hidden-console process helpers
 //! - [`db`]       SQLite (WAL) storage + crash recovery
 //! - [`worktree`] git worktree engine (create w/ .env copy, diff, precheck, merge)
+//! - [`ipc`]      single-instance Windows Named Pipe JSON-RPC IPC
+//! - [`runner`]   pluggable AgentRunner trait + Windows Job Object guard
+//! - [`runners`]  concrete engine adapters (Hermes CLI, extensible to Claude/Codex/HTTP)
+//! - [`assets`]   zero-duplication Skill & MCP discovery/distillation
+//! - [`hub`]      group-chat orchestrator + MCP JSON-RPC 2.0 server
 
+pub mod assets;
 pub mod db;
+pub mod hub;
+pub mod ipc;
 pub mod models;
 pub mod proc;
+pub mod runner;
+pub mod runners;
 pub mod worktree;
 
 pub use models::*;

@@ -1,0 +1,65 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  Agent,
+  BootstrapPayload,
+  CollabMode,
+  HubEvent,
+  McpServerRecord,
+  MergeOutcome,
+  MergePrecheck,
+  Message,
+  Room,
+  RoomSnapshot,
+  SkillRecord,
+  WorktreeDiff,
+} from "./types";
+
+export const api = {
+  bootstrap: () => invoke<BootstrapPayload>("cmd_bootstrap"),
+  createRoom: (name: string, repoPath: string) =>
+    invoke<Room>("cmd_create_room", { name, repoPath }),
+  getRoomSnapshot: (roomId: string) =>
+    invoke<RoomSnapshot>("cmd_get_room_snapshot", { roomId }),
+  updateRoomSettings: (args: {
+    room_id: string;
+    collab_mode: CollabMode;
+    lead_agent_id: string | null;
+    max_auto_hops: number;
+    anti_sycophancy: boolean;
+    worktree_env_files: string[];
+  }) => invoke<Room>("cmd_update_room_settings", { args }),
+  addAgent: (agent: Agent) => invoke<Agent>("cmd_add_agent", { agent }),
+  postMessage: (roomId: string, text: string, imagePath: string | null = null) =>
+    invoke<Message>("cmd_post_message", { roomId, text, imagePath }),
+  approvePlan: (roomId: string, msgId: string) =>
+    invoke<void>("cmd_approve_plan", { roomId, msgId }),
+  resolveDecision: (
+    roomId: string,
+    msgId: string,
+    choiceId: string,
+    customNote: string | null = null,
+  ) => invoke<void>("cmd_resolve_decision", { roomId, msgId, choiceId, customNote }),
+  steerAgent: (roomId: string, agentHandle: string, instruction: string) =>
+    invoke<void>("cmd_steer_agent", { roomId, agentHandle, instruction }),
+  stopRoom: (roomId: string) => invoke<number>("cmd_stop_room", { roomId }),
+  inspectWorktree: (roomId: string, worktreeId: string) =>
+    invoke<WorktreeDiff>("cmd_inspect_worktree", { roomId, worktreeId }),
+  precheckMerge: (roomId: string, worktreeId: string) =>
+    invoke<MergePrecheck>("cmd_precheck_merge", { roomId, worktreeId }),
+  mergeWorktree: (roomId: string, worktreeId: string, cleanupAfter: boolean) =>
+    invoke<MergeOutcome>("cmd_merge_worktree", { roomId, worktreeId, cleanupAfter }),
+  verifyWorktree: (roomId: string, worktreeId: string, skipStart = true) =>
+    invoke<Record<string, unknown>>("cmd_verify_worktree", {
+      roomId,
+      worktreeId,
+      skipStart,
+    }),
+  syncAssets: () => invoke<[SkillRecord[], McpServerRecord[]]>("cmd_sync_assets"),
+  saveDistilledSkill: (name: string, scope: string, markdown: string) =>
+    invoke<SkillRecord>("cmd_save_distilled_skill", { name, scope, markdown }),
+  savePastedImage: (bytes: number[]) =>
+    invoke<string>("cmd_save_pasted_image", { bytes }),
+  subscribeEvents: (cb: (ev: HubEvent) => void): Promise<UnlistenFn> =>
+    listen<HubEvent>("agora://event", (e) => cb(e.payload)),
+};

@@ -1,1 +1,1268 @@
-//! PLACEHOLDER — to be implemented (see docs/tasks/hermes_task_db.md).
+//! SQLite WAL storage layer for Agora.
+//!
+//! A single [`Db`] wraps a `rusqlite::Connection` behind a `std::sync::Mutex`
+//! so it is `Send + Sync` and can be shared via `Arc<Db>` across Tokio tasks
+//! and Tauri state. All writes go through the same mutex, so the process never
+//! contends with itself; WAL mode lets concurrent readers (other processes)
+//! proceed without blocking the writer.
+
+use std::path::Path;
+
+use anyhow::Result;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+use crate::models::{
+    adapter, new_id, now_ms, Agent, AgentStatus, ChainStatus, CollabMode, DispatchPlan, Message,
+    MsgType, Room, RoomStatus, TurnChain, UsageEntry, UsageSummary, VerifyStatus, WorktreeRecord,
+    WorktreeStatus, WriteMode,
+};
+
+/// A thread-safe SQLite database handle.
+pub struct Db {
+    conn: std::sync::Mutex<Connection>,
+}
+
+/// A registered skill (mirrors the `skills_registry` table).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillRecord {
+    pub name: String,
+    pub scope: String,
+    pub canonical_path: String,
+    pub description: String,
+    pub updated_at: i64,
+}
+
+/// A registered MCP server (mirrors the `mcp_servers_registry` table).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerRecord {
+    pub id: String,
+    pub transport: String,
+    pub config: serde_json::Value,
+    pub lazy: bool,
+    pub allowed_agents: Vec<String>,
+    pub enabled: bool,
+}
+
+// Column lists keep SELECT statements in sync with the row mappers below.
+const ROOM_COLS: &str = "id, name, repo_path, base_branch, collab_mode, lead_agent_id, \
+     max_auto_hops, anti_sycophancy, rolling_summary, worktree_env_files, status, created_at";
+const AGENT_COLS: &str = "id, room_id, handle, display_name, adapter_type, model, reasoning, \
+     write_mode, system_prompt, external_session_id, adapter_config_json, capabilities_json, status";
+const WORKTREE_COLS: &str = "id, room_id, agent_id, branch_name, worktree_path, base_commit, \
+     verify_status, verify_summary_json, status, created_at";
+const CHAIN_COLS: &str = "id, room_id, root_message_id, auto_hops, status, pending_plan_json, \
+     created_at";
+const MESSAGE_COLS: &str = "id, room_id, chain_id, reply_to_id, sender_handle, msg_type, \
+     mentions_json, summary_text, detail_json, is_resolved, created_at";
+
+// ---------------------------------------------------------------------------
+// JSON helpers
+// ---------------------------------------------------------------------------
+
+fn to_json<T: Serialize>(value: &T) -> Result<String> {
+    Ok(serde_json::to_string(value)?)
+}
+
+fn opt_json<T: serde::de::DeserializeOwned>(raw: Option<String>) -> Option<T> {
+    raw.and_then(|s| serde_json::from_str(&s).ok())
+}
+
+fn json_or_default<T: serde::de::DeserializeOwned + Default>(raw: &str) -> T {
+    serde_json::from_str(raw).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// Row mappers
+// ---------------------------------------------------------------------------
+
+fn room_from_row(row: &rusqlite::Row) -> rusqlite::Result<Room> {
+    let env: String = row.get("worktree_env_files")?;
+    Ok(Room {
+        id: row.get("id")?,
+        name: row.get("name")?,
+        repo_path: row.get("repo_path")?,
+        base_branch: row.get("base_branch")?,
+        collab_mode: CollabMode::parse(&row.get::<_, String>("collab_mode")?),
+        lead_agent_id: row.get("lead_agent_id")?,
+        max_auto_hops: row.get("max_auto_hops")?,
+        anti_sycophancy: row.get("anti_sycophancy")?,
+        rolling_summary: row.get("rolling_summary")?,
+        worktree_env_files: json_or_default(&env),
+        status: RoomStatus::parse(&row.get::<_, String>("status")?),
+        created_at: row.get("created_at")?,
+    })
+}
+
+fn agent_from_row(row: &rusqlite::Row) -> rusqlite::Result<Agent> {
+    let cfg: String = row.get("adapter_config_json")?;
+    let caps: String = row.get("capabilities_json")?;
+    Ok(Agent {
+        id: row.get("id")?,
+        room_id: row.get("room_id")?,
+        handle: row.get("handle")?,
+        display_name: row.get("display_name")?,
+        adapter_type: row.get("adapter_type")?,
+        model: row.get("model")?,
+        reasoning: row.get("reasoning")?,
+        write_mode: WriteMode::parse(&row.get::<_, String>("write_mode")?),
+        system_prompt: row.get("system_prompt")?,
+        external_session_id: row.get("external_session_id")?,
+        adapter_config: json_or_default(&cfg),
+        capabilities: json_or_default(&caps),
+        status: AgentStatus::parse(&row.get::<_, String>("status")?),
+    })
+}
+
+fn worktree_from_row(row: &rusqlite::Row) -> rusqlite::Result<WorktreeRecord> {
+    let summary: Option<String> = row.get("verify_summary_json")?;
+    Ok(WorktreeRecord {
+        id: row.get("id")?,
+        room_id: row.get("room_id")?,
+        agent_id: row.get("agent_id")?,
+        branch_name: row.get("branch_name")?,
+        worktree_path: row.get("worktree_path")?,
+        base_commit: row.get("base_commit")?,
+        verify_status: VerifyStatus::parse(&row.get::<_, String>("verify_status")?),
+        verify_summary: opt_json(summary),
+        status: WorktreeStatus::parse(&row.get::<_, String>("status")?),
+        created_at: row.get("created_at")?,
+    })
+}
+
+fn chain_from_row(row: &rusqlite::Row) -> rusqlite::Result<TurnChain> {
+    let plan: Option<String> = row.get("pending_plan_json")?;
+    Ok(TurnChain {
+        id: row.get("id")?,
+        room_id: row.get("room_id")?,
+        root_message_id: row.get("root_message_id")?,
+        auto_hops: row.get("auto_hops")?,
+        status: ChainStatus::parse(&row.get::<_, String>("status")?),
+        pending_plan: opt_json(plan),
+        created_at: row.get("created_at")?,
+    })
+}
+
+fn message_from_row(row: &rusqlite::Row) -> rusqlite::Result<Message> {
+    let mentions: String = row.get("mentions_json")?;
+    let detail: Option<String> = row.get("detail_json")?;
+    Ok(Message {
+        id: row.get("id")?,
+        room_id: row.get("room_id")?,
+        chain_id: row.get("chain_id")?,
+        reply_to_id: row.get("reply_to_id")?,
+        sender_handle: row.get("sender_handle")?,
+        msg_type: MsgType::parse(&row.get::<_, String>("msg_type")?),
+        mentions: json_or_default(&mentions),
+        summary_text: row.get("summary_text")?,
+        detail: opt_json(detail),
+        is_resolved: row.get("is_resolved")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Constructors & migration
+// ---------------------------------------------------------------------------
+
+impl Db {
+    /// Open (or create) the database at `path`, enabling WAL mode, foreign
+    /// keys, a 5s busy timeout, then run migrations.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = Connection::open(path)?;
+        let db = Self {
+            conn: std::sync::Mutex::new(conn),
+        };
+        db.configure()?;
+        db.migrate()?;
+        Ok(db)
+    }
+
+    /// Open an in-memory database (used by tests).
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        let db = Self {
+            conn: std::sync::Mutex::new(conn),
+        };
+        db.configure()?;
+        db.migrate()?;
+        Ok(db)
+    }
+
+    fn configure(&self) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+        Ok(())
+    }
+
+    fn migrate(&self) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS rooms (
+                id                TEXT PRIMARY KEY,
+                name              TEXT NOT NULL,
+                repo_path         TEXT NOT NULL UNIQUE,
+                base_branch       TEXT NOT NULL DEFAULT 'main',
+                collab_mode       TEXT NOT NULL DEFAULT 'lead',
+                lead_agent_id     TEXT,
+                max_auto_hops     INTEGER NOT NULL DEFAULT 0,
+                anti_sycophancy   INTEGER NOT NULL DEFAULT 1,
+                rolling_summary   TEXT NOT NULL DEFAULT '',
+                worktree_env_files TEXT NOT NULL DEFAULT '[]',
+                status            TEXT NOT NULL DEFAULT 'idle',
+                created_at        INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS agents (
+                id                   TEXT PRIMARY KEY,
+                room_id              TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+                handle               TEXT NOT NULL,
+                display_name         TEXT NOT NULL,
+                adapter_type         TEXT NOT NULL,
+                model                TEXT,
+                reasoning            TEXT,
+                write_mode           TEXT NOT NULL DEFAULT 'read_only',
+                system_prompt        TEXT NOT NULL DEFAULT '',
+                external_session_id  TEXT,
+                adapter_config_json  TEXT NOT NULL DEFAULT '{}',
+                capabilities_json    TEXT NOT NULL DEFAULT '{}',
+                status               TEXT NOT NULL DEFAULT 'offline',
+                UNIQUE(room_id, handle)
+            );
+
+            CREATE TABLE IF NOT EXISTS worktrees (
+                id                  TEXT PRIMARY KEY,
+                room_id             TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+                agent_id            TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+                branch_name         TEXT NOT NULL,
+                worktree_path       TEXT NOT NULL,
+                base_commit         TEXT NOT NULL DEFAULT '',
+                verify_status       TEXT NOT NULL DEFAULT 'none',
+                verify_summary_json TEXT,
+                status              TEXT NOT NULL DEFAULT 'active',
+                created_at          INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS turn_chains (
+                id                TEXT PRIMARY KEY,
+                room_id           TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+                root_message_id   TEXT NOT NULL,
+                auto_hops         INTEGER NOT NULL DEFAULT 0,
+                status            TEXT NOT NULL DEFAULT 'active',
+                pending_plan_json TEXT,
+                created_at        INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                id            TEXT PRIMARY KEY,
+                room_id       TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+                chain_id      TEXT REFERENCES turn_chains(id) ON DELETE SET NULL,
+                reply_to_id   TEXT REFERENCES messages(id) ON DELETE SET NULL,
+                sender_handle TEXT NOT NULL,
+                msg_type      TEXT NOT NULL DEFAULT 'chat',
+                mentions_json TEXT NOT NULL DEFAULT '[]',
+                summary_text  TEXT NOT NULL DEFAULT '',
+                detail_json   TEXT,
+                is_resolved   INTEGER NOT NULL DEFAULT 0,
+                created_at    INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_messages_room_time
+                ON messages(room_id, created_at);
+
+            CREATE TABLE IF NOT EXISTS usage_ledger (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                date_str      TEXT NOT NULL,
+                room_id       TEXT,
+                agent_handle  TEXT NOT NULL,
+                model         TEXT,
+                input_tokens  INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cost_usd      REAL NOT NULL DEFAULT 0,
+                source        TEXT NOT NULL DEFAULT 'estimate',
+                created_at    INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS skills_registry (
+                name           TEXT PRIMARY KEY,
+                scope          TEXT NOT NULL,
+                canonical_path TEXT NOT NULL,
+                description    TEXT NOT NULL DEFAULT '',
+                updated_at     INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS mcp_servers_registry (
+                id                  TEXT PRIMARY KEY,
+                transport           TEXT NOT NULL,
+                config_json         TEXT NOT NULL DEFAULT '{}',
+                lazy                INTEGER NOT NULL DEFAULT 0,
+                allowed_agents_json TEXT NOT NULL DEFAULT '[]',
+                enabled             INTEGER NOT NULL DEFAULT 1
+            );",
+        )?;
+        Ok(())
+    }
+
+    /// Lock the underlying connection, mapping a poisoned mutex to an error.
+    fn conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("database connection mutex poisoned"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rooms
+// ---------------------------------------------------------------------------
+
+impl Db {
+    pub fn create_room(&self, room: &Room) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO rooms (id, name, repo_path, base_branch, collab_mode, lead_agent_id,
+                                max_auto_hops, anti_sycophancy, rolling_summary,
+                                worktree_env_files, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                room.id,
+                room.name,
+                room.repo_path,
+                room.base_branch,
+                room.collab_mode.as_str(),
+                room.lead_agent_id.as_deref(),
+                room.max_auto_hops,
+                room.anti_sycophancy,
+                room.rolling_summary,
+                to_json(&room.worktree_env_files)?,
+                room.status.as_str(),
+                room.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_rooms(&self) -> Result<Vec<Room>> {
+        let conn = self.conn()?;
+        let mut stmt =
+            conn.prepare(&format!("SELECT {ROOM_COLS} FROM rooms ORDER BY created_at ASC"))?;
+        let rows = stmt
+            .query_map([], room_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_room(&self, id: &str) -> Result<Option<Room>> {
+        let conn = self.conn()?;
+        let row = conn
+            .query_row(
+                &format!("SELECT {ROOM_COLS} FROM rooms WHERE id = ?1"),
+                params![id],
+                room_from_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_room_settings(
+        &self,
+        room_id: &str,
+        collab_mode: CollabMode,
+        lead_agent_id: Option<&str>,
+        max_auto_hops: i64,
+        anti_sycophancy: bool,
+        worktree_env_files: &[String],
+    ) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE rooms
+             SET collab_mode = ?2, lead_agent_id = ?3, max_auto_hops = ?4,
+                 anti_sycophancy = ?5, worktree_env_files = ?6
+             WHERE id = ?1",
+            params![
+                room_id,
+                collab_mode.as_str(),
+                lead_agent_id,
+                max_auto_hops,
+                anti_sycophancy,
+                to_json(&worktree_env_files.to_vec())?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_room_status(&self, room_id: &str, status: RoomStatus) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE rooms SET status = ?2 WHERE id = ?1",
+            params![room_id, status.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_room_summary(&self, room_id: &str, summary: &str) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE rooms SET rolling_summary = ?2 WHERE id = ?1",
+            params![room_id, summary],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_room(&self, room_id: &str) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute("DELETE FROM rooms WHERE id = ?1", params![room_id])?;
+        Ok(())
+    }
+
+    /// Insert the three default agents for a freshly created room and set the
+    /// room's `lead_agent_id` to `@agy`'s id. Returns the inserted agents.
+    /// `@agy` (MCP client, read-only, lead), `@hermes-arch` (read-only,
+    /// high reasoning) and `@hermes-coder` (worktree, medium reasoning).
+    pub fn seed_default_agents(&self, room_id: &str) -> Result<Vec<Agent>> {
+        let now = now_ms();
+        let make = |handle: &str,
+                        display_name: &str,
+                        adapter_type: &str,
+                        write_mode: WriteMode,
+                        reasoning: Option<&str>| Agent {
+            id: new_id(),
+            room_id: room_id.to_string(),
+            handle: handle.to_string(),
+            display_name: display_name.to_string(),
+            adapter_type: adapter_type.to_string(),
+            model: None,
+            reasoning: reasoning.map(|s| s.to_string()),
+            write_mode,
+            system_prompt: String::new(),
+            external_session_id: None,
+            adapter_config: serde_json::json!({}),
+            capabilities: serde_json::json!({}),
+            status: AgentStatus::Idle,
+        };
+
+        // `@agy` is the lead agent (referenced by rooms.lead_agent_id).
+        let mut agy = make(
+            "agy",
+            "AGY (Lead)",
+            adapter::MCP_CLIENT,
+            WriteMode::ReadOnly,
+            None,
+        );
+        agy.capabilities = serde_json::json!({ "lead": true, "created_at": now });
+        let arch = make(
+            "hermes-arch",
+            "Hermes Architect",
+            adapter::CLI_HERMES,
+            WriteMode::ReadOnly,
+            Some("high"),
+        );
+        let coder = make(
+            "hermes-coder",
+            "Hermes Coder",
+            adapter::CLI_HERMES,
+            WriteMode::Worktree,
+            Some("medium"),
+        );
+
+        self.upsert_agent(&agy)?;
+        self.upsert_agent(&arch)?;
+        self.upsert_agent(&coder)?;
+
+        {
+            let conn = self.conn()?;
+            let lead_id: String = conn.query_row(
+                "SELECT id FROM agents WHERE room_id = ?1 AND handle = 'agy'",
+                params![room_id],
+                |row| row.get(0),
+            )?;
+            conn.execute(
+                "UPDATE rooms SET lead_agent_id = ?2 WHERE id = ?1",
+                params![room_id, lead_id],
+            )?;
+        }
+
+        Ok(vec![agy, arch, coder])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Agents
+// ---------------------------------------------------------------------------
+
+impl Db {
+    /// Insert or update an agent keyed by `(room_id, handle)`. Runtime state
+    /// (`status`, `external_session_id`) is intentionally NOT clobbered on
+    /// conflict — use the dedicated update methods for those.
+    pub fn upsert_agent(&self, agent: &Agent) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO agents (id, room_id, handle, display_name, adapter_type, model,
+                                 reasoning, write_mode, system_prompt, external_session_id,
+                                 adapter_config_json, capabilities_json, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(room_id, handle) DO UPDATE SET
+                 display_name = excluded.display_name,
+                 adapter_type = excluded.adapter_type,
+                 model = excluded.model,
+                 reasoning = excluded.reasoning,
+                 write_mode = excluded.write_mode,
+                 system_prompt = excluded.system_prompt,
+                 adapter_config_json = excluded.adapter_config_json,
+                 capabilities_json = excluded.capabilities_json",
+            params![
+                agent.id,
+                agent.room_id,
+                agent.handle,
+                agent.display_name,
+                agent.adapter_type,
+                agent.model.as_deref(),
+                agent.reasoning.as_deref(),
+                agent.write_mode.as_str(),
+                agent.system_prompt,
+                agent.external_session_id.as_deref(),
+                to_json(&agent.adapter_config)?,
+                to_json(&agent.capabilities)?,
+                agent.status.as_str(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_agents(&self, room_id: &str) -> Result<Vec<Agent>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {AGENT_COLS} FROM agents WHERE room_id = ?1 ORDER BY handle ASC"
+        ))?;
+        let rows = stmt
+            .query_map(params![room_id], agent_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_agent_by_handle(&self, room_id: &str, handle: &str) -> Result<Option<Agent>> {
+        let conn = self.conn()?;
+        let row = conn
+            .query_row(
+                &format!("SELECT {AGENT_COLS} FROM agents WHERE room_id = ?1 AND handle = ?2"),
+                params![room_id, handle],
+                agent_from_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn update_agent_status(&self, agent_id: &str, status: AgentStatus) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE agents SET status = ?2 WHERE id = ?1",
+            params![agent_id, status.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_agent_session(&self, agent_id: &str, session_id: Option<&str>) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE agents SET external_session_id = ?2 WHERE id = ?1",
+            params![agent_id, session_id],
+        )?;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Worktrees
+// ---------------------------------------------------------------------------
+
+impl Db {
+    pub fn insert_worktree(&self, wt: &WorktreeRecord) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO worktrees (id, room_id, agent_id, branch_name, worktree_path,
+                                    base_commit, verify_status, verify_summary_json, status,
+                                    created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                wt.id,
+                wt.room_id,
+                wt.agent_id,
+                wt.branch_name,
+                wt.worktree_path,
+                wt.base_commit,
+                wt.verify_status.as_str(),
+                wt.verify_summary.as_ref().map(to_json).transpose()?,
+                wt.status.as_str(),
+                wt.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_worktrees(&self, room_id: &str) -> Result<Vec<WorktreeRecord>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {WORKTREE_COLS} FROM worktrees WHERE room_id = ?1 ORDER BY created_at ASC"
+        ))?;
+        let rows = stmt
+            .query_map(params![room_id], worktree_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_active_worktree_for_agent(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+    ) -> Result<Option<WorktreeRecord>> {
+        let conn = self.conn()?;
+        let row = conn
+            .query_row(
+                &format!(
+                    "SELECT {WORKTREE_COLS} FROM worktrees
+                     WHERE room_id = ?1 AND agent_id = ?2 AND status = 'active'
+                     ORDER BY created_at DESC LIMIT 1"
+                ),
+                params![room_id, agent_id],
+                worktree_from_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn update_worktree_status(&self, id: &str, status: WorktreeStatus) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE worktrees SET status = ?2 WHERE id = ?1",
+            params![id, status.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_worktree_verify(
+        &self,
+        id: &str,
+        verify_status: VerifyStatus,
+        summary: Option<&serde_json::Value>,
+    ) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE worktrees SET verify_status = ?2, verify_summary_json = ?3 WHERE id = ?1",
+            params![
+                id,
+                verify_status.as_str(),
+                summary.map(to_json).transpose()?,
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Turn chains
+// ---------------------------------------------------------------------------
+
+impl Db {
+    pub fn create_chain(&self, chain: &TurnChain) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO turn_chains (id, room_id, root_message_id, auto_hops, status,
+                                      pending_plan_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                chain.id,
+                chain.room_id,
+                chain.root_message_id,
+                chain.auto_hops,
+                chain.status.as_str(),
+                chain.pending_plan.as_ref().map(to_json).transpose()?,
+                chain.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_chain(&self, id: &str) -> Result<Option<TurnChain>> {
+        let conn = self.conn()?;
+        let row = conn
+            .query_row(
+                &format!("SELECT {CHAIN_COLS} FROM turn_chains WHERE id = ?1"),
+                params![id],
+                chain_from_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Bump the chain's auto-hop counter and return the new value.
+    pub fn increment_chain_hops(&self, id: &str) -> Result<i64> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE turn_chains SET auto_hops = auto_hops + 1 WHERE id = ?1",
+            params![id],
+        )?;
+        let hops: i64 = conn.query_row(
+            "SELECT auto_hops FROM turn_chains WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )?;
+        Ok(hops)
+    }
+
+    pub fn update_chain_status(&self, id: &str, status: ChainStatus) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE turn_chains SET status = ?2 WHERE id = ?1",
+            params![id, status.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_chain_pending_plan(
+        &self,
+        id: &str,
+        plan: Option<&DispatchPlan>,
+    ) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE turn_chains SET pending_plan_json = ?2 WHERE id = ?1",
+            params![id, plan.map(to_json).transpose()?],
+        )?;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+impl Db {
+    pub fn insert_message(&self, msg: &Message) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO messages (id, room_id, chain_id, reply_to_id, sender_handle, msg_type,
+                                   mentions_json, summary_text, detail_json, is_resolved,
+                                   created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                msg.id,
+                msg.room_id,
+                msg.chain_id.as_deref(),
+                msg.reply_to_id.as_deref(),
+                msg.sender_handle,
+                msg.msg_type.as_str(),
+                to_json(&msg.mentions)?,
+                msg.summary_text,
+                msg.detail.as_ref().map(to_json).transpose()?,
+                msg.is_resolved,
+                msg.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Return the most recent `limit` messages in chronological (ascending)
+    /// order, optionally only those created after `since_created_at`.
+    pub fn list_messages(
+        &self,
+        room_id: &str,
+        limit: usize,
+        since_created_at: Option<i64>,
+    ) -> Result<Vec<Message>> {
+        let conn = self.conn()?;
+        let mut rows: Vec<Message>;
+        match since_created_at {
+            Some(ts) => {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {MESSAGE_COLS} FROM messages
+                     WHERE room_id = ?1 AND created_at > ?2
+                     ORDER BY created_at DESC, id DESC LIMIT ?3"
+                ))?;
+                rows = stmt
+                    .query_map(params![room_id, ts, limit], message_from_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+            }
+            None => {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {MESSAGE_COLS} FROM messages
+                     WHERE room_id = ?1
+                     ORDER BY created_at DESC, id DESC LIMIT ?2"
+                ))?;
+                rows = stmt
+                    .query_map(params![room_id, limit], message_from_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+            }
+        }
+        rows.reverse();
+        Ok(rows)
+    }
+
+    /// Unresolved `dispatch_plan` / `decision_card` messages, optionally
+    /// scoped to a single room, oldest first.
+    pub fn list_pending_decisions(&self, room_id: Option<&str>) -> Result<Vec<Message>> {
+        let conn = self.conn()?;
+        let mut rows: Vec<Message>;
+        match room_id {
+            Some(rid) => {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {MESSAGE_COLS} FROM messages
+                     WHERE room_id = ?1 AND is_resolved = 0
+                       AND msg_type IN ('dispatch_plan', 'decision_card')
+                     ORDER BY created_at ASC, id ASC"
+                ))?;
+                rows = stmt
+                    .query_map(params![rid], message_from_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+            }
+            None => {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {MESSAGE_COLS} FROM messages
+                     WHERE is_resolved = 0
+                       AND msg_type IN ('dispatch_plan', 'decision_card')
+                     ORDER BY created_at ASC, id ASC"
+                ))?;
+                rows = stmt
+                    .query_map([], message_from_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+            }
+        }
+        rows.sort_by_key(|m| m.created_at);
+        Ok(rows)
+    }
+
+    pub fn mark_message_resolved(&self, msg_id: &str) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE messages SET is_resolved = 1 WHERE id = ?1",
+            params![msg_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_message_detail(
+        &self,
+        msg_id: &str,
+        summary_text: &str,
+        detail: Option<&serde_json::Value>,
+    ) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE messages SET summary_text = ?2, detail_json = ?3 WHERE id = ?1",
+            params![msg_id, summary_text, detail.map(to_json).transpose()?],
+        )?;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Usage ledger
+// ---------------------------------------------------------------------------
+
+impl Db {
+    pub fn record_usage(&self, entry: &UsageEntry) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO usage_ledger (date_str, room_id, agent_handle, model, input_tokens,
+                                       output_tokens, cost_usd, source, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                entry.date_str,
+                entry.room_id.as_deref(),
+                entry.agent_handle,
+                entry.model.as_deref(),
+                entry.input_tokens,
+                entry.output_tokens,
+                entry.cost_usd,
+                entry.source,
+                now_ms(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_usage_summary(&self, date_str: &str) -> Result<UsageSummary> {
+        let conn = self.conn()?;
+        let (total_cost_usd, input_tokens, output_tokens, calls): (f64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(cost_usd), 0), COALESCE(SUM(input_tokens), 0),
+                        COALESCE(SUM(output_tokens), 0), COUNT(*)
+                 FROM usage_ledger WHERE date_str = ?1",
+                params![date_str],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?;
+        Ok(UsageSummary {
+            date_str: date_str.to_string(),
+            total_cost_usd,
+            input_tokens,
+            output_tokens,
+            calls,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Crash recovery
+// ---------------------------------------------------------------------------
+
+impl Db {
+    /// Reconcile state left behind by an interrupted run. Returns
+    /// `(rooms_recovered, agents_recovered)`.
+    pub fn recover_interrupted_on_startup(&self) -> Result<(usize, usize)> {
+        let conn = self.conn()?;
+        let rooms = conn.execute(
+            "UPDATE rooms SET status = 'interrupted' WHERE status = 'running'",
+            params![],
+        )?;
+        let agents = conn.execute(
+            "UPDATE agents SET status = 'idle' WHERE status IN ('thinking', 'working')",
+            params![],
+        )?;
+        Ok((rooms, agents))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Skills & MCP registry
+// ---------------------------------------------------------------------------
+
+impl Db {
+    pub fn upsert_skill(&self, skill: &SkillRecord) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO skills_registry (name, scope, canonical_path, description, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(name) DO UPDATE SET
+                 scope = excluded.scope,
+                 canonical_path = excluded.canonical_path,
+                 description = excluded.description,
+                 updated_at = excluded.updated_at",
+            params![
+                skill.name,
+                skill.scope,
+                skill.canonical_path,
+                skill.description,
+                skill.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_skills(&self) -> Result<Vec<SkillRecord>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT name, scope, canonical_path, description, updated_at
+             FROM skills_registry ORDER BY name ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(SkillRecord {
+                    name: row.get(0)?,
+                    scope: row.get(1)?,
+                    canonical_path: row.get(2)?,
+                    description: row.get(3)?,
+                    updated_at: row.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn upsert_mcp_server(&self, server: &McpServerRecord) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO mcp_servers_registry (id, transport, config_json, lazy,
+                                               allowed_agents_json, enabled)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                 transport = excluded.transport,
+                 config_json = excluded.config_json,
+                 lazy = excluded.lazy,
+                 allowed_agents_json = excluded.allowed_agents_json,
+                 enabled = excluded.enabled",
+            params![
+                server.id,
+                server.transport,
+                to_json(&server.config)?,
+                server.lazy,
+                to_json(&server.allowed_agents)?,
+                server.enabled,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_mcp_servers(&self) -> Result<Vec<McpServerRecord>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, transport, config_json, lazy, allowed_agents_json, enabled
+             FROM mcp_servers_registry ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let cfg: String = row.get(2)?;
+                let allowed: String = row.get(4)?;
+                Ok(McpServerRecord {
+                    id: row.get(0)?,
+                    transport: row.get(1)?,
+                    config: json_or_default(&cfg),
+                    lazy: row.get(3)?,
+                    allowed_agents: json_or_default(&allowed),
+                    enabled: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::PlanTask;
+
+    fn assert_send_sync<T: Send + Sync>() {}
+    fn test_room() -> Room {
+        Room {
+            id: new_id(),
+            name: "test-room".to_string(),
+            repo_path: format!("/tmp/repo-{}", new_id()),
+            base_branch: "main".to_string(),
+            collab_mode: CollabMode::Lead,
+            lead_agent_id: None,
+            max_auto_hops: 2,
+            anti_sycophancy: true,
+            rolling_summary: String::new(),
+            worktree_env_files: vec![".env".to_string()],
+            status: RoomStatus::Idle,
+            created_at: now_ms(),
+        }
+    }
+
+    fn test_message(
+        room_id: &str,
+        sender: &str,
+        msg_type: MsgType,
+        created_at: i64,
+        is_resolved: bool,
+    ) -> Message {
+        Message {
+            id: new_id(),
+            room_id: room_id.to_string(),
+            chain_id: None,
+            reply_to_id: None,
+            sender_handle: sender.to_string(),
+            msg_type,
+            mentions: vec![],
+            summary_text: format!("msg at {created_at}"),
+            detail: None,
+            is_resolved,
+            created_at,
+        }
+    }
+
+    #[test]
+    fn open_in_memory_is_send_sync_and_seeds_agents() {
+        assert_send_sync::<Db>();
+        let db = Db::open_in_memory().unwrap();
+        let room = test_room();
+        db.create_room(&room).unwrap();
+        let seeded = db.seed_default_agents(&room.id).unwrap();
+        assert_eq!(seeded.len(), 3);
+
+        let agents = db.list_agents(&room.id).unwrap();
+        assert_eq!(agents.len(), 3);
+
+        let agy = db.get_agent_by_handle(&room.id, "agy").unwrap().unwrap();
+        assert_eq!(agy.adapter_type, "mcp_client");
+        assert_eq!(agy.write_mode, WriteMode::ReadOnly);
+
+        // `@agy` is set as the room's lead.
+        assert_eq!(
+            db.get_room(&room.id).unwrap().unwrap().lead_agent_id.as_deref(),
+            Some(agy.id.as_str())
+        );
+
+        let arch = db
+            .get_agent_by_handle(&room.id, "hermes-arch")
+            .unwrap()
+            .unwrap();
+        assert_eq!(arch.write_mode, WriteMode::ReadOnly);
+        assert_eq!(arch.reasoning.as_deref(), Some("high"));
+
+        let coder = db
+            .get_agent_by_handle(&room.id, "hermes-coder")
+            .unwrap()
+            .unwrap();
+        assert_eq!(coder.write_mode, WriteMode::Worktree);
+        assert_eq!(coder.reasoning.as_deref(), Some("medium"));
+
+        // Seeding again is idempotent thanks to UNIQUE(room_id, handle), and
+        // the lead link stays stable across re-seeds.
+        db.seed_default_agents(&room.id).unwrap();
+        assert_eq!(db.list_agents(&room.id).unwrap().len(), 3);
+        assert_eq!(
+            db.get_room(&room.id).unwrap().unwrap().lead_agent_id.as_deref(),
+            Some(agy.id.as_str())
+        );
+    }
+
+    #[test]
+    fn messages_ordering_and_pending_decisions() {
+        let db = Db::open_in_memory().unwrap();
+        let room = test_room();
+        db.create_room(&room).unwrap();
+
+        db.insert_message(&test_message(&room.id, "human", MsgType::Chat, 1000, true)).unwrap();
+        db.insert_message(&test_message(&room.id, "agy", MsgType::Chat, 2000, true)).unwrap();
+        db.insert_message(&test_message(&room.id, "agy", MsgType::DispatchPlan, 3000, false))
+            .unwrap();
+        db.insert_message(&test_message(&room.id, "agy", MsgType::DecisionCard, 4000, false))
+            .unwrap();
+
+        // Full list is chronological (ascending).
+        let all = db.list_messages(&room.id, 100, None).unwrap();
+        let times: Vec<i64> = all.iter().map(|m| m.created_at).collect();
+        assert_eq!(times, vec![1000, 2000, 3000, 4000]);
+
+        // `limit` keeps the most recent N.
+        let recent = db.list_messages(&room.id, 2, None).unwrap();
+        assert_eq!(
+            recent.iter().map(|m| m.created_at).collect::<Vec<_>>(),
+            vec![3000, 4000]
+        );
+
+        // `since_created_at` filters strictly by creation time.
+        let since = db.list_messages(&room.id, 100, Some(1500)).unwrap();
+        assert_eq!(
+            since.iter().map(|m| m.created_at).collect::<Vec<_>>(),
+            vec![2000, 3000, 4000]
+        );
+
+        // Two unresolved decisions.
+        let pending = db.list_pending_decisions(Some(&room.id)).unwrap();
+        assert_eq!(pending.len(), 2);
+        assert!(pending.iter().all(|m| !m.is_resolved));
+
+        // Resolve one, only the other remains.
+        let target = pending[0].id.clone();
+        db.mark_message_resolved(&target).unwrap();
+        let pending = db.list_pending_decisions(Some(&room.id)).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_ne!(pending[0].id, target);
+    }
+
+    #[test]
+    fn chain_hop_increment_and_roundtrip() {
+        let db = Db::open_in_memory().unwrap();
+        let room = test_room();
+        db.create_room(&room).unwrap();
+
+        let chain = TurnChain {
+            id: new_id(),
+            room_id: room.id.clone(),
+            root_message_id: new_id(),
+            auto_hops: 0,
+            status: ChainStatus::Active,
+            pending_plan: Some(DispatchPlan {
+                summary: "split work".to_string(),
+                tasks: vec![PlanTask {
+                    target: "hermes-coder".to_string(),
+                    worktree: true,
+                    task: "write tests".to_string(),
+                }],
+            }),
+            created_at: now_ms(),
+        };
+        db.create_chain(&chain).unwrap();
+
+        // Pending plan round-trips through JSON.
+        let loaded = db.get_chain(&chain.id).unwrap().unwrap();
+        let plan = loaded.pending_plan.unwrap();
+        assert_eq!(plan.summary, "split work");
+        assert_eq!(plan.tasks.len(), 1);
+        assert_eq!(plan.tasks[0].target, "hermes-coder");
+
+        assert_eq!(db.increment_chain_hops(&chain.id).unwrap(), 1);
+        assert_eq!(db.increment_chain_hops(&chain.id).unwrap(), 2);
+        assert_eq!(db.get_chain(&chain.id).unwrap().unwrap().auto_hops, 2);
+
+        db.update_chain_status(&chain.id, ChainStatus::Completed).unwrap();
+        assert_eq!(
+            db.get_chain(&chain.id).unwrap().unwrap().status,
+            ChainStatus::Completed
+        );
+    }
+
+    #[test]
+    fn usage_aggregation_sums_rows() {
+        let db = Db::open_in_memory().unwrap();
+        let room = test_room();
+        db.create_room(&room).unwrap();
+
+        let mk = |input: i64, output: i64, cost: f64| UsageEntry {
+            date_str: "2026-12-15".to_string(),
+            room_id: Some(room.id.clone()),
+            agent_handle: "hermes-coder".to_string(),
+            model: Some("gpt-4o".to_string()),
+            input_tokens: input,
+            output_tokens: output,
+            cost_usd: cost,
+            source: "stream_json".to_string(),
+        };
+        db.record_usage(&mk(100, 20, 0.5)).unwrap();
+        db.record_usage(&mk(300, 60, 1.5)).unwrap();
+
+        let summary = db.get_usage_summary("2026-12-15").unwrap();
+        assert_eq!(summary.calls, 2);
+        assert_eq!(summary.input_tokens, 400);
+        assert_eq!(summary.output_tokens, 80);
+        assert!((summary.total_cost_usd - 2.0).abs() < 1e-9);
+
+        // Different date has no rows.
+        let other = db.get_usage_summary("2026-12-16").unwrap();
+        assert_eq!(other.calls, 0);
+        assert_eq!(other.total_cost_usd, 0.0);
+    }
+
+    #[test]
+    fn crash_recovery_resets_stale_state() {
+        let db = Db::open_in_memory().unwrap();
+        let room = test_room();
+        db.create_room(&room).unwrap();
+        db.seed_default_agents(&room.id).unwrap();
+
+        db.update_room_status(&room.id, RoomStatus::Running).unwrap();
+
+        let agents = db.list_agents(&room.id).unwrap();
+        db.update_agent_status(&agents[0].id, AgentStatus::Thinking).unwrap();
+        db.update_agent_status(&agents[1].id, AgentStatus::Working).unwrap();
+        db.update_agent_status(&agents[2].id, AgentStatus::Idle).unwrap();
+
+        let (rooms, recovered_agents) = db.recover_interrupted_on_startup().unwrap();
+        assert_eq!(rooms, 1);
+        assert_eq!(recovered_agents, 2);
+
+        assert_eq!(db.get_room(&room.id).unwrap().unwrap().status, RoomStatus::Interrupted);
+
+        let agents = db.list_agents(&room.id).unwrap();
+        assert!(agents.iter().all(|a| a.status == AgentStatus::Idle));
+
+        // Idempotent: a second pass changes nothing.
+        let (r2, a2) = db.recover_interrupted_on_startup().unwrap();
+        assert_eq!((r2, a2), (0, 0));
+    }
+}

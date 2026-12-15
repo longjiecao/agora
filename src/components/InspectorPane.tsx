@@ -1,0 +1,467 @@
+import { useEffect, useMemo, useState } from "react";
+import {
+  Check,
+  ExternalLink,
+  GitBranch,
+  GitMerge,
+  Plug,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+} from "lucide-react";
+import { openPath } from "@tauri-apps/plugin-opener";
+import { api } from "../api";
+import type {
+  Agent,
+  McpServerRecord,
+  MergePrecheck,
+  Room,
+  SkillRecord,
+  WorktreeDiff,
+  WorktreeRecord,
+} from "../types";
+
+interface InspectorPaneProps {
+  room: Room | null;
+  agents: Agent[];
+  worktrees: WorktreeRecord[];
+  skills: SkillRecord[];
+  mcpServers: McpServerRecord[];
+  onRefreshRoom: () => void;
+  onSyncAssets: () => void;
+  onSendInlineComment: (agentHandle: string, file: string, line: number, note: string) => void;
+}
+
+interface ParsedDiffLine {
+  kind: "meta" | "ctx" | "add" | "del";
+  lineNo: number | null;
+  text: string;
+}
+
+function parseUnifiedDiff(raw: string): { file: string; lines: ParsedDiffLine[] }[] {
+  const sections: { file: string; lines: ParsedDiffLine[] }[] = [];
+  let current: { file: string; lines: ParsedDiffLine[] } | null = null;
+  let newLine = 0;
+
+  for (const line of raw.split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      const m = line.match(/b\/(.+)$/);
+      current = { file: m ? m[1] : line, lines: [] };
+      sections.push(current);
+      continue;
+    }
+    if (!current) continue;
+    if (line.startsWith("--- ") || line.startsWith("+++ ") || line.startsWith("index ")) {
+      continue;
+    }
+    if (line.startsWith("@@")) {
+      const m = line.match(/\+(\d+)/);
+      newLine = m ? parseInt(m[1], 10) : 1;
+      current.lines.push({ kind: "meta", lineNo: null, text: line });
+    } else if (line.startsWith("+")) {
+      current.lines.push({ kind: "add", lineNo: newLine++, text: line });
+    } else if (line.startsWith("-")) {
+      current.lines.push({ kind: "del", lineNo: newLine, text: line });
+    } else {
+      current.lines.push({ kind: "ctx", lineNo: newLine++, text: line });
+    }
+  }
+  return sections;
+}
+
+export function InspectorPane({
+  room,
+  agents,
+  worktrees,
+  skills,
+  mcpServers,
+  onRefreshRoom,
+  onSyncAssets,
+  onSendInlineComment,
+}: InspectorPaneProps) {
+  const [tab, setTab] = useState<"diff" | "assets">("diff");
+  const [selectedWtId, setSelectedWtId] = useState<string | null>(null);
+  const [diff, setDiff] = useState<WorktreeDiff | null>(null);
+  const [precheck, setPrecheck] = useState<MergePrecheck | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [commentTarget, setCommentTarget] = useState<{ file: string; line: number } | null>(null);
+  const [commentText, setCommentText] = useState("");
+  const [skillModal, setSkillModal] = useState(false);
+  const [skillName, setSkillName] = useState("");
+  const [skillBody, setSkillBody] = useState("");
+
+  const activeWorktrees = useMemo(
+    () => worktrees.filter((w) => w.status !== "cleaned"),
+    [worktrees],
+  );
+
+  const selectedWt = useMemo(
+    () => activeWorktrees.find((w) => w.id === selectedWtId) ?? activeWorktrees[0] ?? null,
+    [activeWorktrees, selectedWtId],
+  );
+
+  const selectedAgent = useMemo(
+    () => agents.find((a) => a.id === selectedWt?.agent_id) ?? null,
+    [agents, selectedWt],
+  );
+
+  useEffect(() => {
+    if (!room || !selectedWt) {
+      setDiff(null);
+      setPrecheck(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .inspectWorktree(room.id, selectedWt.id)
+      .then((d) => !cancelled && setDiff(d))
+      .catch(() => !cancelled && setDiff(null));
+    api
+      .precheckMerge(room.id, selectedWt.id)
+      .then((p) => !cancelled && setPrecheck(p))
+      .catch(() => !cancelled && setPrecheck(null));
+    return () => {
+      cancelled = true;
+    };
+  }, [room, selectedWt]);
+
+  const parsedSections = useMemo(
+    () => (diff ? parseUnifiedDiff(diff.unified_diff) : []),
+    [diff],
+  );
+
+  async function handleMerge() {
+    if (!room || !selectedWt) return;
+    setBusy(true);
+    setStatusMsg(null);
+    try {
+      const res = await api.mergeWorktree(room.id, selectedWt.id, true);
+      setStatusMsg(res.message);
+      onRefreshRoom();
+    } catch (e) {
+      setStatusMsg(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleVerify() {
+    if (!room || !selectedWt) return;
+    setBusy(true);
+    setStatusMsg("正在运行 hermes verify...");
+    try {
+      await api.verifyWorktree(room.id, selectedWt.id, true);
+      setStatusMsg("Verify 执行完成");
+      onRefreshRoom();
+    } catch (e) {
+      setStatusMsg(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSaveSkill() {
+    if (!skillName.trim() || !skillBody.trim()) return;
+    await api.saveDistilledSkill(skillName.trim(), "shared", skillBody.trim());
+    setSkillModal(false);
+    setSkillName("");
+    setSkillBody("");
+    onSyncAssets();
+  }
+
+  return (
+    <aside className="w-[310px] shrink-0 border-l border-[var(--border)] bg-[var(--sidebar)] flex flex-col min-h-0">
+      {/* Segmented Tabs */}
+      <div className="h-[38px] shrink-0 px-2.5 border-b border-[var(--border)] flex items-center gap-1 text-xs">
+        <button
+          onClick={() => setTab("diff")}
+          className={`px-2.5 py-1 rounded-md font-medium transition ${
+            tab === "diff"
+              ? "bg-[var(--card)] border border-[var(--border)] text-[var(--fg)]"
+              : "text-[var(--muted)] hover:text-[var(--fg)]"
+          }`}
+        >
+          变更审查
+        </button>
+        <button
+          onClick={() => setTab("assets")}
+          className={`px-2.5 py-1 rounded-md font-medium transition ${
+            tab === "assets"
+              ? "bg-[var(--card)] border border-[var(--border)] text-[var(--fg)]"
+              : "text-[var(--muted)] hover:text-[var(--fg)]"
+          }`}
+        >
+          MCP 与技能
+        </button>
+      </div>
+
+      {tab === "diff" ? (
+        <div className="flex-1 min-h-0 p-2.5 flex flex-col gap-2.5 overflow-y-auto scroll-thin text-xs">
+          {!selectedWt ? (
+            <div className="p-4 rounded-xl border border-dashed border-[var(--border)] text-[var(--muted)] text-center leading-relaxed">
+              当前房间暂无活跃 Worktree。当写入型 Agent 开始编码时，隔离分支与 Diff 将自动出现在此处。
+            </div>
+          ) : (
+            <>
+              {activeWorktrees.length > 1 && (
+                <div className="flex gap-1 overflow-x-auto pb-1">
+                  {activeWorktrees.map((w) => (
+                    <button
+                      key={w.id}
+                      onClick={() => setSelectedWtId(w.id)}
+                      className={`px-2 py-1 rounded border text-xs font-mono shrink-0 ${
+                        w.id === selectedWt.id
+                          ? "border-[var(--primary)] bg-[var(--card)] text-[var(--fg)]"
+                          : "border-[var(--border)] text-[var(--muted)]"
+                      }`}
+                    >
+                      {w.branch_name.split("/").pop()}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Worktree Summary Card */}
+              <div className="p-3 rounded-xl border border-[var(--border)] bg-[var(--card)] space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-mono font-medium truncate">
+                    <GitBranch className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />
+                    <span className="truncate">{selectedWt.branch_name}</span>
+                  </span>
+                  {precheck && (
+                    <span
+                      className={`px-1.5 py-0.5 rounded shrink-0 ${
+                        precheck.can_merge
+                          ? "bg-[#22c55e]/15 text-[#22c55e]"
+                          : "bg-[#ef4444]/15 text-[#ef4444]"
+                      }`}
+                    >
+                      {precheck.can_merge ? "可合并" : "存在冲突"}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-between text-[var(--muted)]">
+                  <span>
+                    目标分支 <code className="text-[var(--fg)]">{room?.base_branch}</code>
+                  </span>
+                  <span
+                    className={
+                      selectedWt.verify_status === "passed"
+                        ? "text-[#22c55e]"
+                        : selectedWt.verify_status === "failed"
+                          ? "text-[#ef4444]"
+                          : "text-[var(--muted)]"
+                    }
+                  >
+                    Verify: {selectedWt.verify_status}
+                  </span>
+                </div>
+
+                <div className="flex gap-1.5">
+                  <button
+                    disabled={busy || selectedWt.status === "merged"}
+                    onClick={handleMerge}
+                    className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 rounded-md bg-[var(--primary)] text-white font-medium hover:opacity-90 disabled:opacity-45 transition"
+                  >
+                    <GitMerge className="w-3.5 h-3.5" />
+                    <span>{selectedWt.status === "merged" ? "已合并" : `合并至 ${room?.base_branch}`}</span>
+                  </button>
+                  <button
+                    disabled={busy}
+                    onClick={handleVerify}
+                    title="运行 hermes verify"
+                    className="px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 text-[var(--muted)] hover:text-[var(--fg)] transition"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    onClick={() => openPath(selectedWt.worktree_path)}
+                    title="在外部资源管理器打开 Worktree"
+                    className="px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 text-[var(--muted)] hover:text-[var(--fg)] transition"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {statusMsg && (
+                  <div className="text-[var(--muted)] pt-1 border-t border-[var(--border)]/60">
+                    {statusMsg}
+                  </div>
+                )}
+              </div>
+
+              {/* Line-numbered Unified Diff */}
+              <div className="flex-1 min-h-0 rounded-xl border border-[var(--border)] bg-[var(--card)] flex flex-col overflow-hidden">
+                <div className="px-2.5 py-2 border-b border-[var(--border)] bg-[var(--bg)] flex items-center justify-between">
+                  <span className="font-medium">
+                    文件变更 ({diff?.files.length ?? 0})
+                  </span>
+                  <span className="text-[var(--muted)]">点击代码行批注</span>
+                </div>
+                <div className="flex-1 p-2 font-mono text-xs space-y-2 overflow-y-auto scroll-thin">
+                  {parsedSections.length === 0 ? (
+                    <div className="text-center font-sans text-[var(--muted)] py-6">
+                      暂无未合并的代码改动
+                    </div>
+                  ) : (
+                    parsedSections.map((sec) => (
+                      <div key={sec.file} className="space-y-0.5">
+                        <div className="text-[var(--fg)] font-semibold py-1 border-b border-[var(--border)]/60 truncate">
+                          {sec.file}
+                        </div>
+                        {sec.lines.slice(0, 120).map((l, idx) => (
+                          <div
+                            key={idx}
+                            onClick={() => {
+                              if (l.lineNo && (l.kind === "add" || l.kind === "del")) {
+                                setCommentTarget({ file: sec.file, line: l.lineNo });
+                              }
+                            }}
+                            className={`flex gap-2 rounded px-1 leading-relaxed ${
+                              l.kind === "add"
+                                ? "bg-[#22c55e]/10 text-[#4ade80] cursor-pointer hover:bg-[#22c55e]/20"
+                                : l.kind === "del"
+                                  ? "bg-[#ef4444]/10 text-[#f87171] cursor-pointer hover:bg-[#ef4444]/20"
+                                  : "text-[var(--muted)]"
+                            }`}
+                          >
+                            <span className="w-6 text-right opacity-45 shrink-0">
+                              {l.lineNo ?? ""}
+                            </span>
+                            <span className="whitespace-pre-wrap break-all">{l.text}</span>
+                          </div>
+                        ))}
+                      </div>
+                    ))
+                  )}
+
+                  {commentTarget && (
+                    <div className="p-2.5 rounded-lg border border-[var(--primary)] bg-[var(--bg)] font-sans space-y-1.5">
+                      <div className="font-medium">
+                        {commentTarget.file}:{commentTarget.line} 批注 → @
+                        {selectedAgent?.handle ?? "hermes-coder"}
+                      </div>
+                      <input
+                        value={commentText}
+                        onChange={(e) => setCommentText(e.target.value)}
+                        placeholder="输入修改意见，直接发回返工..."
+                        className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] text-xs focus:outline-none"
+                      />
+                      <div className="flex justify-end gap-1.5">
+                        <button
+                          onClick={() => setCommentTarget(null)}
+                          className="px-2 py-0.5 rounded border border-[var(--border)] text-[var(--muted)]"
+                        >
+                          取消
+                        </button>
+                        <button
+                          onClick={() => {
+                            if (commentText.trim()) {
+                              onSendInlineComment(
+                                selectedAgent?.handle ?? "hermes-coder",
+                                commentTarget.file,
+                                commentTarget.line,
+                                commentText.trim(),
+                              );
+                            }
+                            setCommentText("");
+                            setCommentTarget(null);
+                          }}
+                          className="px-2 py-0.5 rounded bg-[var(--primary)] text-white"
+                        >
+                          提交批注
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      ) : (
+        /* Tab 2: MCP & Skill Hub */
+        <div className="flex-1 min-h-0 p-2.5 space-y-2.5 overflow-y-auto scroll-thin text-xs">
+          <div className="p-3 rounded-xl border border-[var(--border)] bg-[var(--card)] space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold inline-flex items-center gap-1.5">
+                <Plug className="w-3.5 h-3.5 text-[var(--primary)]" />
+                统一 MCP 网关 ({mcpServers.length})
+              </span>
+              <button
+                onClick={onSyncAssets}
+                className="text-[var(--muted)] hover:text-[var(--fg)] inline-flex items-center gap-1"
+              >
+                <RefreshCw className="w-3 h-3" /> 同步
+              </button>
+            </div>
+            <div className="space-y-1.5 text-[var(--muted)]">
+              {mcpServers.length === 0 ? (
+                <div>点击“同步”导入本机 mcp_config.json</div>
+              ) : (
+                mcpServers.map((m) => (
+                  <div key={m.id} className="flex items-center justify-between">
+                    <span className="truncate font-mono text-[var(--fg)]">{m.id}</span>
+                    <span className="text-[#22c55e] shrink-0">{m.transport}</span>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          <div className="p-3 rounded-xl border border-[var(--border)] bg-[var(--card)] space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold inline-flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 text-[var(--primary)]" />
+                共享 Skill 仓库 ({skills.length})
+              </span>
+              <button
+                onClick={() => setSkillModal((v) => !v)}
+                className="text-[var(--primary)] hover:underline"
+              >
+                + 提炼入库
+              </button>
+            </div>
+
+            {skillModal && (
+              <div className="p-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] space-y-1.5">
+                <input
+                  value={skillName}
+                  onChange={(e) => setSkillName(e.target.value)}
+                  placeholder="技能名 (如 rust-worktree-ops)"
+                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] text-xs focus:outline-none"
+                />
+                <textarea
+                  rows={3}
+                  value={skillBody}
+                  onChange={(e) => setSkillBody(e.target.value)}
+                  placeholder="输入 SKILL.md 内容（将自动写入 shared-skills 并联接至 agy）..."
+                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] text-xs focus:outline-none"
+                />
+                <button
+                  onClick={handleSaveSkill}
+                  className="w-full py-1 rounded bg-[var(--primary)] text-white inline-flex items-center justify-center gap-1"
+                >
+                  <Check className="w-3.5 h-3.5" /> 写入双端共享库
+                </button>
+              </div>
+            )}
+
+            <div className="space-y-1.5 max-h-[260px] overflow-y-auto scroll-thin text-[var(--muted)]">
+              {skills.map((s) => (
+                <div key={s.name} className="flex items-center justify-between gap-2">
+                  <span className="truncate text-[var(--fg)]">{s.name}</span>
+                  <span className="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--border)] shrink-0">
+                    {s.scope}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+    </aside>
+  );
+}

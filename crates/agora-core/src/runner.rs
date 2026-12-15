@@ -1,0 +1,163 @@
+//! Pluggable AgentRunner abstraction & Windows Job Object process-tree guard.
+//!
+//! Decouples the group-chat orchestrator from any concrete backend:
+//! - `mcp_client`  : Antigravity 2.0 (`@agy`) / external MCP hosts via `board_listen`
+//! - `cli_hermes`  : Local Hermes CLI (`chat --query-file --format stream-json`)
+//! - `cli_generic` : Future Claude Code / Codex / Gemini CLI / OpenCode
+//! - `http_openai` : Future zero-subprocess OpenAI / DeepSeek / Ollama API
+
+use crate::models::{Agent, AgentStatus, DecisionOption};
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::pin::Pin;
+use tokio::sync::mpsc;
+
+/// Standardized event emitted by any runner back into the Agora Hub.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgentEvent {
+    StatusChanged {
+        status: AgentStatus,
+        label: String,
+    },
+    ToolUse {
+        tool: String,
+        summary: String,
+    },
+    TextDelta {
+        text: String,
+    },
+    Usage {
+        input_tokens: i64,
+        output_tokens: i64,
+        cost_usd: f64,
+        source: String,
+    },
+    DecisionRequested {
+        reason: String,
+        options: Vec<DecisionOption>,
+    },
+    SessionId {
+        session_id: String,
+    },
+    FinalReply {
+        summary: String,
+        mentions: Vec<String>,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// Request passed into an `AgentRunner` execution.
+#[derive(Debug, Clone)]
+pub struct RunRequest {
+    pub agent: Agent,
+    pub room_id: String,
+    pub chain_id: String,
+    /// Working directory (main repo for read-only, or isolated worktree path).
+    pub cwd: String,
+    pub prompt: String,
+    /// Optional local image path (`--image`).
+    pub image_path: Option<String>,
+    pub max_turns: u32,
+    pub run_budget_secs: u64,
+    pub anti_sycophancy: bool,
+}
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Unified trait implemented by all execution backends.
+pub trait AgentRunner: Send + Sync {
+    fn adapter_type(&self) -> &'static str;
+    fn run<'a>(
+        &'a self,
+        req: RunRequest,
+        tx: mpsc::UnboundedSender<AgentEvent>,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> BoxFuture<'a, Result<()>>;
+}
+
+/// Windows Job Object RAII guard with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+/// Dropping the guard kills the assigned child process and all of its descendants,
+/// preventing orphaned test runners from locking worktree files.
+#[cfg(windows)]
+pub struct WindowsJobGuard {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+unsafe impl Send for WindowsJobGuard {}
+#[cfg(windows)]
+unsafe impl Sync for WindowsJobGuard {}
+
+#[cfg(windows)]
+impl WindowsJobGuard {
+    pub fn new() -> Result<Self> {
+        use std::mem::size_of;
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+
+        unsafe {
+            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if handle.is_null() {
+                anyhow::bail!("CreateJobObjectW failed: {}", std::io::Error::last_os_error());
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                windows_sys::Win32::Foundation::CloseHandle(handle);
+                anyhow::bail!(
+                    "SetInformationJobObject failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            Ok(Self { handle })
+        }
+    }
+
+    /// Assign a spawned child PID to this Job Object.
+    pub fn assign_pid(&self, pid: u32) -> Result<()> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+        };
+
+        unsafe {
+            let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if proc_handle.is_null() {
+                anyhow::bail!("OpenProcess({pid}) failed: {}", std::io::Error::last_os_error());
+            }
+            let ok = AssignProcessToJobObject(self.handle, proc_handle);
+            CloseHandle(proc_handle);
+            if ok == 0 {
+                anyhow::bail!(
+                    "AssignProcessToJobObject({pid}) failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsJobGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.handle.is_null() {
+                windows_sys::Win32::Foundation::CloseHandle(self.handle);
+            }
+        }
+    }
+}

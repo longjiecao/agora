@@ -1,8 +1,382 @@
+//! Agora Tauri v2 desktop backend.
+//!
+//! Hosts the single-instance `AgoraHub`, serves the Windows Named Pipe MCP
+//! endpoint (`\\.\pipe\agora-hub`), forwards `HubEvent` broadcasts to the React
+//! frontend via `agora://event`, and exposes typed Tauri commands.
+
+use agora_core::assets;
+use agora_core::db::{Db, McpServerRecord, SkillRecord};
+use agora_core::hub::AgoraHub;
+use agora_core::ipc;
+use agora_core::models::*;
+use agora_core::worktree::{MergeOutcome, MergePrecheck, WorktreeDiff};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tauri::{Emitter, State};
+use tracing::info;
+
+struct AppState {
+    hub: Arc<AgoraHub>,
+    pipe_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct RoomSnapshot {
+    room: Room,
+    agents: Vec<Agent>,
+    messages: Vec<Message>,
+    worktrees: Vec<WorktreeRecord>,
+    pending_decisions: Vec<Message>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct BootstrapPayload {
+    rooms: Vec<Room>,
+    usage_today: UsageSummary,
+    daily_cost_limit: f64,
+    pipe_name: String,
+    pending_count: usize,
+}
+
+fn default_db_path() -> PathBuf {
+    let base = std::env::var("APPDATA")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(base).join("agora").join("agora.db")
+}
+
+#[tauri::command]
+fn cmd_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayload, String> {
+    let rooms = state.hub.db.list_rooms().map_err(|e| e.to_string())?;
+    let usage_today = state
+        .hub
+        .db
+        .get_usage_summary(&AgoraHub::today_str())
+        .map_err(|e| e.to_string())?;
+    let pending_count = state
+        .hub
+        .db
+        .list_pending_decisions(None)
+        .map(|v| v.len())
+        .unwrap_or(0);
+    Ok(BootstrapPayload {
+        rooms,
+        usage_today,
+        daily_cost_limit: state.hub.daily_cost_limit,
+        pipe_name: state.pipe_name.clone(),
+        pending_count,
+    })
+}
+
+#[tauri::command]
+fn cmd_create_room(
+    state: State<'_, AppState>,
+    name: String,
+    repo_path: String,
+) -> Result<Room, String> {
+    state
+        .hub
+        .create_room_with_defaults(&name, &repo_path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cmd_get_room_snapshot(
+    state: State<'_, AppState>,
+    room_id: String,
+) -> Result<RoomSnapshot, String> {
+    let room = state
+        .hub
+        .db
+        .get_room(&room_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "room not found".to_string())?;
+    let agents = state
+        .hub
+        .db
+        .list_agents(&room_id)
+        .map_err(|e| e.to_string())?;
+    let messages = state
+        .hub
+        .db
+        .list_messages(&room_id, 100, None)
+        .map_err(|e| e.to_string())?;
+    let worktrees = state
+        .hub
+        .db
+        .list_worktrees(&room_id)
+        .map_err(|e| e.to_string())?;
+    let pending_decisions = state
+        .hub
+        .db
+        .list_pending_decisions(Some(&room_id))
+        .map_err(|e| e.to_string())?;
+    Ok(RoomSnapshot {
+        room,
+        agents,
+        messages,
+        worktrees,
+        pending_decisions,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateRoomSettingsArgs {
+    room_id: String,
+    collab_mode: CollabMode,
+    lead_agent_id: Option<String>,
+    max_auto_hops: i64,
+    anti_sycophancy: bool,
+    worktree_env_files: Vec<String>,
+}
+
+#[tauri::command]
+fn cmd_update_room_settings(
+    state: State<'_, AppState>,
+    args: UpdateRoomSettingsArgs,
+) -> Result<Room, String> {
+    state
+        .hub
+        .db
+        .update_room_settings(
+            &args.room_id,
+            args.collab_mode,
+            args.lead_agent_id.as_deref(),
+            args.max_auto_hops.clamp(0, 50),
+            args.anti_sycophancy,
+            &args.worktree_env_files,
+        )
+        .map_err(|e| e.to_string())?;
+    state.hub.emit(agora_core::hub::HubEvent::RoomUpdated {
+        room_id: args.room_id.clone(),
+    });
+    state
+        .hub
+        .db
+        .get_room(&args.room_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "room not found".to_string())
+}
+
+#[tauri::command]
+fn cmd_add_agent(state: State<'_, AppState>, agent: Agent) -> Result<Agent, String> {
+    state
+        .hub
+        .db
+        .upsert_agent(&agent)
+        .map_err(|e| e.to_string())?;
+    state.hub.emit(agora_core::hub::HubEvent::RoomUpdated {
+        room_id: agent.room_id.clone(),
+    });
+    Ok(agent)
+}
+
+#[tauri::command]
+fn cmd_post_message(
+    state: State<'_, AppState>,
+    room_id: String,
+    text: String,
+    image_path: Option<String>,
+) -> Result<Message, String> {
+    state
+        .hub
+        .post_human_message(&room_id, &text, image_path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cmd_approve_plan(
+    state: State<'_, AppState>,
+    room_id: String,
+    msg_id: String,
+) -> Result<(), String> {
+    state
+        .hub
+        .approve_dispatch_plan(&room_id, &msg_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cmd_resolve_decision(
+    state: State<'_, AppState>,
+    room_id: String,
+    msg_id: String,
+    choice_id: String,
+    custom_note: Option<String>,
+) -> Result<(), String> {
+    state
+        .hub
+        .resolve_decision_card(&room_id, &msg_id, &choice_id, custom_note)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cmd_steer_agent(
+    state: State<'_, AppState>,
+    room_id: String,
+    agent_handle: String,
+    instruction: String,
+) -> Result<(), String> {
+    state
+        .hub
+        .steer_agent(&room_id, &agent_handle, &instruction)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cmd_stop_room(state: State<'_, AppState>, room_id: String) -> Result<usize, String> {
+    state.hub.stop_room(&room_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cmd_inspect_worktree(
+    state: State<'_, AppState>,
+    room_id: String,
+    worktree_id: String,
+) -> Result<WorktreeDiff, String> {
+    state
+        .hub
+        .inspect_worktree(&room_id, &worktree_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cmd_precheck_merge(
+    state: State<'_, AppState>,
+    room_id: String,
+    worktree_id: String,
+) -> Result<MergePrecheck, String> {
+    state
+        .hub
+        .precheck_worktree_merge(&room_id, &worktree_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cmd_merge_worktree(
+    state: State<'_, AppState>,
+    room_id: String,
+    worktree_id: String,
+    cleanup_after: bool,
+) -> Result<MergeOutcome, String> {
+    state
+        .hub
+        .merge_worktree(&room_id, &worktree_id, cleanup_after)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_verify_worktree(
+    state: State<'_, AppState>,
+    room_id: String,
+    worktree_id: String,
+    skip_start: bool,
+) -> Result<Value, String> {
+    state
+        .hub
+        .run_worktree_verify(&room_id, &worktree_id, skip_start)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cmd_sync_assets(
+    state: State<'_, AppState>,
+) -> Result<(Vec<SkillRecord>, Vec<McpServerRecord>), String> {
+    state.hub.sync_local_assets().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cmd_save_distilled_skill(
+    state: State<'_, AppState>,
+    name: String,
+    scope: String,
+    markdown: String,
+) -> Result<SkillRecord, String> {
+    let rec = assets::save_distilled_skill(&name, &scope, &markdown).map_err(|e| e.to_string())?;
+    state.hub.db.upsert_skill(&rec).map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
+#[tauri::command]
+fn cmd_save_pasted_image(bytes: Vec<u8>) -> Result<String, String> {
+    let path = std::env::temp_dir().join(format!("agora_paste_{}.png", new_id()));
+    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("info,agora_core=debug")
+        .try_init();
+
+    let db_path = default_db_path();
+    let db = Arc::new(Db::open(&db_path).expect("failed to open Agora SQLite DB"));
+    let hub = AgoraHub::new(db);
+    let pipe = ipc::pipe_name();
+
+    let hub_for_ipc = Arc::clone(&hub);
+    let pipe_for_ipc = pipe.clone();
+    let hub_for_events = Arc::clone(&hub);
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .manage(AppState {
+            hub,
+            pipe_name: pipe,
+        })
+        .setup(move |app| {
+            // 1. Start Windows Named Pipe MCP Server
+            #[cfg(windows)]
+            {
+                let h = Arc::clone(&hub_for_ipc);
+                let p = pipe_for_ipc.clone();
+                tauri::async_runtime::spawn(async move {
+                    info!("starting Agora Named Pipe MCP server on {p}");
+                    let handler = Arc::new(move |msg: Value| {
+                        let hub = Arc::clone(&h);
+                        async move { hub.handle_mcp_jsonrpc(msg).await }
+                    });
+                    if let Err(e) = ipc::serve_named_pipe(p, handler).await {
+                        tracing::error!("named pipe server exited: {e:#}");
+                    }
+                });
+            }
+
+            // 2. Forward HubEvents to the frontend window
+            let app_handle = app.handle().clone();
+            let mut rx = hub_for_events.events.subscribe();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(ev) = rx.recv().await {
+                    let _ = app_handle.emit("agora://event", &ev);
+                }
+            });
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            cmd_bootstrap,
+            cmd_create_room,
+            cmd_get_room_snapshot,
+            cmd_update_room_settings,
+            cmd_add_agent,
+            cmd_post_message,
+            cmd_approve_plan,
+            cmd_resolve_decision,
+            cmd_steer_agent,
+            cmd_stop_room,
+            cmd_inspect_worktree,
+            cmd_precheck_merge,
+            cmd_merge_worktree,
+            cmd_verify_worktree,
+            cmd_sync_assets,
+            cmd_save_distilled_skill,
+            cmd_save_pasted_image,
+        ])
         .run(tauri::generate_context!())
         .expect("error while running Agora");
 }

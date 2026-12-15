@@ -1,0 +1,183 @@
+export type CollabMode = "lead" | "peer";
+export type RoomStatus =
+  | "idle"
+  | "running"
+  | "waiting_approval"
+  | "waiting_human"
+  | "interrupted";
+export type WriteMode = "read_only" | "worktree";
+export type AgentStatus = "offline" | "idle" | "thinking" | "working" | "waiting";
+export type VerifyStatus = "none" | "running" | "passed" | "failed";
+export type WorktreeStatus = "active" | "merged" | "conflicted" | "cleaned";
+export type MsgType =
+  | "chat"
+  | "dispatch_plan"
+  | "decision_card"
+  | "status_capsule"
+  | "verify_report"
+  | "merge_result";
+
+export interface Room {
+  id: string;
+  name: string;
+  repo_path: string;
+  base_branch: string;
+  collab_mode: CollabMode;
+  lead_agent_id: string | null;
+  max_auto_hops: number;
+  anti_sycophancy: boolean;
+  rolling_summary: string;
+  worktree_env_files: string[];
+  status: RoomStatus;
+  created_at: number;
+}
+
+export interface Agent {
+  id: string;
+  room_id: string;
+  handle: string;
+  display_name: string;
+  adapter_type: string;
+  model: string | null;
+  reasoning: string | null;
+  write_mode: WriteMode;
+  system_prompt: string;
+  external_session_id: string | null;
+  adapter_config: Record<string, unknown>;
+  capabilities: Record<string, unknown>;
+  status: AgentStatus;
+}
+
+export interface WorktreeRecord {
+  id: string;
+  room_id: string;
+  agent_id: string;
+  branch_name: string;
+  worktree_path: string;
+  base_commit: string;
+  verify_status: VerifyStatus;
+  verify_summary: Record<string, unknown> | null;
+  status: WorktreeStatus;
+  created_at: number;
+}
+
+export interface PlanTask {
+  target: string;
+  worktree: boolean;
+  task: string;
+}
+
+export interface DispatchPlan {
+  summary: string;
+  tasks: PlanTask[];
+}
+
+export interface DecisionOption {
+  id: string;
+  label: string;
+  detail: string;
+  recommended: boolean;
+}
+
+export interface Message {
+  id: string;
+  room_id: string;
+  chain_id: string | null;
+  reply_to_id: string | null;
+  sender_handle: string;
+  msg_type: MsgType;
+  mentions: string[];
+  summary_text: string;
+  detail: Record<string, unknown> | null;
+  is_resolved: boolean;
+  created_at: number;
+}
+
+export interface UsageSummary {
+  date_str: string;
+  total_cost_usd: number;
+  input_tokens: number;
+  output_tokens: number;
+  calls: number;
+}
+
+export interface BootstrapPayload {
+  rooms: Room[];
+  usage_today: UsageSummary;
+  daily_cost_limit: number;
+  pipe_name: string;
+  pending_count: number;
+}
+
+export interface RoomSnapshot {
+  room: Room;
+  agents: Agent[];
+  messages: Message[];
+  worktrees: WorktreeRecord[];
+  pending_decisions: Message[];
+}
+
+export interface DiffFileStat {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+}
+
+export interface WorktreeDiff {
+  branch_name: string;
+  base_branch: string;
+  files: DiffFileStat[];
+  unified_diff: string;
+}
+
+export interface MergePrecheck {
+  can_merge: boolean;
+  conflicted_files: string[];
+  message: string;
+}
+
+export interface MergeOutcome {
+  merged: boolean;
+  merge_commit: string | null;
+  conflicted_files: string[];
+  message: string;
+}
+
+export interface SkillRecord {
+  name: string;
+  scope: string;
+  canonical_path: string;
+  description: string;
+  updated_at: number;
+}
+
+export interface McpServerRecord {
+  id: string;
+  transport: string;
+  config: Record<string, unknown>;
+  lazy: boolean;
+  allowed_agents: string[];
+  enabled: boolean;
+}
+
+export type HubEvent =
+  | { type: "room_updated"; room_id: string }
+  | {
+      type: "agent_status_changed";
+      room_id: string;
+      agent_handle: string;
+      status: AgentStatus;
+      label: string;
+    }
+  | { type: "message_added"; room_id: string; message: Message }
+  | { type: "message_updated"; room_id: string; message_id: string }
+  | {
+      type: "tool_trace";
+      room_id: string;
+      agent_handle: string;
+      tool: string;
+      summary: string;
+    }
+  | { type: "worktree_updated"; room_id: string }
+  | { type: "usage_updated"; summary: UsageSummary };
