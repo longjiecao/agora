@@ -30,12 +30,16 @@ impl Default for HermesCliRunner {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| {
-                let known = r"G:\Hermes\hermes-agent\.hermes\bin\hermes";
-                if std::path::Path::new(known).exists() {
-                    known.to_string()
-                } else {
-                    "hermes".to_string()
+                let candidates = [
+                    r"G:\Hermes\hermes-agent\.hermes\bin\hermes.exe",
+                    r"G:\Hermes\hermes-agent\.hermes\bin\hermes",
+                ];
+                for c in candidates {
+                    if std::path::Path::new(c).exists() {
+                        return c.to_string();
+                    }
                 }
+                "hermes".to_string()
             });
         Self { default_bin: bin }
     }

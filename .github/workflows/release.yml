@@ -29,14 +29,14 @@ jobs:
         with:
           node-version: 20
 
+      - name: Use runner native toolchain in CI
+        shell: bash
+        run: rm -f rust-toolchain.toml
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
-
-      - name: Use runner native toolchain in CI
-        shell: bash
-        run: rm -f rust-toolchain.toml
 
       - name: Install frontend dependencies
         run: npm ci

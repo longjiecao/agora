@@ -46,6 +46,8 @@ export default function App() {
   const [liveTraces, setLiveTraces] = useState<Record<string, { tool: string; summary: string }[]>>({});
   const [expandedTrace, setExpandedTrace] = useState<Record<string, boolean>>({});
   const [steerText, setSteerText] = useState("");
+  const [steeringBusy, setSteeringBusy] = useState(false);
+  const [mentionPickerOpen, setMentionPickerOpen] = useState(false);
   const [newRoomOpen, setNewRoomOpen] = useState(false);
   const [newRoomName, setNewRoomName] = useState("");
   const [newRoomPath, setNewRoomPath] = useState("");
@@ -56,6 +58,26 @@ export default function App() {
   const [agentWriteMode, setAgentWriteMode] = useState<WriteMode>("worktree");
   const [agentModel, setAgentModel] = useState("");
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  function hasMention(text: string, handle: string): boolean {
+    const escaped = handle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(^|\\s)@${escaped}(?=\\s|$)`, "i").test(text);
+  }
+
+  function toggleMention(handle: string) {
+    setInput((prev) => {
+      const escaped = handle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const re = new RegExp(`(^|\\s)@${escaped}(?=\\s|$)`, "gi");
+      if (re.test(prev)) {
+        return prev
+          .replace(re, "$1")
+          .replace(/\s{2,}/g, " ")
+          .trimStart();
+      }
+      const trimmed = prev.trimStart();
+      return trimmed ? `@${handle} ${trimmed}` : `@${handle} `;
+    });
+  }
+
   const endRef = useRef<HTMLDivElement>(null);
 
   const loadBootstrap = useCallback(async () => {
@@ -566,8 +588,13 @@ export default function App() {
                   {agents.map((a: Agent) => (
                     <div
                       key={a.id}
-                      onClick={() => setInput((prev) => `${prev}@${a.handle} `)}
-                      className="p-2 rounded-lg border border-[var(--border)] bg-[var(--card)] hover:border-[var(--fg)]/25 cursor-pointer flex items-center gap-2 transition"
+                      onClick={() => toggleMention(a.handle)}
+                      title={hasMention(input, a.handle) ? "点击取消 @" : "点击 @ 提及该成员"}
+                      className={`p-2 rounded-lg border cursor-pointer flex items-center gap-2 transition ${
+                        hasMention(input, a.handle)
+                          ? "border-[var(--primary)] bg-[var(--primary)]/10"
+                          : "border-[var(--border)] bg-[var(--card)] hover:border-[var(--fg)]/25"
+                      }`}
                     >
                       <div className="w-6 h-6 rounded-md bg-[var(--bg)] border border-[var(--border)] flex items-center justify-center font-mono font-semibold shrink-0">
                         {initials(a.handle)}
@@ -673,19 +700,40 @@ export default function App() {
                       <input
                         value={steerText}
                         onChange={(e) => setSteerText(e.target.value)}
-                        placeholder="追加指令以实时纠偏当前任务..."
+                        onKeyDown={async (e) => {
+                          if (e.key === "Enter" && steerText.trim() && !steeringBusy) {
+                            e.preventDefault();
+                            setSteeringBusy(true);
+                            try {
+                              await api.steerAgent(room.id, workingAgent.handle, steerText.trim());
+                              setSteerText("");
+                            } catch (err) {
+                              setErrorBanner(`注入失败: ${String(err)}`);
+                            } finally {
+                              setSteeringBusy(false);
+                            }
+                          }
+                        }}
+                        placeholder="输入纠偏指令后点击注入（或按 Enter）..."
                         className="flex-1 px-2.5 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] text-xs focus:outline-none focus:border-[var(--primary)]"
                       />
                       <button
-                        onClick={() => {
-                          if (steerText.trim()) {
-                            api.steerAgent(room.id, workingAgent.handle, steerText.trim());
+                        disabled={!steerText.trim() || steeringBusy}
+                        onClick={async () => {
+                          if (!steerText.trim() || steeringBusy) return;
+                          setSteeringBusy(true);
+                          try {
+                            await api.steerAgent(room.id, workingAgent.handle, steerText.trim());
                             setSteerText("");
+                          } catch (err) {
+                            setErrorBanner(`注入失败: ${String(err)}`);
+                          } finally {
+                            setSteeringBusy(false);
                           }
                         }}
-                        className="px-2.5 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 font-medium"
+                        className="px-2.5 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--primary)] font-medium disabled:opacity-40 disabled:cursor-not-allowed"
                       >
-                        注入
+                        {steeringBusy ? "注入中..." : "注入"}
                       </button>
                     </div>
                   </div>
@@ -719,16 +767,59 @@ export default function App() {
                 className="w-full bg-transparent text-xs px-1 pb-2 focus:outline-none disabled:opacity-50"
               />
               <div className="flex items-center justify-between pt-1.5 border-t border-[var(--border)]/60 text-xs">
-                <div className="flex items-center gap-1 text-[var(--muted)]">
+                <div className="relative flex items-center gap-1 text-[var(--muted)]">
                   <button
-                    onClick={() => setInput((p) => `${p}@hermes-coder `)}
-                    className="px-2 py-0.5 rounded hover:bg-[var(--card)] hover:text-[var(--fg)]"
+                    disabled={!room}
+                    onClick={() => setMentionPickerOpen((v) => !v)}
+                    className={`px-2 py-0.5 rounded hover:bg-[var(--card)] hover:text-[var(--fg)] disabled:opacity-40 ${
+                      mentionPickerOpen ? "bg-[var(--card)] text-[var(--fg)]" : ""
+                    }`}
                   >
                     @ 成员
                   </button>
+                  {mentionPickerOpen && room && (
+                    <div className="absolute bottom-8 left-0 z-30 min-w-[200px] p-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] shadow-xl space-y-0.5">
+                      <button
+                        onClick={() => {
+                          toggleMention("all");
+                          setMentionPickerOpen(false);
+                        }}
+                        className={`w-full px-2 py-1 rounded text-left flex items-center justify-between hover:bg-[var(--bg)] ${
+                          hasMention(input, "all") ? "text-[var(--primary)] font-medium" : "text-[var(--fg)]"
+                        }`}
+                      >
+                        <span>@all（全体成员）</span>
+                        {hasMention(input, "all") && <span>已选</span>}
+                      </button>
+                      {agents.map((a) => {
+                        const selected = hasMention(input, a.handle);
+                        return (
+                          <button
+                            key={a.id}
+                            onClick={() => toggleMention(a.handle)}
+                            className={`w-full px-2 py-1 rounded text-left flex items-center justify-between hover:bg-[var(--bg)] ${
+                              selected ? "text-[var(--primary)] font-medium" : "text-[var(--fg)]"
+                            }`}
+                          >
+                            <span className="truncate">@{a.handle}</span>
+                            <span className="text-[10px] text-[var(--muted)]">
+                              {selected ? "已选" : a.adapter_type === "mcp_client" ? "MCP" : "CLI"}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                   <button
-                    onClick={() => setInput((p) => `${p}@agy @hermes-arch 请进行双脑盲审：`)}
-                    className="px-2 py-0.5 rounded hover:bg-[var(--card)] hover:text-[var(--fg)]"
+                    disabled={!room}
+                    onClick={() => {
+                      setInput((p) => {
+                        if (p.includes("双脑盲审")) return p;
+                        const prefix = "@agy @hermes-arch 请进行双脑盲审：";
+                        return p.trim() ? `${prefix}${p.trim()}` : prefix;
+                      });
+                    }}
+                    className="px-2 py-0.5 rounded hover:bg-[var(--card)] hover:text-[var(--fg)] disabled:opacity-40"
                   >
                     /blind
                   </button>

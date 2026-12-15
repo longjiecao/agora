@@ -193,7 +193,7 @@ fn cmd_add_agent(state: State<'_, AppState>, agent: Agent) -> Result<Agent, Stri
 }
 
 #[tauri::command]
-fn cmd_post_message(
+async fn cmd_post_message(
     state: State<'_, AppState>,
     room_id: String,
     text: String,
@@ -206,7 +206,7 @@ fn cmd_post_message(
 }
 
 #[tauri::command]
-fn cmd_approve_plan(
+async fn cmd_approve_plan(
     state: State<'_, AppState>,
     room_id: String,
     msg_id: String,
@@ -218,7 +218,7 @@ fn cmd_approve_plan(
 }
 
 #[tauri::command]
-fn cmd_resolve_decision(
+async fn cmd_resolve_decision(
     state: State<'_, AppState>,
     room_id: String,
     msg_id: String,
@@ -232,7 +232,7 @@ fn cmd_resolve_decision(
 }
 
 #[tauri::command]
-fn cmd_steer_agent(
+async fn cmd_steer_agent(
     state: State<'_, AppState>,
     room_id: String,
     agent_handle: String,
@@ -344,7 +344,7 @@ fn cmd_mesh_info(state: State<'_, AppState>) -> MeshInfoPayload {
 }
 
 #[tauri::command]
-fn cmd_connect_peer(
+async fn cmd_connect_peer(
     state: State<'_, AppState>,
     node_id: String,
     pair_code: Option<String>,
@@ -548,7 +548,7 @@ fn cmd_rollback_file(
 }
 
 #[tauri::command]
-fn cmd_request_auto_rebase(
+async fn cmd_request_auto_rebase(
     state: State<'_, AppState>,
     room_id: String,
     agent_handle: String,

@@ -185,6 +185,13 @@ impl AgoraHub {
         Ok(saved)
     }
 
+    fn has_live_mcp_listener(&self, handle: &str) -> bool {
+        let map = self.listen_waiters.lock().unwrap();
+        map.get(handle)
+            .map(|q| q.iter().any(|tx| !tx.is_closed()))
+            .unwrap_or(false)
+    }
+
     /// Deliver a notification payload to an MCP client (`@agy`): wakes the first
     /// live `board_listen` waiter immediately, skipping any timed-out/closed waiters,
     /// or queues it in `mcp_inbox` if no live waiter exists.
@@ -273,7 +280,8 @@ impl AgoraHub {
             room_id: room_id.to_string(),
         });
 
-        // Determine target agents: explicit @mentions first, otherwise Lead agent in Lead mode.
+        // Determine target agents: explicit @mentions first, otherwise Lead agent (if runnable/online)
+        // or the first runnable local CLI/HTTP agent so messages never silently hang on an offline MCP IDE.
         let mut targets: Vec<Agent> = if !mentions.is_empty() {
             if mentions.iter().any(|m| m == "all") {
                 agents.clone()
@@ -285,17 +293,28 @@ impl AgoraHub {
                     .collect()
             }
         } else if room.collab_mode == CollabMode::Lead {
-            if let Some(lid) = &room.lead_agent_id {
+            let lead = room
+                .lead_agent_id
+                .as_deref()
+                .and_then(|lid| agents.iter().find(|a| a.id == lid))
+                .filter(|a| a.adapter_type != adapter::MCP_CLIENT || self.has_live_mcp_listener(&a.handle));
+            if let Some(a) = lead {
+                vec![a.clone()]
+            } else {
                 agents
                     .iter()
-                    .filter(|a| &a.id == lid)
+                    .find(|a| a.adapter_type != adapter::MCP_CLIENT || self.has_live_mcp_listener(&a.handle))
                     .cloned()
+                    .into_iter()
                     .collect()
-            } else {
-                agents.into_iter().take(1).collect()
             }
         } else {
-            agents.into_iter().take(1).collect()
+            agents
+                .iter()
+                .find(|a| a.adapter_type != adapter::MCP_CLIENT || self.has_live_mcp_listener(&a.handle))
+                .cloned()
+                .into_iter()
+                .collect()
         };
 
         if targets.is_empty() {
@@ -344,6 +363,38 @@ impl AgoraHub {
                 "prompt": prompt,
                 "recent_context": recent
             });
+            if !self.has_live_mcp_listener(&agent.handle) {
+                self.notify_mcp_agent(&agent.handle, payload);
+                let _ = self.db.update_agent_status(&agent.id, AgentStatus::Idle);
+                let notice = Message {
+                    id: new_id(),
+                    room_id: room.id.clone(),
+                    chain_id: Some(chain_id.to_string()),
+                    reply_to_id: None,
+                    sender_handle: SENDER_SYSTEM.to_string(),
+                    msg_type: MsgType::StatusCapsule,
+                    mentions: Vec::new(),
+                    summary_text: format!(
+                        "提示：@{} 当前未连接 MCP（请在 Antigravity / Cursor 等 IDE 配置 Agora MCP 并触发 board_listen），消息已暂存收件箱，连接后将自动投递。",
+                        agent.handle
+                    ),
+                    detail: None,
+                    is_resolved: true,
+                    created_at: now_ms(),
+                };
+                let _ = self.db.insert_message(&notice);
+                self.emit(HubEvent::MessageAdded {
+                    room_id: room.id.clone(),
+                    message: notice,
+                });
+                self.emit(HubEvent::AgentStatusChanged {
+                    room_id: room.id.clone(),
+                    agent_handle: agent.handle.clone(),
+                    status: AgentStatus::Idle,
+                    label: "未连接 MCP".into(),
+                });
+                return;
+            }
             let _ = self.db.update_agent_status(&agent.id, AgentStatus::Working);
             self.emit(HubEvent::AgentStatusChanged {
                 room_id: room.id.clone(),
@@ -959,6 +1010,25 @@ impl AgoraHub {
             .get(room_id)
             .cloned()
             .unwrap_or_else(new_id);
+
+        let notice = Message {
+            id: new_id(),
+            room_id: room.id.clone(),
+            chain_id: Some(chain_id.clone()),
+            reply_to_id: None,
+            sender_handle: SENDER_SYSTEM.to_string(),
+            msg_type: MsgType::StatusCapsule,
+            mentions: vec![agent_handle.to_string()],
+            summary_text: format!("已向 @{agent_handle} 注入实时纠偏指令：{instruction}"),
+            detail: None,
+            is_resolved: true,
+            created_at: now_ms(),
+        };
+        let _ = self.db.insert_message(&notice);
+        self.emit(HubEvent::MessageAdded {
+            room_id: room.id.clone(),
+            message: notice,
+        });
 
         let steering_prompt = format!("【人工实时纠偏指令】\n{instruction}");
         self.dispatch_to_agent(&room, agent, &chain_id, &steering_prompt, None);
