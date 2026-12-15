@@ -161,6 +161,31 @@ export interface McpServerRecord {
   enabled: boolean;
 }
 
+export interface RemoteNodeInfo {
+  node_id: string;
+  node_name: string;
+  os: string;
+  arch: string;
+  harnesses: string[];
+  default_workdir: string | null;
+  connected_at: number;
+  online: boolean;
+}
+
+export interface MeshInfoPayload {
+  bind_addr: string;
+  token: string;
+  nodes: RemoteNodeInfo[];
+  exe_path: string;
+}
+
+export interface DetectedHarness {
+  id: string;
+  display_name: string;
+  bin_path: string;
+  available: boolean;
+}
+
 export type HubEvent =
   | { type: "room_updated"; room_id: string }
   | {
@@ -180,4 +205,5 @@ export type HubEvent =
       summary: string;
     }
   | { type: "worktree_updated"; room_id: string }
-  | { type: "usage_updated"; summary: UsageSummary };
+  | { type: "usage_updated"; summary: UsageSummary }
+  | { type: "nodes_updated" };

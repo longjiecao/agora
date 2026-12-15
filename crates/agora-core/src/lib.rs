@@ -15,6 +15,7 @@ pub mod assets;
 pub mod db;
 pub mod hub;
 pub mod ipc;
+pub mod mesh;
 pub mod models;
 pub mod proc;
 pub mod runner;

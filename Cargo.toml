@@ -1,9 +1,14 @@
 [workspace]
 resolver = "2"
-members = ["crates/agora-core", "crates/agora-mcp-bridge", "src-tauri"]
+members = [
+  "crates/agora-core",
+  "crates/agora-mcp-bridge",
+  "crates/agora-node",
+  "src-tauri",
+]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 
@@ -17,6 +22,9 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tempfile = "3"
+futures-util = "0.3"
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
   "Win32_System_JobObjects",

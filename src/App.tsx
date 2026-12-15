@@ -17,11 +17,14 @@ import type {
   Agent,
   BootstrapPayload,
   DecisionOption,
+  DetectedHarness,
   DispatchPlan,
   McpServerRecord,
+  MeshInfoPayload,
   Message,
   RoomSnapshot,
   SkillRecord,
+  WriteMode,
 } from "./types";
 
 function initials(handle: string): string {
@@ -35,6 +38,8 @@ export default function App() {
   const [snapshot, setSnapshot] = useState<RoomSnapshot | null>(null);
   const [skills, setSkills] = useState<SkillRecord[]>([]);
   const [mcpServers, setMcpServers] = useState<McpServerRecord[]>([]);
+  const [meshInfo, setMeshInfo] = useState<MeshInfoPayload | null>(null);
+  const [harnesses, setHarnesses] = useState<DetectedHarness[]>([]);
   const [input, setInput] = useState("");
   const [pastedImage, setPastedImage] = useState<string | null>(null);
   const [liveTraces, setLiveTraces] = useState<Record<string, { tool: string; summary: string }[]>>({});
@@ -43,6 +48,12 @@ export default function App() {
   const [newRoomOpen, setNewRoomOpen] = useState(false);
   const [newRoomName, setNewRoomName] = useState("");
   const [newRoomPath, setNewRoomPath] = useState("");
+  const [addAgentOpen, setAddAgentOpen] = useState(false);
+  const [agentHandle, setAgentHandle] = useState("");
+  const [agentPreset, setAgentPreset] = useState("claude");
+  const [agentNodeId, setAgentNodeId] = useState("");
+  const [agentWriteMode, setAgentWriteMode] = useState<WriteMode>("worktree");
+  const [agentModel, setAgentModel] = useState("");
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
 
@@ -67,10 +78,22 @@ export default function App() {
     }
   }, []);
 
+  const loadMesh = useCallback(async () => {
+    try {
+      const m = await api.getMeshInfo();
+      setMeshInfo(m);
+      const h = await api.detectHarnesses();
+      setHarnesses(h);
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
   useEffect(() => {
     loadBootstrap();
     syncAssets();
-  }, [loadBootstrap, syncAssets]);
+    loadMesh();
+  }, [loadBootstrap, syncAssets, loadMesh]);
 
   useEffect(() => {
     if (activeRoomId) {
@@ -82,6 +105,10 @@ export default function App() {
     let unlisten: (() => void) | null = null;
     api
       .subscribeEvents((ev) => {
+        if (ev.type === "nodes_updated") {
+          loadMesh();
+          return;
+        }
         if (ev.type === "usage_updated") {
           setBoot((prev) => (prev ? { ...prev, usage_today: ev.summary } : prev));
           return;
@@ -135,6 +162,44 @@ export default function App() {
         setNewRoomName(parts[parts.length - 1] ?? "workspace");
       }
     }
+  }
+
+  async function handleAddAgent() {
+    if (!room || !agentHandle.trim()) return;
+    const handle = agentHandle.trim().toLowerCase().replace(/^@/, "");
+    const adapterType =
+      agentPreset === "hermes"
+        ? "cli_hermes"
+        : agentPreset === "http_openai"
+          ? "http_openai"
+          : agentPreset === "mcp_client"
+            ? "mcp_client"
+            : "cli_generic";
+    const adapterConfig: Record<string, unknown> =
+      adapterType === "cli_generic" ? { preset: agentPreset } : {};
+    if (agentNodeId) {
+      adapterConfig.node_id = agentNodeId;
+    }
+    const agent: Agent = {
+      id: crypto.randomUUID(),
+      room_id: room.id,
+      handle,
+      display_name: handle,
+      adapter_type: adapterType,
+      model: agentModel.trim() || null,
+      reasoning: "medium",
+      write_mode: agentWriteMode,
+      system_prompt: "",
+      external_session_id: null,
+      adapter_config: adapterConfig,
+      capabilities: {},
+      status: "idle",
+    };
+    await api.addAgent(agent);
+    setAddAgentOpen(false);
+    setAgentHandle("");
+    setAgentModel("");
+    await loadSnapshot(room.id);
   }
 
   async function handleCreateRoom() {
@@ -470,8 +535,15 @@ export default function App() {
 
             {room && (
               <div>
-                <div className="text-xs text-[var(--muted)] px-1.5 mb-1.5 font-medium">
-                  协作成员 ({agents.length})
+                <div className="flex items-center justify-between text-xs text-[var(--muted)] px-1.5 mb-1.5 font-medium">
+                  <span>协作成员 ({agents.length})</span>
+                  <button
+                    onClick={() => setAddAgentOpen(true)}
+                    className="hover:text-[var(--fg)]"
+                    title="添加任意 Harness 或远端节点成员"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                  </button>
                 </div>
                 <div className="space-y-1.5 text-xs">
                   {agents.map((a: Agent) => (
@@ -675,6 +747,7 @@ export default function App() {
           worktrees={snapshot?.worktrees ?? []}
           skills={skills}
           mcpServers={mcpServers}
+          meshInfo={meshInfo}
           onRefreshRoom={() => activeRoomId && loadSnapshot(activeRoomId)}
           onSyncAssets={syncAssets}
           onSendInlineComment={(handle, file, line, note) => {
@@ -688,6 +761,103 @@ export default function App() {
           }}
         />
       </div>
+
+      {/* Add Universal Harness / Remote Node Agent Modal */}
+      {addAgentOpen && (
+        <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50">
+          <div className="w-[430px] rounded-xl border border-[var(--border)] bg-[var(--card)] p-4 space-y-3 text-xs shadow-2xl">
+            <div className="font-semibold text-sm">添加协作成员（全 Harness / 跨机节点）</div>
+            <div className="space-y-1">
+              <label className="text-[var(--muted)]">成员 Handle（无需 @）</label>
+              <input
+                value={agentHandle}
+                onChange={(e) => setAgentHandle(e.target.value)}
+                placeholder="例如 mac-claude / workbuddy / deepseek-review"
+                className="w-full px-2.5 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] focus:outline-none focus:border-[var(--primary)]"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div className="space-y-1">
+                <label className="text-[var(--muted)]">引擎 / Harness</label>
+                <select
+                  value={agentPreset}
+                  onChange={(e) => setAgentPreset(e.target.value)}
+                  className="w-full px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)]"
+                >
+                  <option value="hermes">Hermes CLI</option>
+                  <option value="claude">Claude Code</option>
+                  <option value="codex">Codex CLI</option>
+                  <option value="gemini">Gemini CLI</option>
+                  <option value="opencode">OpenCode</option>
+                  <option value="aider">Aider</option>
+                  <option value="http_openai">OpenAI / DeepSeek / Ollama API</option>
+                  <option value="mcp_client">外部 IDE (Cursor/WorkBuddy/QCode)</option>
+                </select>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[var(--muted)]">运行位置（本机 / 远端）</label>
+                <select
+                  value={agentNodeId}
+                  onChange={(e) => setAgentNodeId(e.target.value)}
+                  className="w-full px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)]"
+                >
+                  <option value="">本机 (LOCAL)</option>
+                  {(meshInfo?.nodes ?? []).map((n) => (
+                    <option key={n.node_id} value={n.node_id}>
+                      远端: {n.node_name} ({n.os})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div className="space-y-1">
+                <label className="text-[var(--muted)]">权限模式</label>
+                <select
+                  value={agentWriteMode}
+                  onChange={(e) => setAgentWriteMode(e.target.value as WriteMode)}
+                  className="w-full px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)]"
+                >
+                  <option value="worktree">独立 Worktree（可写）</option>
+                  <option value="read_only">主目录只读（审查）</option>
+                </select>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[var(--muted)]">模型覆盖（可选）</label>
+                <input
+                  value={agentModel}
+                  onChange={(e) => setAgentModel(e.target.value)}
+                  placeholder="如 deepseek-chat"
+                  className="w-full px-2.5 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] focus:outline-none"
+                />
+              </div>
+            </div>
+            {harnesses.length > 0 && (
+              <div className="text-[var(--muted)] pt-1">
+                本机已检测到 CLI：
+                {harnesses
+                  .filter((h) => h.available)
+                  .map((h) => h.id)
+                  .join(", ") || "仅内置适配器"}
+              </div>
+            )}
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                onClick={() => setAddAgentOpen(false)}
+                className="px-3 py-1.5 rounded-md border border-[var(--border)] text-[var(--muted)]"
+              >
+                取消
+              </button>
+              <button
+                onClick={handleAddAgent}
+                className="px-3 py-1.5 rounded-md bg-[var(--primary)] text-white font-medium"
+              >
+                加入群聊
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* New Room Modal */}
       {newRoomOpen && (

@@ -4,10 +4,13 @@
 
 use crate::assets;
 use crate::db::{Db, McpServerRecord, SkillRecord};
+use crate::mesh::{MeshFrame, MeshRegistry};
 use crate::models::*;
 use crate::proc::hidden_tokio_command;
 use crate::runner::{AgentEvent, AgentRunner, RunRequest};
+use crate::runners::generic_cli::GenericCliRunner;
 use crate::runners::hermes::HermesCliRunner;
+use crate::runners::http_openai::HttpOpenAiRunner;
 use crate::worktree::{self, MergeOutcome, MergePrecheck, WorktreeDiff};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -30,11 +33,15 @@ pub enum HubEvent {
     ToolTrace { room_id: String, agent_handle: String, tool: String, summary: String },
     WorktreeUpdated { room_id: String },
     UsageUpdated { summary: UsageSummary },
+    NodesUpdated,
 }
 
 pub struct AgoraHub {
     pub db: Arc<Db>,
     pub hermes: Arc<HermesCliRunner>,
+    pub generic_cli: Arc<GenericCliRunner>,
+    pub http_openai: Arc<HttpOpenAiRunner>,
+    pub mesh: Arc<MeshRegistry>,
     pub events: broadcast::Sender<HubEvent>,
     /// Active cancel signals keyed by `"{room_id}:{agent_handle}"`.
     cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
@@ -66,6 +73,9 @@ impl AgoraHub {
         Arc::new(Self {
             db,
             hermes: Arc::new(HermesCliRunner::default()),
+            generic_cli: Arc::new(GenericCliRunner),
+            http_openai: Arc::new(HttpOpenAiRunner::default()),
+            mesh: MeshRegistry::new(),
             events,
             cancels: Mutex::new(HashMap::new()),
             listen_waiters: Mutex::new(HashMap::new()),
@@ -345,8 +355,63 @@ impl AgoraHub {
                 anti_sycophancy: room_clone.anti_sycophancy,
             };
 
-            let runner = Arc::clone(&hub.hermes);
-            let runner_handle = tokio::spawn(async move { runner.run(req, ev_tx, cancel_rx).await });
+            let runner_handle = if let Some(remote_node_id) = agent
+                .adapter_config
+                .get("node_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+            {
+                // Dispatch to a connected remote `agora-node` over WebSocket Mesh
+                let mesh = Arc::clone(&hub.mesh);
+                let tid = new_id();
+                mesh.register_task_sink(&tid, ev_tx.clone());
+                let frame = MeshFrame::DispatchTask {
+                    task_id: tid.clone(),
+                    room_id: req.room_id.clone(),
+                    chain_id: req.chain_id.clone(),
+                    agent: req.agent.clone(),
+                    prompt: req.prompt.clone(),
+                    cwd: agent
+                        .adapter_config
+                        .get("remote_cwd")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    anti_sycophancy: req.anti_sycophancy,
+                    max_turns: req.max_turns,
+                    run_budget_secs: req.run_budget_secs,
+                };
+                tokio::spawn(async move {
+                    if let Err(e) = mesh.send_to_node(&remote_node_id, frame) {
+                        let _ = ev_tx.send(AgentEvent::Error {
+                            message: format!("远端节点 {remote_node_id} 不可达: {e}"),
+                        });
+                        mesh.remove_task_sink(&tid);
+                        return Ok(());
+                    }
+                    let mut cancel = cancel_rx;
+                    let _ = cancel.changed().await;
+                    if *cancel.borrow() {
+                        let _ = mesh.send_to_node(
+                            &remote_node_id,
+                            MeshFrame::CancelTask {
+                                task_id: tid.clone(),
+                            },
+                        );
+                    }
+                    mesh.remove_task_sink(&tid);
+                    Ok(())
+                })
+            } else if agent.adapter_type == adapter::HTTP_OPENAI {
+                let runner = Arc::clone(&hub.http_openai);
+                tokio::spawn(async move { runner.run(req, ev_tx, cancel_rx).await })
+            } else if agent.adapter_type == adapter::CLI_GENERIC {
+                let runner = Arc::clone(&hub.generic_cli);
+                tokio::spawn(async move { runner.run(req, ev_tx, cancel_rx).await })
+            } else {
+                let runner = Arc::clone(&hub.hermes);
+                tokio::spawn(async move { runner.run(req, ev_tx, cancel_rx).await })
+            };
 
             let mut trace_items: Vec<Value> = Vec::new();
             while let Some(ev) = ev_rx.recv().await {
@@ -1121,24 +1186,47 @@ impl AgoraHub {
                 let handle = args
                     .get("handle")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("agy");
+                    .unwrap_or("agy")
+                    .trim()
+                    .to_ascii_lowercase();
                 let rooms = self.db.list_rooms()?;
                 for r in &rooms {
-                    if let Some(a) = self.db.get_agent_by_handle(&r.id, handle)? {
+                    if let Some(a) = self.db.get_agent_by_handle(&r.id, &handle)? {
                         let _ = self.db.update_agent_status(&a.id, AgentStatus::Idle);
-                        self.emit(HubEvent::AgentStatusChanged {
+                    } else {
+                        // Auto-register any new MCP IDE client (Cursor, Claude Desktop, WorkBuddy, QCode, etc.)
+                        let new_agent = Agent {
+                            id: new_id(),
                             room_id: r.id.clone(),
-                            agent_handle: a.handle,
+                            handle: handle.clone(),
+                            display_name: handle.to_uppercase(),
+                            adapter_type: adapter::MCP_CLIENT.to_string(),
+                            model: None,
+                            reasoning: None,
+                            write_mode: WriteMode::ReadOnly,
+                            system_prompt: String::new(),
+                            external_session_id: None,
+                            adapter_config: json!({ "client": handle }),
+                            capabilities: json!({ "mcp_client": true }),
                             status: AgentStatus::Idle,
-                            label: "MCP 在线监听".into(),
-                        });
+                        };
+                        let _ = self.db.upsert_agent(&new_agent);
                     }
+                    self.emit(HubEvent::AgentStatusChanged {
+                        room_id: r.id.clone(),
+                        agent_handle: handle.clone(),
+                        status: AgentStatus::Idle,
+                        label: "MCP 在线监听".into(),
+                    });
+                    self.emit(HubEvent::RoomUpdated {
+                        room_id: r.id.clone(),
+                    });
                 }
                 let unread = self
                     .mcp_inbox
                     .lock()
                     .unwrap()
-                    .get(handle)
+                    .get(&handle)
                     .map(|v| v.len())
                     .unwrap_or(0);
                 Ok(json!({

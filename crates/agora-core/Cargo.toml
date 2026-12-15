@@ -3,7 +3,7 @@ name = "agora-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Agora core: SQLite WAL storage, git worktree engine, pluggable agent runners, orchestration, IPC and MCP protocol."
+description = "Agora core: SQLite WAL storage, git worktree engine, universal harness runners, cross-machine WebSocket mesh, IPC and MCP protocol."
 
 [dependencies]
 anyhow.workspace = true
@@ -13,6 +13,9 @@ tokio.workspace = true
 uuid.workspace = true
 rusqlite.workspace = true
 tracing.workspace = true
+futures-util.workspace = true
+tokio-tungstenite.workspace = true
+reqwest.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

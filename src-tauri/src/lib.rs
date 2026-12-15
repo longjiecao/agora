@@ -6,9 +6,11 @@
 
 use agora_core::assets;
 use agora_core::db::{Db, McpServerRecord, SkillRecord};
-use agora_core::hub::AgoraHub;
+use agora_core::hub::{AgoraHub, HubEvent};
 use agora_core::ipc;
+use agora_core::mesh::RemoteNodeInfo;
 use agora_core::models::*;
+use agora_core::runners::generic_cli::{detect_installed_harnesses, DetectedHarness};
 use agora_core::worktree::{MergeOutcome, MergePrecheck, WorktreeDiff};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -300,6 +302,50 @@ fn cmd_save_distilled_skill(
     Ok(rec)
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct MeshInfoPayload {
+    bind_addr: String,
+    token: String,
+    nodes: Vec<RemoteNodeInfo>,
+    exe_path: String,
+}
+
+#[tauri::command]
+fn cmd_mesh_info(state: State<'_, AppState>) -> MeshInfoPayload {
+    let exe_path = std::env::current_exe()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| "H:/agora/target/release/agora-desktop.exe".into());
+    MeshInfoPayload {
+        bind_addr: state.hub.mesh.bind_addr.clone(),
+        token: state.hub.mesh.token.clone(),
+        nodes: state.hub.mesh.list_nodes(),
+        exe_path,
+    }
+}
+
+#[tauri::command]
+fn cmd_detect_harnesses() -> Vec<DetectedHarness> {
+    detect_installed_harnesses()
+}
+
+#[tauri::command]
+fn cmd_generate_ide_mcp_config(client_handle: String) -> String {
+    let handle = client_handle.trim().to_ascii_lowercase();
+    let handle = if handle.is_empty() { "agy".to_string() } else { handle };
+    let exe_path = std::env::current_exe()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| "H:/agora/target/release/agora-desktop.exe".into());
+    serde_json::to_string_pretty(&serde_json::json!({
+        "mcpServers": {
+            "agora": {
+                "command": exe_path,
+                "args": ["--mcp-bridge", "--handle", handle]
+            }
+        }
+    }))
+    .unwrap_or_default()
+}
+
 #[tauri::command]
 fn cmd_save_pasted_image(bytes: Vec<u8>) -> Result<String, String> {
     let path = std::env::temp_dir().join(format!("agora_paste_{}.png", new_id()));
@@ -320,6 +366,7 @@ pub fn run() {
 
     let hub_for_ipc = Arc::clone(&hub);
     let pipe_for_ipc = pipe.clone();
+    let hub_for_mesh = Arc::clone(&hub);
     let hub_for_events = Arc::clone(&hub);
 
     tauri::Builder::default()
@@ -330,24 +377,40 @@ pub fn run() {
             pipe_name: pipe,
         })
         .setup(move |app| {
-            // 1. Start Windows Named Pipe MCP Server
-            #[cfg(windows)]
+            // 1. Start local IPC MCP Server (Windows Named Pipe / Unix Socket)
             {
                 let h = Arc::clone(&hub_for_ipc);
                 let p = pipe_for_ipc.clone();
                 tauri::async_runtime::spawn(async move {
-                    info!("starting Agora Named Pipe MCP server on {p}");
+                    info!("starting Agora local IPC MCP server on {p}");
                     let handler = Arc::new(move |msg: Value| {
                         let hub = Arc::clone(&h);
                         async move { hub.handle_mcp_jsonrpc(msg).await }
                     });
                     if let Err(e) = ipc::serve_named_pipe(p, handler).await {
-                        tracing::error!("named pipe server exited: {e:#}");
+                        tracing::error!("local ipc server exited: {e:#}");
                     }
                 });
             }
 
-            // 2. Forward HubEvents to the frontend window
+            // 2. Start cross-machine WebSocket Mesh server (LAN / Tailscale / WSS relay)
+            {
+                let h = Arc::clone(&hub_for_mesh);
+                let mesh = Arc::clone(&h.mesh);
+                tauri::async_runtime::spawn(async move {
+                    let h_notify = Arc::clone(&h);
+                    if let Err(e) = mesh
+                        .serve(move || {
+                            h_notify.emit(HubEvent::NodesUpdated);
+                        })
+                        .await
+                    {
+                        tracing::error!("mesh ws server exited: {e:#}");
+                    }
+                });
+            }
+
+            // 3. Forward HubEvents to the frontend window
             let app_handle = app.handle().clone();
             let mut rx = hub_for_events.events.subscribe();
             tauri::async_runtime::spawn(async move {
@@ -375,6 +438,9 @@ pub fn run() {
             cmd_verify_worktree,
             cmd_sync_assets,
             cmd_save_distilled_skill,
+            cmd_mesh_info,
+            cmd_detect_harnesses,
+            cmd_generate_ide_mcp_config,
             cmd_save_pasted_image,
         ])
         .run(tauri::generate_context!())

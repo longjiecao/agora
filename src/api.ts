@@ -4,10 +4,12 @@ import type {
   Agent,
   BootstrapPayload,
   CollabMode,
+  DetectedHarness,
   HubEvent,
   McpServerRecord,
   MergeOutcome,
   MergePrecheck,
+  MeshInfoPayload,
   Message,
   Room,
   RoomSnapshot,
@@ -58,6 +60,10 @@ export const api = {
   syncAssets: () => invoke<[SkillRecord[], McpServerRecord[]]>("cmd_sync_assets"),
   saveDistilledSkill: (name: string, scope: string, markdown: string) =>
     invoke<SkillRecord>("cmd_save_distilled_skill", { name, scope, markdown }),
+  getMeshInfo: () => invoke<MeshInfoPayload>("cmd_mesh_info"),
+  detectHarnesses: () => invoke<DetectedHarness[]>("cmd_detect_harnesses"),
+  generateIdeMcpConfig: (clientHandle: string) =>
+    invoke<string>("cmd_generate_ide_mcp_config", { clientHandle }),
   savePastedImage: (bytes: number[]) =>
     invoke<string>("cmd_save_pasted_image", { bytes }),
   subscribeEvents: (cb: (ev: HubEvent) => void): Promise<UnlistenFn> =>

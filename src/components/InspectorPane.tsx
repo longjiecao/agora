@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   Check,
+  Copy,
   ExternalLink,
   GitBranch,
   GitMerge,
+  Laptop,
   Plug,
   RefreshCw,
   ShieldCheck,
@@ -15,6 +17,7 @@ import type {
   Agent,
   McpServerRecord,
   MergePrecheck,
+  MeshInfoPayload,
   Room,
   SkillRecord,
   WorktreeDiff,
@@ -27,6 +30,7 @@ interface InspectorPaneProps {
   worktrees: WorktreeRecord[];
   skills: SkillRecord[];
   mcpServers: McpServerRecord[];
+  meshInfo: MeshInfoPayload | null;
   onRefreshRoom: () => void;
   onSyncAssets: () => void;
   onSendInlineComment: (agentHandle: string, file: string, line: number, note: string) => void;
@@ -75,6 +79,7 @@ export function InspectorPane({
   worktrees,
   skills,
   mcpServers,
+  meshInfo,
   onRefreshRoom,
   onSyncAssets,
   onSendInlineComment,
@@ -90,6 +95,8 @@ export function InspectorPane({
   const [skillModal, setSkillModal] = useState(false);
   const [skillName, setSkillName] = useState("");
   const [skillBody, setSkillBody] = useState("");
+  const [ideClient, setIdeClient] = useState("agy");
+  const [copiedHint, setCopiedHint] = useState<string | null>(null);
 
   const activeWorktrees = useMemo(
     () => worktrees.filter((w) => w.status !== "cleaned"),
@@ -382,13 +389,86 @@ export function InspectorPane({
           )}
         </div>
       ) : (
-        /* Tab 2: MCP & Skill Hub */
+        /* Tab 2: Multi-IDE MCP, Remote Nodes & Shared Skills */
         <div className="flex-1 min-h-0 p-2.5 space-y-2.5 overflow-y-auto scroll-thin text-xs">
+          {/* Multi-IDE MCP Onboarding */}
+          <div className="p-3 rounded-xl border border-[var(--border)] bg-[var(--card)] space-y-2">
+            <div className="font-semibold inline-flex items-center gap-1.5">
+              <Plug className="w-3.5 h-3.5 text-[var(--primary)]" />
+              外部 IDE 客户端接入（单 exe）
+            </div>
+            <div className="flex flex-wrap gap-1">
+              {["agy", "cursor", "claude-desktop", "workbuddy", "qcode"].map((id) => (
+                <button
+                  key={id}
+                  onClick={() => setIdeClient(id)}
+                  className={`px-2 py-0.5 rounded border font-mono ${
+                    ideClient === id
+                      ? "border-[var(--primary)] bg-[var(--primary)]/15 text-[var(--primary)]"
+                      : "border-[var(--border)] text-[var(--muted)]"
+                  }`}
+                >
+                  {id}
+                </button>
+              ))}
+            </div>
+            <button
+              onClick={async () => {
+                const snippet = await api.generateIdeMcpConfig(ideClient);
+                await navigator.clipboard.writeText(snippet);
+                setCopiedHint(`已复制 ${ideClient} 的 MCP 配置`);
+                setTimeout(() => setCopiedHint(null), 2500);
+              }}
+              className="w-full py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 inline-flex items-center justify-center gap-1.5 font-medium"
+            >
+              <Copy className="w-3 h-3" /> 复制 @{ideClient} MCP 配置 JSON
+            </button>
+            {copiedHint && <div className="text-[#22c55e]">{copiedHint}</div>}
+          </div>
+
+          {/* Multi-Machine Remote Node Pairing */}
+          <div className="p-3 rounded-xl border border-[var(--border)] bg-[var(--card)] space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold inline-flex items-center gap-1.5">
+                <Laptop className="w-3.5 h-3.5 text-[var(--primary)]" />
+                跨机节点 ({meshInfo?.nodes.length ?? 0} 在线)
+              </span>
+              <span className="font-mono text-[var(--muted)]">:19420</span>
+            </div>
+            {(meshInfo?.nodes ?? []).map((n) => (
+              <div
+                key={n.node_id}
+                className="p-2 rounded-lg bg-[var(--bg)] border border-[var(--border)] space-y-0.5"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-medium text-[var(--fg)]">{n.node_name}</span>
+                  <span className="text-[#22c55e]">{n.os}/{n.arch}</span>
+                </div>
+                <div className="text-[var(--muted)] truncate">
+                  Harness: {n.harnesses.join(", ") || "无"}
+                </div>
+              </div>
+            ))}
+            {meshInfo && (
+              <button
+                onClick={async () => {
+                  const cmd = `agora-node --hub ws://<主机局域网或Tailscale_IP>:19420 --token ${meshInfo.token} --name node-2`;
+                  await navigator.clipboard.writeText(cmd);
+                  setCopiedHint("已复制副机接入命令");
+                  setTimeout(() => setCopiedHint(null), 2500);
+                }}
+                className="w-full py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 inline-flex items-center justify-center gap-1.5 font-medium"
+              >
+                <Copy className="w-3 h-3" /> 复制副机 agora-node 配对命令
+              </button>
+            )}
+          </div>
+
           <div className="p-3 rounded-xl border border-[var(--border)] bg-[var(--card)] space-y-2">
             <div className="flex items-center justify-between">
               <span className="font-semibold inline-flex items-center gap-1.5">
                 <Plug className="w-3.5 h-3.5 text-[var(--primary)]" />
-                统一 MCP 网关 ({mcpServers.length})
+                本机 MCP 网关 ({mcpServers.length})
               </span>
               <button
                 onClick={onSyncAssets}
