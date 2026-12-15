@@ -118,6 +118,13 @@ export interface RoomSnapshot {
   pending_decisions: Message[];
 }
 
+export interface CheckpointInfo {
+  ref_name: string;
+  commit_sha: string;
+  label: string;
+  created_at: number;
+}
+
 export interface DiffFileStat {
   path: string;
   status: string;

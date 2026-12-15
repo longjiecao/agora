@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   Agent,
   BootstrapPayload,
+  CheckpointInfo,
   CollabMode,
   DetectedHarness,
   HubEvent,
@@ -85,6 +86,30 @@ export const api = {
     invoke<RemoteDiffRecord[]>("cmd_list_remote_diffs", { roomId }),
   applyRemotePatch: (roomId: string, patchBundle: string) =>
     invoke<string>("cmd_apply_remote_patch", { roomId, patchBundle }),
+  listCheckpoints: (roomId: string, worktreeId: string) =>
+    invoke<CheckpointInfo[]>("cmd_list_checkpoints", { roomId, worktreeId }),
+  rollbackCheckpoint: (roomId: string, worktreeId: string, refName: string) =>
+    invoke<string>("cmd_rollback_checkpoint", { roomId, worktreeId, refName }),
+  rollbackFile: (
+    roomId: string,
+    worktreeId: string,
+    refName: string,
+    relPath: string,
+  ) => invoke<string>("cmd_rollback_file", { roomId, worktreeId, refName, relPath }),
+  requestAutoRebase: (
+    roomId: string,
+    agentHandle: string,
+    baseBranch: string,
+    conflictedFiles: string[],
+  ) =>
+    invoke<Message>("cmd_request_auto_rebase", {
+      roomId,
+      agentHandle,
+      baseBranch,
+      conflictedFiles,
+    }),
+  distillRoomSkill: (roomId: string) =>
+    invoke<[string, string]>("cmd_distill_room_skill", { roomId }),
   savePastedImage: (bytes: number[]) =>
     invoke<string>("cmd_save_pasted_image", { bytes }),
   subscribeEvents: (cb: (ev: HubEvent) => void): Promise<UnlistenFn> =>

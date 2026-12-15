@@ -327,6 +327,12 @@ impl AgentRunner for HermesCliRunner {
             cmd.stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
 
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
+
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
@@ -338,7 +344,7 @@ impl AgentRunner for HermesCliRunner {
                 }
             };
 
-            // Bind child process to Windows Job Object so Stop/Drop kills entire tree.
+            // Bind child process to Windows Job Object / Unix Process Group so Stop kills entire tree.
             #[cfg(windows)]
             let _job_guard = match crate::runner::WindowsJobGuard::new() {
                 Ok(g) => {
@@ -349,6 +355,8 @@ impl AgentRunner for HermesCliRunner {
                 }
                 Err(_) => None,
             };
+            #[cfg(unix)]
+            let _pgid_guard = child.id().map(crate::runner::UnixProcessGroupGuard::new);
 
             let _ = tx.send(AgentEvent::StatusChanged {
                 status: AgentStatus::Working,

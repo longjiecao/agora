@@ -55,6 +55,53 @@ pub struct AgoraHub {
     pub daily_cost_limit: f64,
 }
 
+/// Detect required dev toolchains from repository marker files.
+pub fn detect_project_required_toolchains(repo_path: &str) -> Vec<&'static str> {
+    let p = std::path::Path::new(repo_path);
+    let mut req = Vec::new();
+    if p.join("Cargo.toml").is_file() {
+        req.push("rust");
+    }
+    if p.join("package.json").is_file() {
+        req.push("node");
+    }
+    if p.join("pyproject.toml").is_file() || p.join("requirements.txt").is_file() {
+        req.push("python");
+    }
+    if p.join("go.mod").is_file() {
+        req.push("go");
+    }
+    if p.join("pom.xml").is_file() || p.join("build.gradle").is_file() {
+        req.push("java");
+    }
+    req
+}
+
+/// Compact a new turn reply into a bounded ~320-char room rolling summary.
+fn update_rolling_summary_text(prev: &str, sender: &str, reply: &str) -> String {
+    let first_line: String = reply
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(90)
+        .collect();
+    if first_line.is_empty() {
+        return prev.to_string();
+    }
+    let mut lines: Vec<String> = prev
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    lines.push(format!("- @{sender}: {first_line}"));
+    if lines.len() > 3 {
+        lines = lines.split_off(lines.len() - 3);
+    }
+    lines.join("\n")
+}
+
 impl AgoraHub {
     pub fn new(db: Arc<Db>) -> Arc<Self> {
         let (events, _) = broadcast::channel(256);
@@ -316,9 +363,19 @@ impl AgoraHub {
 
         tokio::spawn(async move {
             // Prepare working directory: isolated worktree if WriteMode::Worktree
+            let mut active_wt_id: Option<String> = None;
             let cwd = if agent.write_mode == WriteMode::Worktree {
                 match hub.ensure_worktree(&room_clone, &agent, &prompt) {
-                    Ok(wt) => wt.worktree_path,
+                    Ok(wt) => {
+                        // Universal Git-Ref Checkpoint BEFORE any agent modifies the worktree
+                        let _ = worktree::create_checkpoint(
+                            &wt.worktree_path,
+                            &wt.id,
+                            &format!("before @{}", agent.handle),
+                        );
+                        active_wt_id = Some(wt.id.clone());
+                        wt.worktree_path
+                    }
                     Err(e) => {
                         let _ = hub.record_system_error(&room_clone.id, &chain_id, &format!("创建 Worktree 失败: {e}"));
                         return;
@@ -348,7 +405,7 @@ impl AgoraHub {
                 agent: agent.clone(),
                 room_id: room_clone.id.clone(),
                 chain_id: chain_id.clone(),
-                cwd,
+                cwd: cwd.clone(),
                 prompt: context_prompt,
                 image_path,
                 max_turns: 18,
@@ -373,6 +430,69 @@ impl AgoraHub {
                     let _ = hub.db.update_agent_status(&agent.id, AgentStatus::Idle);
                     return;
                 }
+
+                // Capability-aware dispatch gate: check if remote node has required project toolchains
+                let required_tc = detect_project_required_toolchains(&room_clone.repo_path);
+                if !required_tc.is_empty() && !prompt.contains("【授权继续】") {
+                    if let Some(node_info) = hub
+                        .mesh
+                        .list_nodes()
+                        .into_iter()
+                        .find(|n| n.node_id == remote_node_id)
+                    {
+                        if !node_info.toolchains.is_empty() {
+                            let missing: Vec<&str> = required_tc
+                                .iter()
+                                .copied()
+                                .filter(|t| !node_info.toolchains.iter().any(|nt| nt == t))
+                                .collect();
+                            if !missing.is_empty() {
+                                let _ = hub.post_decision_card(
+                                    &room_clone.id,
+                                    &chain_id,
+                                    SENDER_SYSTEM,
+                                    &format!(
+                                        "远端节点 {} 缺少本项目所需工具链 [{}]，为避免盲改或折腾装环境，请选择处理方式：",
+                                        node_info.node_name,
+                                        missing.join(", ")
+                                    ),
+                                    vec![
+                                        DecisionOption {
+                                            id: "reroute_local".into(),
+                                            label: "改派本机 @hermes-coder 执行（推荐）".into(),
+                                            detail: "本机已具备完整编译环境".into(),
+                                            recommended: true,
+                                        },
+                                        DecisionOption {
+                                            id: "static_only".into(),
+                                            label: "仅让远端静态修改代码，回本机验证".into(),
+                                            detail: "跳过远端构建测试".into(),
+                                            recommended: false,
+                                        },
+                                        DecisionOption {
+                                            id: "force_remote".into(),
+                                            label: "授权远端节点继续执行".into(),
+                                            detail: "允许远端尝试自行处理环境".into(),
+                                            recommended: false,
+                                        },
+                                    ],
+                                );
+                                hub.cancels.lock().unwrap().remove(&cancel_key);
+                                let _ = hub.db.update_agent_status(&agent.id, AgentStatus::Idle);
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                let expected_base = crate::proc::hidden_command("git")
+                    .current_dir(&room_clone.repo_path)
+                    .args(["rev-parse", "HEAD"])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+
                 // Dispatch to a connected remote `agora-node` over WebSocket Mesh
                 let mesh = Arc::clone(&hub.mesh);
                 let tid = new_id();
@@ -388,6 +508,7 @@ impl AgoraHub {
                         .get("remote_cwd")
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string()),
+                    expected_base_commit: expected_base,
                     anti_sycophancy: req.anti_sycophancy,
                     max_turns: req.max_turns,
                     run_budget_secs: req.run_budget_secs,
@@ -481,6 +602,24 @@ impl AgoraHub {
                         );
                     }
                     AgentEvent::FinalReply { summary, mentions } => {
+                        // Universal Git-Ref Checkpoint AFTER agent finishes modifying worktree
+                        if let Some(ref wt_id) = active_wt_id {
+                            let _ = worktree::create_checkpoint(
+                                &cwd,
+                                wt_id,
+                                &format!("after @{}", agent.handle),
+                            );
+                        }
+                        // Auto-update rolling summary for compact future context
+                        if let Ok(Some(cur_room)) = hub.db.get_room(&room_clone.id) {
+                            let next_sum = update_rolling_summary_text(
+                                &cur_room.rolling_summary,
+                                &agent.handle,
+                                &summary,
+                            );
+                            let _ = hub.db.update_room_summary(&room_clone.id, &next_sum);
+                        }
+
                         let msg = Message {
                             id: new_id(),
                             room_id: room_clone.id.clone(),
@@ -1021,6 +1160,7 @@ impl AgoraHub {
                 agent,
                 prompt,
                 cwd,
+                expected_base_commit,
                 anti_sycophancy,
                 max_turns,
                 run_budget_secs,
@@ -1030,6 +1170,22 @@ impl AgoraHub {
                         .map(|p| p.to_string_lossy().to_string())
                         .unwrap_or_else(|_| ".".into())
                 });
+                // If expected_base_commit was provided and differs from local HEAD, fetch latest
+                if let Some(ref expected) = expected_base_commit {
+                    if let Ok(out) = crate::proc::hidden_command("git")
+                        .current_dir(&effective_cwd)
+                        .args(["rev-parse", "HEAD"])
+                        .output()
+                    {
+                        let local_head = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        if !local_head.is_empty() && local_head != *expected {
+                            let _ = crate::proc::hidden_command("git")
+                                .current_dir(&effective_cwd)
+                                .args(["fetch", "--all", "--prune"])
+                                .output();
+                        }
+                    }
+                }
                 let (cancel_tx, cancel_rx) = watch::channel(false);
                 let cancel_key = format!("peer:{task_id}");
                 self.cancels
@@ -1106,6 +1262,54 @@ impl AgoraHub {
             }
             _ => {}
         }
+    }
+
+    /// Generate a ready-to-edit SKILL.md draft distilled from the room's recent conversation.
+    pub fn build_room_skill_draft(&self, room_id: &str) -> Result<(String, String)> {
+        let room = self
+            .db
+            .get_room(room_id)?
+            .ok_or_else(|| anyhow!("room not found"))?;
+        let msgs = self.db.list_messages(room_id, 15, None)?;
+        let slug: String = room
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let name = format!("{}-workflow", slug.trim_matches('-'));
+        let mut bullets = String::new();
+        for m in msgs.iter().rev().take(8).rev() {
+            let line: String = m
+                .summary_text
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(140)
+                .collect();
+            if !line.is_empty() {
+                bullets.push_str(&format!("- **@{}**: {}\n", m.sender_handle, line));
+            }
+        }
+        let md = format!(
+            "---\nname: {name}\ndescription: Distilled workflow and lessons learned from Agora room {}\n---\n\n# {} 协作经验沉淀\n\n## 核心滚动纪要\n{}\n\n## 关键对话要点\n{}\n",
+            room.name,
+            room.name,
+            if room.rolling_summary.trim().is_empty() {
+                "(待补充)".to_string()
+            } else {
+                room.rolling_summary.clone()
+            },
+            bullets
+        );
+        Ok((name, md))
     }
 
     /// Sync local Antigravity + Hermes skills and MCP configs into SQLite registry.

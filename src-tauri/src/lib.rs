@@ -11,7 +11,9 @@ use agora_core::ipc;
 use agora_core::mesh::{apply_remote_patch, PairingCodeInfo, RemoteDiffRecord, RemoteNodeInfo};
 use agora_core::models::*;
 use agora_core::runners::generic_cli::{detect_installed_harnesses, DetectedHarness};
-use agora_core::worktree::{MergeOutcome, MergePrecheck, WorktreeDiff};
+use agora_core::worktree::{
+    self, CheckpointInfo, MergeOutcome, MergePrecheck, WorktreeDiff,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -482,6 +484,99 @@ fn cmd_apply_remote_patch(
 }
 
 #[tauri::command]
+fn cmd_list_checkpoints(
+    state: State<'_, AppState>,
+    room_id: String,
+    worktree_id: String,
+) -> Result<Vec<CheckpointInfo>, String> {
+    let wt = state
+        .hub
+        .db
+        .list_worktrees(&room_id)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|w| w.id == worktree_id)
+        .ok_or_else(|| "worktree not found".to_string())?;
+    worktree::list_checkpoints(&wt.worktree_path, &wt.id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cmd_rollback_checkpoint(
+    state: State<'_, AppState>,
+    room_id: String,
+    worktree_id: String,
+    ref_name: String,
+) -> Result<String, String> {
+    let wt = state
+        .hub
+        .db
+        .list_worktrees(&room_id)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|w| w.id == worktree_id)
+        .ok_or_else(|| "worktree not found".to_string())?;
+    let res = worktree::rollback_checkpoint(&wt.worktree_path, &ref_name)
+        .map_err(|e| e.to_string())?;
+    state.hub.emit(HubEvent::WorktreeUpdated { room_id });
+    Ok(res)
+}
+
+#[tauri::command]
+fn cmd_rollback_file(
+    state: State<'_, AppState>,
+    room_id: String,
+    worktree_id: String,
+    ref_name: String,
+    rel_path: String,
+) -> Result<String, String> {
+    let wt = state
+        .hub
+        .db
+        .list_worktrees(&room_id)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|w| w.id == worktree_id)
+        .ok_or_else(|| "worktree not found".to_string())?;
+    let res = worktree::rollback_file_from_checkpoint(&wt.worktree_path, &ref_name, &rel_path)
+        .map_err(|e| e.to_string())?;
+    state.hub.emit(HubEvent::WorktreeUpdated { room_id });
+    Ok(res)
+}
+
+#[tauri::command]
+fn cmd_request_auto_rebase(
+    state: State<'_, AppState>,
+    room_id: String,
+    agent_handle: String,
+    base_branch: String,
+    conflicted_files: Vec<String>,
+) -> Result<Message, String> {
+    let files = if conflicted_files.is_empty() {
+        "相关冲突文件".to_string()
+    } else {
+        conflicted_files.join(", ")
+    };
+    let prompt = format!(
+        "@{agent_handle} 合并预检发现与 {base_branch} 存在冲突（{files}）。请在当前 Worktree 中执行 `git rebase {base_branch}`，谨慎解决冲突并跑通测试后汇报。"
+    );
+    state
+        .hub
+        .post_human_message(&room_id, &prompt, None)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cmd_distill_room_skill(
+    state: State<'_, AppState>,
+    room_id: String,
+) -> Result<(String, String), String> {
+    state
+        .hub
+        .build_room_skill_draft(&room_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn cmd_save_pasted_image(bytes: Vec<u8>) -> Result<String, String> {
     let path = std::env::temp_dir().join(format!("agora_paste_{}.png", new_id()));
     std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
@@ -596,6 +691,11 @@ pub fn run() {
             cmd_delete_remote_node_profile,
             cmd_list_remote_diffs,
             cmd_apply_remote_patch,
+            cmd_list_checkpoints,
+            cmd_rollback_checkpoint,
+            cmd_rollback_file,
+            cmd_request_auto_rebase,
+            cmd_distill_room_skill,
             cmd_save_pasted_image,
         ])
         .run(tauri::generate_context!())

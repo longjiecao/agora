@@ -8,6 +8,7 @@ import {
   Laptop,
   Plug,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
@@ -15,6 +16,7 @@ import { openPath } from "@tauri-apps/plugin-opener";
 import { api } from "../api";
 import type {
   Agent,
+  CheckpointInfo,
   McpServerRecord,
   MergePrecheck,
   MeshInfoPayload,
@@ -108,6 +110,8 @@ export function InspectorPane({
   const [profProxy, setProfProxy] = useState("direct");
   const [connectPairCode, setConnectPairCode] = useState("");
   const [remoteDiffs, setRemoteDiffs] = useState<RemoteDiffRecord[]>([]);
+  const [checkpoints, setCheckpoints] = useState<CheckpointInfo[]>([]);
+  const [showCheckpoints, setShowCheckpoints] = useState(false);
 
   useEffect(() => {
     api.listRemoteNodeProfiles().then(setNodeProfiles).catch(() => {});
@@ -135,6 +139,17 @@ export function InspectorPane({
     () => agents.find((a) => a.id === selectedWt?.agent_id) ?? null,
     [agents, selectedWt],
   );
+
+  useEffect(() => {
+    if (!room || !selectedWt) {
+      setCheckpoints([]);
+      return;
+    }
+    api
+      .listCheckpoints(room.id, selectedWt.id)
+      .then(setCheckpoints)
+      .catch(() => setCheckpoints([]));
+  }, [room, selectedWt, diff]);
 
   useEffect(() => {
     if (!room || !selectedWt) {
@@ -342,6 +357,14 @@ export function InspectorPane({
                   </button>
                   <button
                     disabled={busy}
+                    onClick={() => setShowCheckpoints((v) => !v)}
+                    title={`本机时间旅行快照 (${checkpoints.length})`}
+                    className="px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 text-[var(--muted)] hover:text-[var(--fg)] transition"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    disabled={busy}
                     onClick={handleVerify}
                     title="运行 hermes verify"
                     className="px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 text-[var(--muted)] hover:text-[var(--fg)] transition"
@@ -356,6 +379,62 @@ export function InspectorPane({
                     <ExternalLink className="w-3.5 h-3.5" />
                   </button>
                 </div>
+
+                {precheck && !precheck.can_merge && room && (
+                  <div className="p-2 rounded-lg border border-[#ef4444]/40 bg-[#ef4444]/10 space-y-1.5">
+                    <div className="text-[#f87171]">
+                      冲突文件：{precheck.conflicted_files.join(", ") || "存在合并冲突"}
+                    </div>
+                    <button
+                      onClick={async () => {
+                        await api.requestAutoRebase(
+                          room.id,
+                          selectedAgent?.handle ?? "hermes-coder",
+                          room.base_branch,
+                          precheck.conflicted_files,
+                        );
+                        setStatusMsg("已派发 Agent 执行自动 Rebase 解冲突");
+                      }}
+                      className="w-full py-1 rounded bg-[#ef4444] text-white font-medium hover:opacity-90"
+                    >
+                      派 @{selectedAgent?.handle ?? "hermes-coder"} 自动 Rebase 解冲突
+                    </button>
+                  </div>
+                )}
+
+                {showCheckpoints && room && (
+                  <div className="p-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] space-y-1.5">
+                    <div className="font-medium text-[var(--fg)]">
+                      本机通用快照 ({checkpoints.length})
+                    </div>
+                    {checkpoints.length === 0 ? (
+                      <div className="text-[var(--muted)]">暂无快照（每次派活前后自动生成）</div>
+                    ) : (
+                      checkpoints.slice(0, 6).map((cp) => (
+                        <div
+                          key={cp.ref_name}
+                          className="flex items-center justify-between gap-2 py-0.5"
+                        >
+                          <span className="truncate text-[var(--muted)]">{cp.label}</span>
+                          <button
+                            onClick={async () => {
+                              const msg = await api.rollbackCheckpoint(
+                                room.id,
+                                selectedWt.id,
+                                cp.ref_name,
+                              );
+                              setStatusMsg(msg);
+                              onRefreshRoom();
+                            }}
+                            className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] shrink-0"
+                          >
+                            回滚
+                          </button>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
 
                 {statusMsg && (
                   <div className="text-[var(--muted)] pt-1 border-t border-[var(--border)]/60">
@@ -380,8 +459,25 @@ export function InspectorPane({
                   ) : (
                     parsedSections.map((sec) => (
                       <div key={sec.file} className="space-y-0.5">
-                        <div className="text-[var(--fg)] font-semibold py-1 border-b border-[var(--border)]/60 truncate">
-                          {sec.file}
+                        <div className="text-[var(--fg)] font-semibold py-1 border-b border-[var(--border)]/60 flex items-center justify-between gap-2">
+                          <span className="truncate">{sec.file}</span>
+                          {checkpoints.length > 0 && room && selectedWt && (
+                            <button
+                              onClick={async () => {
+                                const msg = await api.rollbackFile(
+                                  room.id,
+                                  selectedWt.id,
+                                  checkpoints[0].ref_name,
+                                  sec.file,
+                                );
+                                setStatusMsg(msg);
+                                onRefreshRoom();
+                              }}
+                              className="font-sans text-[11px] font-normal px-1.5 py-0.5 rounded border border-[var(--border)] text-[var(--muted)] hover:text-[var(--fg)] shrink-0"
+                            >
+                              撤销此文件
+                            </button>
+                          )}
                         </div>
                         {sec.lines.slice(0, 120).map((l, idx) => (
                           <div
@@ -697,10 +793,22 @@ export function InspectorPane({
                 共享 Skill 仓库 ({skills.length})
               </span>
               <button
-                onClick={() => setSkillModal((v) => !v)}
+                onClick={async () => {
+                  const next = !skillModal;
+                  setSkillModal(next);
+                  if (next && room && !skillBody.trim()) {
+                    try {
+                      const [draftName, draftMd] = await api.distillRoomSkill(room.id);
+                      setSkillName(draftName);
+                      setSkillBody(draftMd);
+                    } catch {
+                      // fallback to blank form
+                    }
+                  }
+                }}
                 className="text-[var(--primary)] hover:underline"
               >
-                + 提炼入库
+                + 从群聊提炼
               </button>
             </div>
 

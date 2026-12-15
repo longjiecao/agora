@@ -315,7 +315,7 @@ impl AgentRunner for GenericCliRunner {
                 }
             };
 
-            // Bind the tree to a Windows Job Object so Stop/Drop kills descendants.
+            // Bind the tree to a Windows Job Object / Unix Process Group so Stop kills descendants.
             #[cfg(windows)]
             let _job_guard = match crate::runner::WindowsJobGuard::new() {
                 Ok(g) => {
@@ -326,6 +326,8 @@ impl AgentRunner for GenericCliRunner {
                 }
                 Err(_) => None,
             };
+            #[cfg(unix)]
+            let _pgid_guard = child.id().map(crate::runner::UnixProcessGroupGuard::new);
 
             let _ = tx.send(AgentEvent::StatusChanged {
                 status: AgentStatus::Working,
@@ -522,6 +524,7 @@ mod tests {
             assert!(seen.insert(name.clone()), "duplicate toolchain name: {name}");
         }
         // Names must come from the canonical whitelist, in order.
+        #[allow(unused_mut)]
         let mut expected = vec![
             "rust", "node", "python", "go", "docker", "java", "git",
         ];

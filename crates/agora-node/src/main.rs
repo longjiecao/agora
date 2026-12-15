@@ -359,6 +359,7 @@ async fn main() {
                                 agent,
                                 prompt,
                                 cwd,
+                                expected_base_commit: _,
                                 anti_sycophancy,
                                 max_turns,
                                 run_budget_secs,

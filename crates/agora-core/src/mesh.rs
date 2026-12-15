@@ -120,6 +120,8 @@ pub enum MeshFrame {
         agent: Agent,
         prompt: String,
         cwd: Option<String>,
+        #[serde(default)]
+        expected_base_commit: Option<String>,
         anti_sycophancy: bool,
         max_turns: u32,
         run_budget_secs: u64,
@@ -181,11 +183,67 @@ fn parse_host_port(url_str: &str, default_port: u16) -> Result<(String, u16)> {
     Ok((host_port.trim_matches(['[', ']']).to_string(), default_port))
 }
 
-/// Build an RFC 7231 HTTP `CONNECT` request (pure function for unit tests).
-pub fn build_http_connect_request(target_host: &str, target_port: u16) -> String {
+/// Minimal RFC 4648 base64 encoder (used for HTTP Proxy Basic Auth, zero extra crates).
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn extract_proxy_userinfo(proxy_url: &str) -> Option<String> {
+    let rest = proxy_url.split_once("://").map(|(_, r)| r).unwrap_or(proxy_url);
+    let authority = rest.split('/').next().unwrap_or(rest);
+    authority.rsplit_once('@').map(|(u, _)| u.to_string())
+}
+
+/// Build an RFC 7231 HTTP `CONNECT` request with optional `Proxy-Authorization: Basic`.
+pub fn build_http_connect_request(
+    target_host: &str,
+    target_port: u16,
+    userinfo: Option<&str>,
+) -> String {
+    let auth_hdr = match userinfo.filter(|s| !s.is_empty()) {
+        Some(u) => format!("Proxy-Authorization: Basic {}\r\n", base64_encode(u.as_bytes())),
+        None => String::new(),
+    };
     format!(
-        "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\nProxy-Connection: Keep-Alive\r\n\r\n"
+        "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n{auth_hdr}Proxy-Connection: Keep-Alive\r\n\r\n"
     )
+}
+
+/// Pure HTTPS POST fallback frame sender (for strict corporate proxies that strip `Upgrade: websocket`).
+pub async fn send_frame_https_fallback(
+    http_endpoint: &str,
+    proxy_url: Option<&str>,
+    token: &str,
+    frame: &MeshFrame,
+) -> Result<Option<MeshFrame>> {
+    let client = build_http_client_with_proxy(proxy_url)?;
+    let resp = client
+        .post(http_endpoint)
+        .header("Authorization", format!("Bearer {token}"))
+        .json(frame)
+        .send()
+        .await
+        .with_context(|| format!("https fallback POST to {http_endpoint}"))?;
+    if !resp.status().is_success() {
+        bail!("https fallback rejected with HTTP {}", resp.status());
+    }
+    let text = resp.text().await.unwrap_or_default();
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(serde_json::from_str::<MeshFrame>(&text).ok())
 }
 
 /// Build an RFC 1928 SOCKS5 domain-name CONNECT request packet (pure function for unit tests).
@@ -230,7 +288,7 @@ pub async fn dial_ws_with_proxy(
     let default_target_port = if ws_url.starts_with("wss://") { 443 } else { 80 };
     let (target_host, target_port) = parse_host_port(ws_url, default_target_port)?;
 
-    let mut stream = if proxy.starts_with("socks5://") || proxy.starts_with("socks5h://") {
+    let stream = if proxy.starts_with("socks5://") || proxy.starts_with("socks5h://") {
         let (ph, pp) = parse_host_port(&proxy, 1080)?;
         let mut s = TcpStream::connect((ph.as_str(), pp))
             .await
@@ -273,7 +331,8 @@ pub async fn dial_ws_with_proxy(
         let mut s = TcpStream::connect((ph.as_str(), pp))
             .await
             .with_context(|| format!("connect HTTP proxy {ph}:{pp}"))?;
-        let req = build_http_connect_request(&target_host, target_port);
+        let userinfo = extract_proxy_userinfo(&proxy);
+        let req = build_http_connect_request(&target_host, target_port, userinfo.as_deref());
         s.write_all(req.as_bytes()).await?;
         let mut buf = Vec::with_capacity(256);
         let mut byte = [0u8; 1];
@@ -537,7 +596,7 @@ impl MeshRegistry {
                 return;
             }
             let self_info = reg.self_node_info();
-            let mut token = peer_token.unwrap_or_default();
+            let token = peer_token.unwrap_or_default();
             let mut ep_idx = 0usize;
 
             for attempt in 0..profile.endpoints.len().max(1) * 2 {
@@ -594,7 +653,7 @@ impl MeshRegistry {
                                         ..
                                     }) => {
                                         if let Some(t) = issued_token {
-                                            token = t;
+                                            let _ = &t;
                                         }
                                         peer_info
                                     }
@@ -924,8 +983,9 @@ mod tests {
 
     #[test]
     fn http_connect_and_socks5_packets_are_well_formed() {
-        let req = build_http_connect_request("relay.example.com", 443);
+        let req = build_http_connect_request("relay.example.com", 443, Some("alice:secret"));
         assert!(req.starts_with("CONNECT relay.example.com:443 HTTP/1.1\r\n"));
+        assert!(req.contains("Proxy-Authorization: Basic "));
         assert!(req.ends_with("\r\n\r\n"));
 
         let pkt = build_socks5_connect_packet("relay.example.com", 443).unwrap();

@@ -1,41 +1,45 @@
 # Agora
 
-Local multi-agent group-chat & Git Worktree orchestrator built with **Rust + Tauri v2 + React/TypeScript**.
+Cross-platform (**Windows / macOS / Linux**) unified desktop app for **multi-agent group-chat collaboration, Git Worktree orchestration, and symmetric cross-machine P2P coordination**, built with **Rust + Tauri v2 + React/TypeScript**.
 
-## Architecture
+## Single Executable — 3 Modes
 
-- `crates/agora-core`: Core library (SQLite WAL storage + crash recovery, Git Worktree engine with `.env` auto-copy & `git merge-tree` conflict precheck, Windows Named Pipe IPC, pluggable `AgentRunner` trait + `CliHermesRunner` with `stream-json` parsing & Windows Job Object process-tree cleanup, unified Skill/MCP asset discovery, and the `AgoraHub` orchestrator + MCP JSON-RPC 2.0 server).
-- `crates/agora-mcp-bridge`: Ultra-lightweight `stdio <-> \\.\pipe\agora-hub` relay for Antigravity 2.0 (`@agy`) and external MCP clients.
-- `src-tauri` + `src`: Tauri v2 three-pane desktop UI (Workspaces & Roster, Group Chat with Lead dispatch-plan approval / configurable auto-hop limit / Mid-Task Steering / A/B/C Decision Cards, and Worktree Diff with inline line comments & one-click safe merge).
+`agora-desktop.exe` (or `Agora.app` on macOS) bundles everything into one binary:
 
-## Development
+1. **Desktop GUI + Local Hub + Symmetric P2P Node (default)**: Double-click `agora-desktop.exe` to launch the 3-pane desktop UI, local IPC Hub (`\\.\pipe\agora-hub` on Windows, `/tmp/agora-hub.sock` on macOS/Linux), and P2P Mesh server/client.
+2. **Zero-Port MCP Bridge (`--mcp-bridge`)**: Connect any MCP-capable GUI IDE directly to Agora without opening an extra port:
+   ```json
+   {
+     "mcpServers": {
+       "agora": {
+         "command": "H:/agora/target/release/agora-desktop.exe",
+         "args": ["--mcp-bridge", "--handle", "agy"]
+       }
+     }
+   }
+   ```
+   Supported handles include `agy` (Antigravity 2.0), `cursor`, `claude-desktop`, `workbuddy`, `qcode`, or any custom handle.
+3. **Headless Server (`--headless`)**: Run on a Linux server or secondary workstation without a GUI.
+
+## Core Capabilities (P0 + P1)
+
+- **Universal Agent Harnesses**: `mcp_client` (Antigravity / Cursor / Claude Desktop / WorkBuddy / QCode), `cli_hermes` (Hermes CLI), `cli_generic` (Claude Code / Codex / Gemini CLI / OpenCode / Aider with PATH auto-discovery), and `http_openai` (DeepSeek / OpenRouter / Ollama).
+- **Group Chat & Guardrails**: Lead DispatchPlan approval vs Peer mode, live configurable `max_auto_hops` (`0..50`), Strict Review (`anti_sycophancy`), Mid-Task Steering, A/B/C Decision Cards (`@human`), single-agent loop circuit breaker, and Room-level `local_only` compliance lock.
+- **Git Worktree Engine & Universal Local Checkpoints**: Auto-copy `.env` files, `git merge-tree --write-tree` side-effect-free conflict precheck, one-click safe `--no-ff` merge with auto-abort, one-click conflict Auto-Rebase dispatch, and **Universal Local Git-Ref Checkpoints** (`refs/agora/checkpoints/<wt_id>/<ts>`) with full Worktree rollback & single-file undo (zero git log pollution, works for all CLI & IDE agents).
+- **Symmetric Cross-Machine P2P Mesh**: Inbound server + outbound client in every desktop instance, multi-endpoint failover (LAN / Tailscale / WSS 443), per-node proxy (`direct` / `system` / HTTP `CONNECT` with Basic Auth / `socks5`), HTTPS POST fallback, 6-digit one-time pairing codes, sequence-numbered event replay, remote `TaskDiff` + one-click `git apply`, secondary-machine IDE MCP cascade, and toolchain capability profiling (`rust/node/python/go/docker/java/xcode/git`) with missing-toolchain A/B/C decision gate.
+- **Unified Skills & Context Continuity**: Cross-platform `shared-skills` hub (Windows Junction / Unix symlink + Hermes `skills.external_dirs` auto-mount), automatic rolling summary for long discussions, and one-click AI Skill distillation.
+
+## Build & Test
 
 ```powershell
-# Run core unit tests
+# Run all core unit tests
 cargo test -p agora-core
 
-# Build MCP bridge binary
-cargo build -p agora-mcp-bridge
+# Check full Rust workspace
+cargo check --workspace
 
-# Launch Agora desktop app in dev mode
-npm run tauri dev
+# Build unified release executable (Windows)
+npx tauri build --no-bundle
 ```
 
-## Connecting Antigravity 2.0 (`@agy`) via MCP
-
-Add the following entry to `C:\Users\17662\.gemini\config\mcp_config.json`:
-
-```json
-{
-  "mcpServers": {
-    "agora": {
-      "command": "H:/agora/target/debug/agora-mcp-bridge.exe",
-      "env": {
-        "AGORA_IPC_PIPE": "\\\\.\\pipe\\agora-hub"
-      }
-    }
-  }
-}
-```
-
-Then in Antigravity 2.0, ask `@agy` to call `board_register` and `board_listen` to join the live Agora group chat.
+macOS (`.dmg` for Apple Silicon & Intel) and Windows artifacts are also built automatically via `.github/workflows/release.yml`.

@@ -52,10 +52,25 @@ pub struct MergeOutcome {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckpointInfo {
+    pub ref_name: String,
+    pub commit_sha: String,
+    pub label: String,
+    pub created_at: i64,
+}
+
 fn run_git(cwd: &Path, args: &[&str]) -> Result<(bool, String, String)> {
-    let out = hidden_command("git")
-        .current_dir(cwd)
-        .args(args)
+    run_git_env(cwd, args, &[])
+}
+
+fn run_git_env(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<(bool, String, String)> {
+    let mut cmd = hidden_command("git");
+    cmd.current_dir(cwd).args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd
         .output()
         .with_context(|| format!("failed to run git {:?} in {}", args, cwd.display()))?;
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
@@ -359,6 +374,200 @@ pub fn cleanup_worktree(
     Ok(())
 }
 
+/// Monotonic millisecond timestamp so back-to-back checkpoints never collide on ref name.
+fn next_checkpoint_ts_ms() -> i64 {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static LAST_TS: AtomicI64 = AtomicI64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    loop {
+        let prev = LAST_TS.load(Ordering::SeqCst);
+        let next = if now > prev { now } else { prev + 1 };
+        if LAST_TS
+            .compare_exchange(prev, next, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return next;
+        }
+    }
+}
+
+/// Capture a universal local Git-Ref checkpoint of the entire worktree state
+/// (tracked + modified + untracked non-ignored files) without touching the real
+/// git index, HEAD, or normal git log/branches.
+pub fn create_checkpoint(
+    worktree_path: impl AsRef<Path>,
+    wt_id: &str,
+    label: &str,
+) -> Result<CheckpointInfo> {
+    let wt = worktree_path.as_ref();
+    let safe_wt = sanitize_slug(wt_id);
+    let ts_ms = next_checkpoint_ts_ms();
+    let ref_name = format!("refs/agora/checkpoints/{safe_wt}/{ts_ms}");
+
+    let tmp_idx = std::env::temp_dir().join(format!(
+        "agora-cp-idx-{}-{}.idx",
+        safe_wt,
+        uuid::Uuid::new_v4()
+    ));
+    let tmp_idx_str = tmp_idx.to_string_lossy().to_string();
+    let envs = [("GIT_INDEX_FILE", tmp_idx_str.as_str())];
+
+    // Stage entire working tree into the temporary index
+    let add_res = run_git_env(wt, &["add", "-A"], &envs);
+    let tree_res = match add_res {
+        Ok((true, _, _)) => run_git_env(wt, &["write-tree"], &envs),
+        Ok((false, _, err)) => {
+            let _ = std::fs::remove_file(&tmp_idx);
+            bail!("checkpoint git add -A failed: {}", err.trim());
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_idx);
+            return Err(e);
+        }
+    };
+    let _ = std::fs::remove_file(&tmp_idx);
+
+    let (ok_tree, tree_out, tree_err) = tree_res?;
+    if !ok_tree {
+        bail!("checkpoint git write-tree failed: {}", tree_err.trim());
+    }
+    let tree_sha = tree_out.trim().to_string();
+
+    let clean_label = label.replace(['\r', '\n'], " ").trim().to_string();
+    let msg = if clean_label.is_empty() {
+        format!("agora checkpoint {ts_ms}")
+    } else {
+        clean_label
+    };
+
+    // Attach HEAD as parent if resolvable (helps git diff / gc), otherwise orphan commit
+    let (has_head, head_out, _) = run_git(wt, &["rev-parse", "--verify", "HEAD"])?;
+    let head_sha = head_out.trim().to_string();
+    let (ok_commit, commit_out, commit_err) = if has_head && !head_sha.is_empty() {
+        run_git(wt, &["commit-tree", &tree_sha, "-p", &head_sha, "-m", &msg])?
+    } else {
+        run_git(wt, &["commit-tree", &tree_sha, "-m", &msg])?
+    };
+    if !ok_commit {
+        bail!("checkpoint git commit-tree failed: {}", commit_err.trim());
+    }
+    let commit_sha = commit_out.trim().to_string();
+
+    let (ok_ref, _, ref_err) = run_git(wt, &["update-ref", &ref_name, &commit_sha])?;
+    if !ok_ref {
+        bail!("checkpoint git update-ref failed: {}", ref_err.trim());
+    }
+
+    Ok(CheckpointInfo {
+        ref_name,
+        commit_sha,
+        label: msg,
+        created_at: ts_ms,
+    })
+}
+
+/// List local checkpoints for a worktree (newest first).
+pub fn list_checkpoints(
+    worktree_path: impl AsRef<Path>,
+    wt_id: &str,
+) -> Result<Vec<CheckpointInfo>> {
+    let wt = worktree_path.as_ref();
+    let safe_wt = sanitize_slug(wt_id);
+    let prefix = format!("refs/agora/checkpoints/{safe_wt}");
+    let (ok, out, err) = run_git(
+        wt,
+        &[
+            "for-each-ref",
+            "--sort=-creatordate",
+            "--format=%(refname)%09%(objectname)%09%(subject)",
+            &prefix,
+        ],
+    )?;
+    if !ok {
+        bail!("list_checkpoints failed: {}", err.trim());
+    }
+
+    let mut list = Vec::new();
+    for line in out.lines() {
+        let mut parts = line.splitn(3, '\t');
+        if let (Some(ref_name), Some(commit_sha), Some(subject)) =
+            (parts.next(), parts.next(), parts.next())
+        {
+            let created_at = ref_name
+                .rsplit('/')
+                .next()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            list.push(CheckpointInfo {
+                ref_name: ref_name.to_string(),
+                commit_sha: commit_sha.to_string(),
+                label: subject.to_string(),
+                created_at,
+            });
+        }
+    }
+    // Guarantee newest first by monotonic timestamp even if creatordate is same second
+    list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    Ok(list)
+}
+
+/// Restore the entire worktree to a saved local checkpoint snapshot.
+/// Preserves `.env` and `.env.local` while removing post-checkpoint untracked files.
+pub fn rollback_checkpoint(worktree_path: impl AsRef<Path>, ref_name: &str) -> Result<String> {
+    if !ref_name.starts_with("refs/agora/checkpoints/") {
+        bail!("invalid checkpoint ref: {ref_name}");
+    }
+    let wt = worktree_path.as_ref();
+    let (ok_rt, _, err_rt) = run_git(wt, &["read-tree", "--reset", "-u", ref_name])?;
+    if !ok_rt {
+        bail!("git read-tree --reset -u failed: {}", err_rt.trim());
+    }
+    let (ok_clean, _, err_clean) =
+        run_git(wt, &["clean", "-fd", "-e", ".env", "-e", ".env.local"])?;
+    if !ok_clean {
+        bail!("git clean failed: {}", err_clean.trim());
+    }
+    Ok(format!("已将 Worktree 完整回滚至快照 {ref_name}"))
+}
+
+/// Restore a single file from a saved local checkpoint snapshot.
+pub fn rollback_file_from_checkpoint(
+    worktree_path: impl AsRef<Path>,
+    ref_name: &str,
+    rel_path: &str,
+) -> Result<String> {
+    if !ref_name.starts_with("refs/agora/checkpoints/") {
+        bail!("invalid checkpoint ref: {ref_name}");
+    }
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() || trimmed.contains("..") {
+        bail!("invalid relative path: {rel_path}");
+    }
+    let wt = worktree_path.as_ref();
+    let (ok, _, err) = run_git(wt, &["checkout", ref_name, "--", trimmed])?;
+    if !ok {
+        bail!("git checkout {ref_name} -- {trimmed} failed: {}", err.trim());
+    }
+    Ok(format!("已从快照 {ref_name} 恢复单文件 {trimmed}"))
+}
+
+/// Delete all local checkpoint refs belonging to a worktree.
+pub fn prune_checkpoints(repo_path: impl AsRef<Path>, wt_id: &str) -> Result<()> {
+    let repo = repo_path.as_ref();
+    let safe_wt = sanitize_slug(wt_id);
+    let prefix = format!("refs/agora/checkpoints/{safe_wt}");
+    let (ok, out, _) = run_git(repo, &["for-each-ref", "--format=%(refname)", &prefix])?;
+    if ok {
+        for r in out.lines().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+            let _ = run_git(repo, &["update-ref", "-d", r]);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,5 +653,78 @@ mod tests {
         let res = safe_merge(dir.path(), &base, &created.branch_name, None).unwrap();
         assert!(!res.merged);
         assert!(is_clean(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn universal_checkpoints_create_rollback_and_single_file_undo() {
+        let (dir, base) = init_temp_repo();
+        let created = create_worktree(
+            dir.path(),
+            &base,
+            "any-agent",
+            "cp-test",
+            &[".env".to_string()],
+        )
+        .unwrap();
+        let wt = PathBuf::from(&created.worktree_path);
+        let wt_id = "wt-cp-001";
+
+        // Checkpoint 1: clean initial state (README.md = "hello\n", .env present)
+        let cp1 = create_checkpoint(&wt, wt_id, "before edit").unwrap();
+        assert!(cp1.ref_name.starts_with("refs/agora/checkpoints/wt-cp-001/"));
+
+        // Modify existing tracked file + create untracked new file
+        std::fs::write(wt.join("README.md"), "v2 from agent\n").unwrap();
+        std::fs::write(wt.join("new_feature.rs"), "pub fn v2() {}\n").unwrap();
+
+        // Checkpoint 2: captures both modified tracked file & untracked new file
+        let cp2 = create_checkpoint(&wt, wt_id, "after v2").unwrap();
+        assert!(cp2.created_at > cp1.created_at);
+
+        let list = list_checkpoints(&wt, wt_id).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].ref_name, cp2.ref_name);
+        assert_eq!(list[1].ref_name, cp1.ref_name);
+
+        // Mutate both files again
+        std::fs::write(wt.join("README.md"), "v3 broken\n").unwrap();
+        std::fs::write(wt.join("new_feature.rs"), "pub fn v3_broken() {}\n").unwrap();
+        std::fs::write(wt.join("stray.tmp"), "junk\n").unwrap();
+
+        // Single-file rollback of new_feature.rs to cp2
+        rollback_file_from_checkpoint(&wt, &cp2.ref_name, "new_feature.rs").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(wt.join("new_feature.rs"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "pub fn v2() {}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.join("README.md"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "v3 broken\n"
+        );
+
+        // Full rollback to cp1: README restored to "hello\n", new_feature.rs & stray.tmp removed, .env preserved!
+        rollback_checkpoint(&wt, &cp1.ref_name).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(wt.join("README.md"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "hello\n"
+        );
+        assert!(!wt.join("new_feature.rs").exists());
+        assert!(!wt.join("stray.tmp").exists());
+        assert_eq!(
+            std::fs::read_to_string(wt.join(".env"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "SECRET=demo\n"
+        );
+
+        // Prune checkpoints
+        prune_checkpoints(dir.path(), wt_id).unwrap();
+        assert!(list_checkpoints(&wt, wt_id).unwrap().is_empty());
     }
 }

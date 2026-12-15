@@ -231,6 +231,7 @@ pub fn save_distilled_skill(name: &str, scope: &str, markdown: &str) -> Result<S
     }
 
     let (_, desc) = parse_skill_frontmatter(&dir.join("SKILL.md"));
+    let _ = ensure_hermes_external_dir();
     Ok(SkillRecord {
         name: safe_name,
         scope: scope.to_string(),
@@ -238,4 +239,40 @@ pub fn save_distilled_skill(name: &str, scope: &str, markdown: &str) -> Result<S
         description: desc,
         updated_at: now_ms(),
     })
+}
+
+/// Idempotently ensure Agora's `shared-skills` directory is listed under
+/// `skills.external_dirs` in Hermes's `config.yaml` so Hermes sees shared skills
+/// with zero file duplication.
+pub fn ensure_hermes_external_dir() -> Result<bool> {
+    let cfg_path = std::env::var("HERMES_CONFIG_YAML")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(r"G:\Hermes\config.yaml"));
+    if !cfg_path.is_file() {
+        return Ok(false);
+    }
+    let shared_str = default_shared_skills_dir()
+        .to_string_lossy()
+        .replace('\\', "/");
+    let raw = std::fs::read_to_string(&cfg_path)?;
+    if raw.contains(&shared_str) {
+        return Ok(false);
+    }
+    // Insert right after the `skills:` key if present
+    let mut out = String::with_capacity(raw.len() + shared_str.len() + 64);
+    let mut inserted = false;
+    for line in raw.lines() {
+        out.push_str(line);
+        out.push('\n');
+        if !inserted && line.trim() == "skills:" {
+            out.push_str("  external_dirs:\n");
+            out.push_str(&format!("    - \"{}\"\n", shared_str));
+            inserted = true;
+        }
+    }
+    if inserted {
+        std::fs::write(&cfg_path, out)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
