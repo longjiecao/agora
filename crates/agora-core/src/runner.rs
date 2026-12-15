@@ -161,3 +161,50 @@ impl Drop for WindowsJobGuard {
         }
     }
 }
+
+/// Send SIGTERM (then SIGKILL) to the whole process group rooted at `pid`.
+/// The child must have been started in its own process group (see
+/// `std::os::unix::process::CommandExt::process_group(0)`). Shells out to
+/// `kill -TERM -<pid>` / `kill -KILL -<pid>` — zero extra `libc` dependency.
+#[cfg(unix)]
+pub fn terminate_child_tree(pid: u32) {
+    let pgid = format!("-{pid}");
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", &pgid])
+        .status();
+    // Escalate to SIGKILL for descendants that ignore SIGTERM.
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &pgid])
+        .status();
+}
+
+/// Unix process-group RAII guard. Holding one of these while a child runs, and
+/// dropping it on Stop/Drop, sends SIGTERM to the whole group so no orphaned
+/// descendants survive. Zero extra `libc` dependency (spawns `kill`).
+#[cfg(unix)]
+pub struct UnixProcessGroupGuard {
+    pgid: i32,
+}
+
+#[cfg(unix)]
+impl UnixProcessGroupGuard {
+    /// Wrap an existing process group id (the child PID, when started with
+    /// `process_group(0)`).
+    pub fn new(pgid: u32) -> Self {
+        Self { pgid: pgid as i32 }
+    }
+
+    /// SIGTERM the whole process group.
+    pub fn terminate(&self) {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &format!("-{}", self.pgid)])
+            .status();
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UnixProcessGroupGuard {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}

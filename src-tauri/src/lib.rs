@@ -43,10 +43,22 @@ struct BootstrapPayload {
 }
 
 fn default_db_path() -> PathBuf {
-    let base = std::env::var("APPDATA")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(base).join("agora").join("agora.db")
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        return PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("agora")
+            .join("agora.db");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let base = std::env::var("APPDATA")
+            .or_else(|_| std::env::var("HOME"))
+            .unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(base).join("agora").join("agora.db")
+    }
 }
 
 #[tauri::command]
@@ -306,6 +318,7 @@ fn cmd_save_distilled_skill(
 struct MeshInfoPayload {
     bind_addr: String,
     token: String,
+    self_node: RemoteNodeInfo,
     nodes: Vec<RemoteNodeInfo>,
     exe_path: String,
 }
@@ -318,9 +331,42 @@ fn cmd_mesh_info(state: State<'_, AppState>) -> MeshInfoPayload {
     MeshInfoPayload {
         bind_addr: state.hub.mesh.bind_addr.clone(),
         token: state.hub.mesh.token.clone(),
+        self_node: state.hub.mesh.self_node_info(),
         nodes: state.hub.mesh.list_nodes(),
         exe_path,
     }
+}
+
+#[tauri::command]
+fn cmd_connect_peer(
+    state: State<'_, AppState>,
+    node_id: String,
+    pair_code: Option<String>,
+    peer_token: Option<String>,
+) -> Result<(), String> {
+    let profiles = state
+        .hub
+        .db
+        .list_remote_node_profiles()
+        .map_err(|e| e.to_string())?;
+    let profile = profiles
+        .into_iter()
+        .find(|p| p.node_id == node_id)
+        .ok_or_else(|| format!("node profile '{node_id}' not found"))?;
+    let hub_notify = Arc::clone(&state.hub);
+    let hub_dispatch = Arc::clone(&state.hub);
+    state.hub.mesh.connect_outbound_peer(
+        profile,
+        pair_code.filter(|s| !s.trim().is_empty()),
+        peer_token.filter(|s| !s.trim().is_empty()),
+        move || {
+            hub_notify.emit(HubEvent::NodesUpdated);
+        },
+        move |frame, reply_tx| {
+            hub_dispatch.handle_incoming_peer_frame(frame, reply_tx);
+        },
+    );
+    Ok(())
 }
 
 #[tauri::command]
@@ -482,13 +528,14 @@ pub fn run() {
                 });
             }
 
-            // 2. Start cross-machine WebSocket Mesh server (LAN / Tailscale / WSS relay + IDE cascade)
+            // 2. Start symmetric cross-machine WebSocket Mesh server
             {
                 let h = Arc::clone(&hub_for_mesh);
                 let mesh = Arc::clone(&h.mesh);
                 tauri::async_runtime::spawn(async move {
                     let h_notify = Arc::clone(&h);
                     let h_mcp = Arc::clone(&h);
+                    let h_disp = Arc::clone(&h);
                     let mcp_handler = Arc::new(move |msg: Value| {
                         let hub = Arc::clone(&h_mcp);
                         async move { hub.handle_mcp_jsonrpc(msg).await }
@@ -499,6 +546,9 @@ pub fn run() {
                                 h_notify.emit(HubEvent::NodesUpdated);
                             },
                             mcp_handler,
+                            move |frame, reply_tx| {
+                                h_disp.handle_incoming_peer_frame(frame, reply_tx);
+                            },
                         )
                         .await
                     {
@@ -536,6 +586,7 @@ pub fn run() {
             cmd_sync_assets,
             cmd_save_distilled_skill,
             cmd_mesh_info,
+            cmd_connect_peer,
             cmd_detect_harnesses,
             cmd_generate_ide_mcp_config,
             cmd_set_room_local_only,
@@ -549,4 +600,52 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Agora");
+}
+
+/// Run Agora in headless peer/server mode (`agora-desktop --headless`) without GUI.
+pub fn run_headless() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("info,agora_core=debug")
+        .try_init();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    rt.block_on(async {
+        let db = Arc::new(Db::open(default_db_path()).expect("open Agora DB"));
+        let hub = AgoraHub::new(db);
+        let pipe = ipc::pipe_name();
+
+        let h_ipc = Arc::clone(&hub);
+        tokio::spawn(async move {
+            let handler = Arc::new(move |msg: Value| {
+                let h = Arc::clone(&h_ipc);
+                async move { h.handle_mcp_jsonrpc(msg).await }
+            });
+            let _ = ipc::serve_named_pipe(pipe, handler).await;
+        });
+
+        let mesh = Arc::clone(&hub.mesh);
+        let h_mcp = Arc::clone(&hub);
+        let h_disp = Arc::clone(&hub);
+        let mcp_handler = Arc::new(move |msg: Value| {
+            let h = Arc::clone(&h_mcp);
+            async move { h.handle_mcp_jsonrpc(msg).await }
+        });
+        info!(
+            "Agora headless peer started (ws://{}; token={})",
+            mesh.bind_addr, mesh.token
+        );
+        let _ = mesh
+            .serve(
+                || {},
+                mcp_handler,
+                move |frame, reply_tx| {
+                    h_disp.handle_incoming_peer_frame(frame, reply_tx);
+                },
+            )
+            .await;
+    });
 }

@@ -2,9 +2,9 @@
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+
+    // Mode 1: Single-exe multi-IDE MCP bridge (`--mcp-bridge --handle <agy|cursor|workbuddy|qcode>`)
     if args.iter().any(|a| a == "--mcp-bridge") {
-        // Parse optional `--handle <name>` (default: "agy") so Antigravity, Cursor,
-        // Claude Desktop, WorkBuddy, QCode, etc. can each join as a distinct member.
         let mut handle = "agy".to_string();
         for w in args.windows(2) {
             if w[0] == "--handle" && !w[1].trim().is_empty() {
@@ -22,5 +22,12 @@ fn main() {
         return;
     }
 
+    // Mode 2: Headless server/node mode (`--headless`) for Linux servers / background peers
+    if args.iter().any(|a| a == "--headless") {
+        agora_desktop_lib::run_headless();
+        return;
+    }
+
+    // Mode 3: Unified Symmetric Desktop GUI (Windows / macOS / Linux)
     agora_desktop_lib::run()
 }

@@ -19,6 +19,7 @@ import type {
   MergePrecheck,
   MeshInfoPayload,
   PairingCodeInfo,
+  RemoteDiffRecord,
   RemoteNodeProfile,
   Room,
   SkillRecord,
@@ -105,10 +106,20 @@ export function InspectorPane({
   const [profName, setProfName] = useState("");
   const [profEndpoints, setProfEndpoints] = useState("ws://192.168.1.10:19420,ws://100.64.0.10:19420");
   const [profProxy, setProfProxy] = useState("direct");
+  const [connectPairCode, setConnectPairCode] = useState("");
+  const [remoteDiffs, setRemoteDiffs] = useState<RemoteDiffRecord[]>([]);
 
   useEffect(() => {
     api.listRemoteNodeProfiles().then(setNodeProfiles).catch(() => {});
   }, [meshInfo]);
+
+  useEffect(() => {
+    if (!room) {
+      setRemoteDiffs([]);
+      return;
+    }
+    api.listRemoteDiffs(room.id).then(setRemoteDiffs).catch(() => setRemoteDiffs([]));
+  }, [room, meshInfo]);
 
   const activeWorktrees = useMemo(
     () => worktrees.filter((w) => w.status !== "cleaned"),
@@ -217,6 +228,48 @@ export function InspectorPane({
 
       {tab === "diff" ? (
         <div className="flex-1 min-h-0 p-2.5 flex flex-col gap-2.5 overflow-y-auto scroll-thin text-xs">
+          {/* Remote Peer Returned Diffs & One-Click git apply */}
+          {remoteDiffs.length > 0 && (
+            <div className="p-2.5 rounded-xl border border-[var(--primary)]/50 bg-[var(--card)] space-y-2">
+              <div className="font-semibold text-[var(--primary)]">
+                远端电脑回传补丁 ({remoteDiffs.length})
+              </div>
+              {remoteDiffs.map((rd) => (
+                <div
+                  key={rd.task_id}
+                  className="p-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] space-y-1.5"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium truncate">
+                      @{rd.agent_handle} ({rd.node_id})
+                    </span>
+                    <span className="font-mono text-[var(--muted)] shrink-0">
+                      {rd.branch_name}
+                    </span>
+                  </div>
+                  <pre className="font-mono text-[11px] text-[var(--muted)] max-h-24 overflow-y-auto scroll-thin whitespace-pre-wrap break-all">
+                    {rd.unified_diff.slice(0, 600)}
+                  </pre>
+                  <button
+                    onClick={async () => {
+                      if (!room) return;
+                      try {
+                        const msg = await api.applyRemotePatch(room.id, rd.patch_bundle);
+                        setStatusMsg(msg);
+                        onRefreshRoom();
+                      } catch (e) {
+                        setStatusMsg(String(e));
+                      }
+                    }}
+                    className="w-full py-1 rounded bg-[var(--primary)] text-white font-medium hover:opacity-90"
+                  >
+                    应用远端补丁至本机工作区 (git apply)
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
           {!selectedWt ? (
             <div className="p-4 rounded-xl border border-dashed border-[var(--border)] text-[var(--muted)] text-center leading-relaxed">
               当前房间暂无活跃 Worktree。当写入型 Agent 开始编码时，隔离分支与 Diff 将自动出现在此处。
@@ -514,18 +567,36 @@ export function InspectorPane({
                 <div className="flex gap-1">
                   <button
                     onClick={async () => {
+                      try {
+                        await api.connectPeer(
+                          p.node_id,
+                          connectPairCode.trim() || null,
+                          null,
+                        );
+                        setCopiedHint(`正在通过 ${p.proxy_url || "system"} 代理连接 ${p.node_name}...`);
+                        setTimeout(() => setCopiedHint(null), 3000);
+                      } catch (e) {
+                        setCopiedHint(String(e));
+                      }
+                    }}
+                    className="flex-1 py-1 rounded bg-[var(--primary)] text-white font-medium"
+                  >
+                    直接连接
+                  </button>
+                  <button
+                    onClick={async () => {
                       const codeInfo = pairing ?? (await api.createPairingCode());
                       setPairing(codeInfo);
                       const eps = p.endpoints.join(",");
                       const px = p.proxy_url ? ` --proxy "${p.proxy_url}"` : "";
                       const cmd = `agora-node --endpoints "${eps}"${px} --pair-code ${codeInfo.code} --name ${p.node_name}`;
                       await navigator.clipboard.writeText(cmd);
-                      setCopiedHint(`已复制 ${p.node_name} 启动命令（含配对码与代理）`);
+                      setCopiedHint(`已复制 ${p.node_name} 无头命令`);
                       setTimeout(() => setCopiedHint(null), 2500);
                     }}
-                    className="flex-1 py-1 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--fg)]/30"
+                    className="px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)]"
                   >
-                    复制带代理配对命令
+                    复制命令
                   </button>
                   <button
                     onClick={async () => {
@@ -540,6 +611,27 @@ export function InspectorPane({
               </div>
             ))}
 
+            {nodeProfiles.length > 0 && (
+              <input
+                value={connectPairCode}
+                onChange={(e) => setConnectPairCode(e.target.value)}
+                placeholder="输入对方 6 位配对码后点「直接连接」（已配对可留空）"
+                className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg)] font-mono text-xs focus:outline-none"
+              />
+            )}
+
+            {meshInfo?.self_node && (
+              <div className="p-2 rounded-lg bg-[var(--bg)] border border-[var(--border)] space-y-0.5 text-[var(--muted)]">
+                <div className="flex justify-between">
+                  <span className="text-[var(--fg)] font-medium">本机: {meshInfo.self_node.node_name}</span>
+                  <span>{meshInfo.self_node.os}/{meshInfo.self_node.arch}</span>
+                </div>
+                <div className="truncate">
+                  工具链: {meshInfo.self_node.toolchains.join(" · ") || "无"}
+                </div>
+              </div>
+            )}
+
             {(meshInfo?.nodes ?? []).map((n) => (
               <div
                 key={n.node_id}
@@ -548,6 +640,9 @@ export function InspectorPane({
                 <div className="flex items-center justify-between">
                   <span className="font-medium text-[var(--fg)]">{n.node_name}</span>
                   <span className="text-[#22c55e]">{n.os}/{n.arch}</span>
+                </div>
+                <div className="text-[var(--muted)] truncate">
+                  工具链: {(n.toolchains ?? []).join(" · ") || "未知"}
                 </div>
                 <div className="text-[var(--muted)] truncate">
                   Harness: {n.harnesses.join(", ") || "无"}

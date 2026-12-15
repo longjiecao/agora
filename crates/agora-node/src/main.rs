@@ -14,7 +14,9 @@ use agora_core::mesh::MeshFrame;
 use agora_core::models::adapter;
 use agora_core::proc::hidden_command;
 use agora_core::runner::{AgentEvent, AgentRunner, RunRequest};
-use agora_core::runners::generic_cli::{detect_installed_harnesses, GenericCliRunner};
+use agora_core::runners::generic_cli::{
+    detect_installed_harnesses, detect_installed_toolchains, GenericCliRunner,
+};
 use agora_core::runners::hermes::HermesCliRunner;
 use agora_core::runners::http_openai::HttpOpenAiRunner;
 use futures_util::{SinkExt, StreamExt};
@@ -238,6 +240,7 @@ async fn main() {
             .filter(|h| h.available)
             .map(|h| h.id)
             .collect();
+        let toolchains = detect_installed_toolchains();
 
         info!(
             "connecting '{}' ({}/{}) -> {} (harnesses: {:?})",
@@ -262,6 +265,7 @@ async fn main() {
                         os: std::env::consts::OS.to_string(),
                         arch: std::env::consts::ARCH.to_string(),
                         harnesses,
+                        toolchains,
                         default_workdir: args.workdir.clone(),
                     }
                 } else {
@@ -272,6 +276,7 @@ async fn main() {
                         os: std::env::consts::OS.to_string(),
                         arch: std::env::consts::ARCH.to_string(),
                         harnesses,
+                        toolchains,
                         default_workdir: args.workdir.clone(),
                     }
                 };
@@ -285,13 +290,14 @@ async fn main() {
                 match ws_read.next().await {
                     Some(Ok(WsMessage::Text(ack_txt))) => {
                         match serde_json::from_str::<MeshFrame>(&ack_txt) {
-                            Ok(MeshFrame::AuthAck { ok: true, message }) => {
+                            Ok(MeshFrame::AuthAck { ok: true, message, .. }) => {
                                 info!("authenticated: {message}");
                             }
                             Ok(MeshFrame::PairAck {
                                 ok: true,
                                 issued_token: Some(tok),
                                 message,
+                                ..
                             }) => {
                                 info!("paired successfully: {message}");
                                 args.token = tok.clone();
@@ -302,7 +308,7 @@ async fn main() {
                                 }
                                 let _ = std::fs::write(&cache_path, &tok);
                             }
-                            Ok(MeshFrame::AuthAck { ok: false, message })
+                            Ok(MeshFrame::AuthAck { ok: false, message, .. })
                             | Ok(MeshFrame::PairAck { ok: false, message, .. }) => {
                                 error!("auth/pairing rejected: {message}");
                                 std::process::exit(1);

@@ -183,14 +183,27 @@ export interface RemoteNodeInfo {
   os: string;
   arch: string;
   harnesses: string[];
+  toolchains: string[];
   default_workdir: string | null;
   connected_at: number;
   online: boolean;
 }
 
+export interface RemoteDiffRecord {
+  task_id: string;
+  room_id: string;
+  node_id: string;
+  agent_handle: string;
+  branch_name: string;
+  unified_diff: string;
+  patch_bundle: string;
+  received_at: number;
+}
+
 export interface MeshInfoPayload {
   bind_addr: string;
   token: string;
+  self_node: RemoteNodeInfo;
   nodes: RemoteNodeInfo[];
   exe_path: string;
 }

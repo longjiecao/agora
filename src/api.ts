@@ -12,6 +12,7 @@ import type {
   MeshInfoPayload,
   Message,
   PairingCodeInfo,
+  RemoteDiffRecord,
   RemoteNodeProfile,
   Room,
   RoomSnapshot,
@@ -75,6 +76,15 @@ export const api = {
     invoke<RemoteNodeProfile>("cmd_upsert_remote_node_profile", { profile }),
   deleteRemoteNodeProfile: (nodeId: string) =>
     invoke<void>("cmd_delete_remote_node_profile", { nodeId }),
+  connectPeer: (
+    nodeId: string,
+    pairCode: string | null = null,
+    peerToken: string | null = null,
+  ) => invoke<void>("cmd_connect_peer", { nodeId, pairCode, peerToken }),
+  listRemoteDiffs: (roomId: string) =>
+    invoke<RemoteDiffRecord[]>("cmd_list_remote_diffs", { roomId }),
+  applyRemotePatch: (roomId: string, patchBundle: string) =>
+    invoke<string>("cmd_apply_remote_patch", { roomId, patchBundle }),
   savePastedImage: (bytes: number[]) =>
     invoke<string>("cmd_save_pasted_image", { bytes }),
   subscribeEvents: (cb: (ev: HubEvent) => void): Promise<UnlistenFn> =>

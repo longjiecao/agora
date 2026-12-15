@@ -1006,6 +1006,108 @@ impl AgoraHub {
         Ok(outcome)
     }
 
+    /// Execute a `DispatchTask` / `CancelTask` received symmetrically from a remote peer Agora
+    /// over WebSocket, streaming `seq`-numbered `TaskEvent` and final `TaskDiff` back!
+    pub fn handle_incoming_peer_frame(
+        self: &Arc<Self>,
+        frame: MeshFrame,
+        reply_tx: mpsc::UnboundedSender<MeshFrame>,
+    ) {
+        match frame {
+            MeshFrame::DispatchTask {
+                task_id,
+                room_id,
+                chain_id,
+                agent,
+                prompt,
+                cwd,
+                anti_sycophancy,
+                max_turns,
+                run_budget_secs,
+            } => {
+                let effective_cwd = cwd.unwrap_or_else(|| {
+                    std::env::current_dir()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|_| ".".into())
+                });
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                let cancel_key = format!("peer:{task_id}");
+                self.cancels
+                    .lock()
+                    .unwrap()
+                    .insert(cancel_key.clone(), cancel_tx);
+
+                let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
+                let tid_fwd = task_id.clone();
+                let rid_fwd = room_id.clone();
+                let handle_fwd = agent.handle.clone();
+                let cwd_for_diff = effective_cwd.clone();
+                tokio::spawn(async move {
+                    let mut seq = 0u64;
+                    while let Some(ev) = ev_rx.recv().await {
+                        seq += 1;
+                        let is_final = matches!(ev, AgentEvent::FinalReply { .. });
+                        let _ = reply_tx.send(MeshFrame::TaskEvent {
+                            task_id: tid_fwd.clone(),
+                            seq,
+                            room_id: rid_fwd.clone(),
+                            agent_handle: handle_fwd.clone(),
+                            event: ev,
+                        });
+                        if is_final {
+                            if let Ok(branch) = worktree::current_branch(&cwd_for_diff) {
+                                if let Ok(diff) = worktree::inspect_worktree_diff(
+                                    &cwd_for_diff,
+                                    "HEAD",
+                                    &branch,
+                                ) {
+                                    if !diff.unified_diff.trim().is_empty() {
+                                        let _ = reply_tx.send(MeshFrame::TaskDiff {
+                                            task_id: tid_fwd.clone(),
+                                            room_id: rid_fwd.clone(),
+                                            agent_handle: handle_fwd.clone(),
+                                            branch_name: branch,
+                                            unified_diff: diff.unified_diff.clone(),
+                                            patch_bundle: diff.unified_diff,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+
+                let req = RunRequest {
+                    agent: agent.clone(),
+                    room_id,
+                    chain_id,
+                    cwd: effective_cwd,
+                    prompt,
+                    image_path: None,
+                    max_turns,
+                    run_budget_secs,
+                    anti_sycophancy,
+                };
+                let hub = Arc::clone(self);
+                tokio::spawn(async move {
+                    let _ = match req.agent.adapter_type.as_str() {
+                        adapter::CLI_HERMES => hub.hermes.run(req, ev_tx, cancel_rx).await,
+                        adapter::HTTP_OPENAI => hub.http_openai.run(req, ev_tx, cancel_rx).await,
+                        _ => hub.generic_cli.run(req, ev_tx, cancel_rx).await,
+                    };
+                    hub.cancels.lock().unwrap().remove(&cancel_key);
+                });
+            }
+            MeshFrame::CancelTask { task_id } => {
+                let key = format!("peer:{task_id}");
+                if let Some(tx) = self.cancels.lock().unwrap().get(&key) {
+                    let _ = tx.send(true);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Sync local Antigravity + Hermes skills and MCP configs into SQLite registry.
     pub fn sync_local_assets(&self) -> Result<(Vec<SkillRecord>, Vec<McpServerRecord>)> {
         for s in assets::discover_local_skills() {

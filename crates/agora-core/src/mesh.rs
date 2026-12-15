@@ -1,15 +1,19 @@
-//! Cross-machine WebSocket Mesh (Hub <-> Remote `agora-node`).
+//! Symmetric Peer-to-Peer WebSocket Mesh (Every Agora is BOTH Hub & Peer Node).
 //!
-//! v0.3 capabilities:
-//! - Multi-endpoint failover (LAN, Tailscale/ZeroTier, WSS 443 relay)
-//! - Per-node proxy configuration (`direct` / `system` / `http://` / `socks5://`)
-//! - 6-digit one-time pairing codes (5-minute TTL) that issue a persistent token
-//! - Sequence-numbered `TaskEvent` frames + `ResumeTask` replay after sleep/reconnect
-//! - Remote `TaskDiff` (unified diff + `git format-patch` bundle) return & apply
-//! - Secondary-machine IDE cascade (`McpForward` / `McpReply`) so Cursor/WorkBuddy/Antigravity
-//!   on Computer B join Computer A's Agora group chat directly.
+//! v0.4 (P0) capabilities:
+//! - Symmetric bidirectional control: once Computer B connects outbound to Computer A,
+//!   BOTH sides exchange `RemoteNodeInfo` (including detected `toolchains` & `harnesses`)
+//!   and can dispatch tasks, stream `seq` events, return `TaskDiff` patches, and cascade
+//!   local IDE MCP calls in EITHER direction over that single connection!
+//! - Real per-node proxy tunneling for WebSocket (`ws://` and `wss://`):
+//!   - `None` / `"direct"`: direct TCP/TLS
+//!   - `"system"`: honors `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`
+//!   - `"http://[user:pass@]host:port"`: RFC 7231 HTTP `CONNECT` tunnel + TLS upgrade
+//!   - `"socks5://host:port"` / `"socks5h://host:port"`: RFC 1928 SOCKS5 tunnel + TLS upgrade
+//! - 6-digit one-time pairing codes (5-minute TTL) + multi-endpoint failover
+//! - Sequence-numbered `TaskEvent` deduplication & replay
 
-use crate::models::{now_ms, Agent};
+use crate::models::{now_ms, Agent, RemoteNodeProfile};
 use crate::proc::hidden_command;
 use crate::runner::AgentEvent;
 use anyhow::{anyhow, bail, Context, Result};
@@ -20,9 +24,11 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tracing::{info, warn};
 
 pub const DEFAULT_MESH_BIND: &str = "0.0.0.0:19420";
@@ -35,6 +41,9 @@ pub struct RemoteNodeInfo {
     pub os: String,
     pub arch: String,
     pub harnesses: Vec<String>,
+    /// Detected local dev toolchains (`rust`, `node`, `python`, `go`, `docker`, `java`, `xcode`, `git`).
+    #[serde(default)]
+    pub toolchains: Vec<String>,
     pub default_workdir: Option<String>,
     pub connected_at: i64,
     pub online: bool,
@@ -58,7 +67,7 @@ pub struct RemoteDiffRecord {
     pub received_at: i64,
 }
 
-/// Wire frames exchanged over WebSocket between Agora Hub and `agora-node`.
+/// Wire frames exchanged symmetrically between two Agora peers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MeshFrame {
@@ -69,13 +78,17 @@ pub enum MeshFrame {
         os: String,
         arch: String,
         harnesses: Vec<String>,
+        #[serde(default)]
+        toolchains: Vec<String>,
         default_workdir: Option<String>,
     },
     AuthAck {
         ok: bool,
         message: String,
+        /// Server's own identity so the outbound connector can also dispatch tasks back!
+        #[serde(default)]
+        peer_info: Option<RemoteNodeInfo>,
     },
-    /// First-time pairing with 6-digit code (no manual long token copy).
     PairRequest {
         code: String,
         node_id: String,
@@ -83,12 +96,16 @@ pub enum MeshFrame {
         os: String,
         arch: String,
         harnesses: Vec<String>,
+        #[serde(default)]
+        toolchains: Vec<String>,
         default_workdir: Option<String>,
     },
     PairAck {
         ok: bool,
         issued_token: Option<String>,
         message: String,
+        #[serde(default)]
+        peer_info: Option<RemoteNodeInfo>,
     },
     Ping {
         ts: i64,
@@ -110,7 +127,6 @@ pub enum MeshFrame {
     CancelTask {
         task_id: String,
     },
-    /// Request replay of buffered events after reconnect/sleep.
     ResumeTask {
         task_id: String,
         last_seq: u64,
@@ -123,7 +139,6 @@ pub enum MeshFrame {
         agent_handle: String,
         event: AgentEvent,
     },
-    /// Remote worktree diff + git patch returned to Hub for visual review & one-click apply.
     TaskDiff {
         task_id: String,
         room_id: String,
@@ -132,7 +147,6 @@ pub enum MeshFrame {
         unified_diff: String,
         patch_bundle: String,
     },
-    /// Secondary-machine local IDE MCP cascade -> Primary Hub MCP server.
     McpForward {
         req_id: String,
         payload: Value,
@@ -148,10 +162,145 @@ struct ConnectedNode {
     tx: mpsc::UnboundedSender<MeshFrame>,
 }
 
-/// Build a `reqwest::Client` honoring per-node proxy configuration:
-/// - `None` or `"system"` -> system/env proxy (`HTTPS_PROXY` / `HTTP_PROXY`)
-/// - `"direct"` -> bypass all proxies
-/// - `"http://..."` / `"https://..."` / `"socks5://..."` -> explicit per-node proxy
+// ---------------------------------------------------------------------------
+// Per-node HTTP CONNECT & SOCKS5 WebSocket Proxy Dialer
+// ---------------------------------------------------------------------------
+
+fn parse_host_port(url_str: &str, default_port: u16) -> Result<(String, u16)> {
+    let without_scheme = url_str
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(url_str);
+    let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some((h, p)) = host_port.rsplit_once(':') {
+        if let Ok(port) = p.parse::<u16>() {
+            return Ok((h.trim_matches(['[', ']']).to_string(), port));
+        }
+    }
+    Ok((host_port.trim_matches(['[', ']']).to_string(), default_port))
+}
+
+/// Build an RFC 7231 HTTP `CONNECT` request (pure function for unit tests).
+pub fn build_http_connect_request(target_host: &str, target_port: u16) -> String {
+    format!(
+        "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\nProxy-Connection: Keep-Alive\r\n\r\n"
+    )
+}
+
+/// Build an RFC 1928 SOCKS5 domain-name CONNECT request packet (pure function for unit tests).
+pub fn build_socks5_connect_packet(target_host: &str, target_port: u16) -> Result<Vec<u8>> {
+    let host_bytes = target_host.as_bytes();
+    if host_bytes.len() > 255 {
+        bail!("SOCKS5 target hostname exceeds 255 bytes");
+    }
+    let mut pkt = Vec::with_capacity(7 + host_bytes.len());
+    pkt.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host_bytes.len() as u8]);
+    pkt.extend_from_slice(host_bytes);
+    pkt.extend_from_slice(&target_port.to_be_bytes());
+    Ok(pkt)
+}
+
+fn resolve_effective_proxy(proxy_url: Option<&str>) -> Option<String> {
+    match proxy_url.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None | Some("direct") => None,
+        Some("system") => std::env::var("HTTPS_PROXY")
+            .or_else(|_| std::env::var("https_proxy"))
+            .or_else(|_| std::env::var("HTTP_PROXY"))
+            .or_else(|_| std::env::var("http_proxy"))
+            .or_else(|_| std::env::var("ALL_PROXY"))
+            .ok()
+            .filter(|s| !s.trim().is_empty()),
+        Some(explicit) => Some(explicit.to_string()),
+    }
+}
+
+/// Connect a `ws://` or `wss://` WebSocket honoring per-node HTTP CONNECT or SOCKS5 proxy.
+pub async fn dial_ws_with_proxy(
+    ws_url: &str,
+    proxy_url: Option<&str>,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
+    let Some(proxy) = resolve_effective_proxy(proxy_url) else {
+        let (ws, _) = tokio_tungstenite::connect_async(ws_url)
+            .await
+            .with_context(|| format!("direct ws connect to {ws_url}"))?;
+        return Ok(ws);
+    };
+
+    let default_target_port = if ws_url.starts_with("wss://") { 443 } else { 80 };
+    let (target_host, target_port) = parse_host_port(ws_url, default_target_port)?;
+
+    let mut stream = if proxy.starts_with("socks5://") || proxy.starts_with("socks5h://") {
+        let (ph, pp) = parse_host_port(&proxy, 1080)?;
+        let mut s = TcpStream::connect((ph.as_str(), pp))
+            .await
+            .with_context(|| format!("connect SOCKS5 proxy {ph}:{pp}"))?;
+        // Greeting: version 5, 1 method, no-auth (0x00)
+        s.write_all(&[0x05, 0x01, 0x00]).await?;
+        let mut resp = [0u8; 2];
+        s.read_exact(&mut resp).await?;
+        if resp[0] != 0x05 || resp[1] != 0x00 {
+            bail!("SOCKS5 proxy rejected no-auth handshake: {:?}", resp);
+        }
+        let pkt = build_socks5_connect_packet(&target_host, target_port)?;
+        s.write_all(&pkt).await?;
+        let mut hdr = [0u8; 4];
+        s.read_exact(&mut hdr).await?;
+        if hdr[0] != 0x05 || hdr[1] != 0x00 {
+            bail!("SOCKS5 CONNECT failed with code {}", hdr[1]);
+        }
+        // Drain bound address bytes based on ATYP
+        match hdr[3] {
+            0x01 => {
+                let mut skip = [0u8; 6];
+                s.read_exact(&mut skip).await?;
+            }
+            0x03 => {
+                let mut len = [0u8; 1];
+                s.read_exact(&mut len).await?;
+                let mut skip = vec![0u8; len[0] as usize + 2];
+                s.read_exact(&mut skip).await?;
+            }
+            0x04 => {
+                let mut skip = [0u8; 18];
+                s.read_exact(&mut skip).await?;
+            }
+            _ => {}
+        }
+        s
+    } else {
+        let (ph, pp) = parse_host_port(&proxy, 8080)?;
+        let mut s = TcpStream::connect((ph.as_str(), pp))
+            .await
+            .with_context(|| format!("connect HTTP proxy {ph}:{pp}"))?;
+        let req = build_http_connect_request(&target_host, target_port);
+        s.write_all(req.as_bytes()).await?;
+        let mut buf = Vec::with_capacity(256);
+        let mut byte = [0u8; 1];
+        while buf.len() < 4096 {
+            s.read_exact(&mut byte).await?;
+            buf.push(byte[0]);
+            if buf.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let status_line = String::from_utf8_lossy(&buf);
+        if !status_line.contains(" 200 ") {
+            bail!(
+                "HTTP proxy CONNECT rejected: {}",
+                status_line.lines().next().unwrap_or("")
+            );
+        }
+        s
+    };
+
+    let _ = stream.set_nodelay(true);
+    let (ws, _) = tokio_tungstenite::client_async_tls(ws_url, stream)
+        .await
+        .with_context(|| format!("ws tls upgrade over proxy {proxy} -> {ws_url}"))?;
+    Ok(ws)
+}
+
 pub fn build_http_client_with_proxy(proxy_url: Option<&str>) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder();
     match proxy_url.map(|s| s.trim()).filter(|s| !s.is_empty()) {
@@ -176,7 +325,6 @@ pub fn apply_remote_patch(repo_path: impl AsRef<Path>, patch_bundle: &str) -> Re
     let tmp = std::env::temp_dir().join(format!("agora_remote_{}.patch", uuid::Uuid::new_v4()));
     std::fs::write(&tmp, patch_bundle.as_bytes())?;
 
-    // Check first without mutating working tree
     let check = hidden_command("git")
         .current_dir(repo_path.as_ref())
         .args(["apply", "--check", &tmp.to_string_lossy()])
@@ -201,6 +349,13 @@ pub fn apply_remote_patch(repo_path: impl AsRef<Path>, patch_bundle: &str) -> Re
         );
     }
     Ok("已将远端节点补丁安全应用至本地工作区".to_string())
+}
+
+pub fn local_machine_name() -> String {
+    std::env::var("AGORA_NODE_NAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| format!("{}-agora", std::env::consts::OS))
 }
 
 pub fn load_or_create_mesh_token() -> String {
@@ -242,9 +397,7 @@ pub struct MeshRegistry {
     pub bind_addr: String,
     nodes: Mutex<HashMap<String, ConnectedNode>>,
     task_sinks: Mutex<HashMap<String, (mpsc::UnboundedSender<AgentEvent>, u64)>>,
-    /// Active 6-digit pairing codes: `code -> expires_at_ms`.
     pairing_codes: Mutex<HashMap<String, i64>>,
-    /// Remote diffs received per room (`room_id -> Vec<RemoteDiffRecord>`).
     remote_diffs: Mutex<HashMap<String, Vec<RemoteDiffRecord>>>,
 }
 
@@ -260,7 +413,33 @@ impl MeshRegistry {
         })
     }
 
-    /// Generate a 6-digit one-time pairing code valid for 5 minutes (e.g. `482-915`).
+    /// Build this machine's own `RemoteNodeInfo` capability profile (toolchains + harnesses).
+    pub fn self_node_info(&self) -> RemoteNodeInfo {
+        let name = local_machine_name();
+        let node_id = format!(
+            "{}-{}",
+            name.to_ascii_lowercase().replace(' ', "-"),
+            std::env::consts::OS
+        );
+        let harnesses = crate::runners::generic_cli::detect_installed_harnesses()
+            .into_iter()
+            .filter(|h| h.available)
+            .map(|h| h.id)
+            .collect();
+        let toolchains = crate::runners::generic_cli::detect_installed_toolchains();
+        RemoteNodeInfo {
+            node_id,
+            node_name: name,
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            harnesses,
+            toolchains,
+            default_workdir: None,
+            connected_at: now_ms(),
+            online: true,
+        }
+    }
+
     pub fn create_pairing_code(&self) -> PairingCodeInfo {
         let bytes = uuid::Uuid::new_v4();
         let b = bytes.as_bytes();
@@ -324,7 +503,6 @@ impl MeshRegistry {
     fn forward_task_event(&self, task_id: &str, seq: u64, event: AgentEvent) {
         let mut map = self.task_sinks.lock().unwrap();
         if let Some((tx, last_seq)) = map.get_mut(task_id) {
-            // Deduplicate replayed events on reconnect
             if seq == 0 || seq > *last_seq {
                 if seq > *last_seq {
                     *last_seq = seq;
@@ -334,29 +512,223 @@ impl MeshRegistry {
         }
     }
 
-    /// Start the Hub WebSocket listener accepting remote `agora-node` workers
-    /// and cascading remote IDE MCP requests through `mcp_handler`.
-    pub async fn serve<F, M, MFut>(
+    /// Outbound symmetric peer connection: connects from THIS Agora Desktop to another
+    /// Agora instance using `profile.endpoints` failover + `profile.proxy_url` (HTTP/SOCKS5),
+    /// registers the remote peer into `self.nodes`, AND handles incoming `DispatchTask` frames
+    /// from the remote peer via `on_incoming_task`!
+    pub fn connect_outbound_peer<F, D>(
+        self: &Arc<Self>,
+        profile: RemoteNodeProfile,
+        pair_code: Option<String>,
+        peer_token: Option<String>,
+        on_nodes_changed: F,
+        on_incoming_task: D,
+    ) where
+        F: Fn() + Send + Sync + 'static,
+        D: Fn(MeshFrame, mpsc::UnboundedSender<MeshFrame>) + Send + Sync + 'static,
+    {
+        let reg = Arc::clone(self);
+        let notify = Arc::new(on_nodes_changed);
+        let dispatcher = Arc::new(on_incoming_task);
+
+        tokio::spawn(async move {
+            if profile.endpoints.is_empty() {
+                warn!("peer {} has no endpoints configured", profile.node_name);
+                return;
+            }
+            let self_info = reg.self_node_info();
+            let mut token = peer_token.unwrap_or_default();
+            let mut ep_idx = 0usize;
+
+            for attempt in 0..profile.endpoints.len().max(1) * 2 {
+                let url = profile.endpoints[ep_idx % profile.endpoints.len()].clone();
+                ep_idx = ep_idx.wrapping_add(1);
+                info!(
+                    "outbound peer connect -> {} (proxy={:?}, attempt={})",
+                    url, profile.proxy_url, attempt + 1
+                );
+
+                match dial_ws_with_proxy(&url, profile.proxy_url.as_deref()).await {
+                    Ok(ws_stream) => {
+                        let (mut ws_write, mut ws_read) = ws_stream.split();
+                        let first = if let Some(ref code) = pair_code {
+                            MeshFrame::PairRequest {
+                                code: code.clone(),
+                                node_id: self_info.node_id.clone(),
+                                node_name: self_info.node_name.clone(),
+                                os: self_info.os.clone(),
+                                arch: self_info.arch.clone(),
+                                harnesses: self_info.harnesses.clone(),
+                                toolchains: self_info.toolchains.clone(),
+                                default_workdir: None,
+                            }
+                        } else {
+                            MeshFrame::Auth {
+                                token: token.clone(),
+                                node_id: self_info.node_id.clone(),
+                                node_name: self_info.node_name.clone(),
+                                os: self_info.os.clone(),
+                                arch: self_info.arch.clone(),
+                                harnesses: self_info.harnesses.clone(),
+                                toolchains: self_info.toolchains.clone(),
+                                default_workdir: None,
+                            }
+                        };
+
+                        if let Ok(txt) = serde_json::to_string(&first) {
+                            if ws_write.send(WsMessage::Text(txt.into())).await.is_err() {
+                                continue;
+                            }
+                        }
+
+                        let peer_info = match ws_read.next().await {
+                            Some(Ok(WsMessage::Text(ack))) => {
+                                match serde_json::from_str::<MeshFrame>(&ack) {
+                                    Ok(MeshFrame::AuthAck { ok: true, peer_info, .. }) => {
+                                        peer_info
+                                    }
+                                    Ok(MeshFrame::PairAck {
+                                        ok: true,
+                                        issued_token,
+                                        peer_info,
+                                        ..
+                                    }) => {
+                                        if let Some(t) = issued_token {
+                                            token = t;
+                                        }
+                                        peer_info
+                                    }
+                                    _ => {
+                                        warn!("outbound peer handshake rejected by {url}");
+                                        return;
+                                    }
+                                }
+                            }
+                            _ => continue,
+                        };
+
+                        let remote_info = peer_info.unwrap_or_else(|| RemoteNodeInfo {
+                            node_id: profile.node_id.clone(),
+                            node_name: profile.node_name.clone(),
+                            os: "remote".into(),
+                            arch: "unknown".into(),
+                            harnesses: vec![],
+                            toolchains: vec![],
+                            default_workdir: None,
+                            connected_at: now_ms(),
+                            online: true,
+                        });
+                        let remote_id = remote_info.node_id.clone();
+
+                        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<MeshFrame>();
+                        reg.nodes.lock().unwrap().insert(
+                            remote_id.clone(),
+                            ConnectedNode {
+                                info: remote_info,
+                                tx: out_tx.clone(),
+                            },
+                        );
+                        notify();
+
+                        let writer = tokio::spawn(async move {
+                            while let Some(frame) = out_rx.recv().await {
+                                if let Ok(txt) = serde_json::to_string(&frame) {
+                                    if ws_write.send(WsMessage::Text(txt.into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+
+                        while let Some(Ok(msg)) = ws_read.next().await {
+                            if let WsMessage::Text(txt) = msg {
+                                if let Ok(frame) = serde_json::from_str::<MeshFrame>(&txt) {
+                                    match frame {
+                                        MeshFrame::Ping { ts } => {
+                                            let _ = out_tx.send(MeshFrame::Pong { ts });
+                                        }
+                                        MeshFrame::TaskEvent {
+                                            task_id,
+                                            seq,
+                                            event,
+                                            ..
+                                        } => reg.forward_task_event(&task_id, seq, event),
+                                        MeshFrame::TaskDiff {
+                                            task_id,
+                                            room_id,
+                                            agent_handle,
+                                            branch_name,
+                                            unified_diff,
+                                            patch_bundle,
+                                        } => {
+                                            reg.remote_diffs
+                                                .lock()
+                                                .unwrap()
+                                                .entry(room_id.clone())
+                                                .or_default()
+                                                .push(RemoteDiffRecord {
+                                                    task_id,
+                                                    room_id,
+                                                    node_id: remote_id.clone(),
+                                                    agent_handle,
+                                                    branch_name,
+                                                    unified_diff,
+                                                    patch_bundle,
+                                                    received_at: now_ms(),
+                                                });
+                                            notify();
+                                        }
+                                        MeshFrame::DispatchTask { .. }
+                                        | MeshFrame::CancelTask { .. } => {
+                                            dispatcher(frame, out_tx.clone());
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+
+                        writer.abort();
+                        reg.nodes.lock().unwrap().remove(&remote_id);
+                        notify();
+                        return;
+                    }
+                    Err(e) => {
+                        warn!("outbound connect to {url} failed: {e:#}");
+                    }
+                }
+            }
+        });
+    }
+
+    /// Inbound WebSocket listener: accepts connections from peer Agora instances
+    /// (both desktop peers and `--headless` nodes), exchanges symmetric `peer_info`,
+    /// handles incoming tasks (symmetric!) and cascades remote IDE MCP requests.
+    pub async fn serve<F, M, MFut, D>(
         self: Arc<Self>,
         on_nodes_changed: F,
         mcp_handler: Arc<M>,
+        on_incoming_task: D,
     ) -> Result<()>
     where
         F: Fn() + Send + Sync + 'static,
         M: Fn(Value) -> MFut + Send + Sync + 'static,
         MFut: Future<Output = Option<Value>> + Send + 'static,
+        D: Fn(MeshFrame, mpsc::UnboundedSender<MeshFrame>) + Send + Sync + 'static,
     {
         let on_change = Arc::new(on_nodes_changed);
+        let dispatcher = Arc::new(on_incoming_task);
         let listener = TcpListener::bind(&self.bind_addr)
             .await
             .with_context(|| format!("bind mesh WebSocket server on {}", self.bind_addr))?;
-        info!("Agora Mesh WebSocket server listening on ws://{}", self.bind_addr);
+        info!("Agora symmetric Mesh listening on ws://{}", self.bind_addr);
 
         loop {
             let (stream, peer) = listener.accept().await?;
             let reg = Arc::clone(&self);
             let notify = Arc::clone(&on_change);
             let mcp_h = Arc::clone(&mcp_handler);
+            let disp = Arc::clone(&dispatcher);
             tokio::spawn(async move {
                 let Ok(ws_stream) = tokio_tungstenite::accept_async(stream).await else {
                     warn!("mesh ws handshake failed from {peer}");
@@ -368,8 +740,9 @@ impl MeshRegistry {
                     return;
                 };
 
-                // Accept either persistent Auth or 6-digit one-time PairRequest
-                let (node_id, node_name, os, arch, harnesses, default_workdir) =
+                let self_info = reg.self_node_info();
+
+                let (node_id, node_name, os, arch, harnesses, toolchains, default_workdir) =
                     match serde_json::from_str::<MeshFrame>(&first_txt) {
                         Ok(MeshFrame::Auth {
                             token,
@@ -378,12 +751,14 @@ impl MeshRegistry {
                             os,
                             arch,
                             harnesses,
+                            toolchains,
                             default_workdir,
                         }) => {
                             if token != reg.token {
                                 let ack = serde_json::to_string(&MeshFrame::AuthAck {
                                     ok: false,
                                     message: "invalid pairing token".into(),
+                                    peer_info: None,
                                 })
                                 .unwrap_or_default();
                                 let _ = ws_write.send(WsMessage::Text(ack.into())).await;
@@ -392,12 +767,13 @@ impl MeshRegistry {
                             let ack = serde_json::to_string(&MeshFrame::AuthAck {
                                 ok: true,
                                 message: format!("welcome {node_name}"),
+                                peer_info: Some(self_info),
                             })
                             .unwrap_or_default();
                             if ws_write.send(WsMessage::Text(ack.into())).await.is_err() {
                                 return;
                             }
-                            (node_id, node_name, os, arch, harnesses, default_workdir)
+                            (node_id, node_name, os, arch, harnesses, toolchains, default_workdir)
                         }
                         Ok(MeshFrame::PairRequest {
                             code,
@@ -406,6 +782,7 @@ impl MeshRegistry {
                             os,
                             arch,
                             harnesses,
+                            toolchains,
                             default_workdir,
                         }) => {
                             if !reg.consume_pairing_code(&code) {
@@ -413,6 +790,7 @@ impl MeshRegistry {
                                     ok: false,
                                     issued_token: None,
                                     message: "配对码无效或已过期".into(),
+                                    peer_info: None,
                                 })
                                 .unwrap_or_default();
                                 let _ = ws_write.send(WsMessage::Text(ack.into())).await;
@@ -422,12 +800,13 @@ impl MeshRegistry {
                                 ok: true,
                                 issued_token: Some(reg.token.clone()),
                                 message: format!("配对成功：{node_name}"),
+                                peer_info: Some(self_info),
                             })
                             .unwrap_or_default();
                             if ws_write.send(WsMessage::Text(ack.into())).await.is_err() {
                                 return;
                             }
-                            (node_id, node_name, os, arch, harnesses, default_workdir)
+                            (node_id, node_name, os, arch, harnesses, toolchains, default_workdir)
                         }
                         _ => return,
                     };
@@ -439,6 +818,7 @@ impl MeshRegistry {
                     os,
                     arch,
                     harnesses,
+                    toolchains,
                     default_workdir,
                     connected_at: now_ms(),
                     online: true,
@@ -447,7 +827,7 @@ impl MeshRegistry {
                     .lock()
                     .unwrap()
                     .insert(node_id.clone(), ConnectedNode { info, tx: out_tx.clone() });
-                info!("remote node connected: {node_name} ({node_id}) from {peer}");
+                info!("peer connected: {node_name} ({node_id}) from {peer}");
                 notify();
 
                 let write_task = tokio::spawn(async move {
@@ -472,9 +852,7 @@ impl MeshRegistry {
                                     seq,
                                     event,
                                     ..
-                                } => {
-                                    reg.forward_task_event(&task_id, seq, event);
-                                }
+                                } => reg.forward_task_event(&task_id, seq, event),
                                 MeshFrame::TaskDiff {
                                     task_id,
                                     room_id,
@@ -512,6 +890,10 @@ impl MeshRegistry {
                                         });
                                     });
                                 }
+                                MeshFrame::DispatchTask { .. }
+                                | MeshFrame::CancelTask { .. } => {
+                                    disp(frame, out_tx.clone());
+                                }
                                 _ => {}
                             }
                         }
@@ -520,7 +902,7 @@ impl MeshRegistry {
 
                 write_task.abort();
                 reg.nodes.lock().unwrap().remove(&node_id);
-                info!("remote node disconnected: {node_name} ({node_id})");
+                info!("peer disconnected: {node_name} ({node_id})");
                 notify();
             });
         }
@@ -537,8 +919,19 @@ mod tests {
         let info = reg.create_pairing_code();
         assert_eq!(info.code.len(), 7);
         assert!(reg.consume_pairing_code(&info.code.replace('-', "")));
-        // Second use must fail
         assert!(!reg.consume_pairing_code(&info.code));
+    }
+
+    #[test]
+    fn http_connect_and_socks5_packets_are_well_formed() {
+        let req = build_http_connect_request("relay.example.com", 443);
+        assert!(req.starts_with("CONNECT relay.example.com:443 HTTP/1.1\r\n"));
+        assert!(req.ends_with("\r\n\r\n"));
+
+        let pkt = build_socks5_connect_packet("relay.example.com", 443).unwrap();
+        assert_eq!(&pkt[0..4], &[0x05, 0x01, 0x00, 0x03]);
+        assert_eq!(pkt[4] as usize, "relay.example.com".len());
+        assert_eq!(&pkt[pkt.len() - 2..], &443u16.to_be_bytes());
     }
 
     #[test]
@@ -558,14 +951,15 @@ mod tests {
             os: "macos".into(),
             arch: "aarch64".into(),
             harnesses: vec!["claude".into(), "hermes".into()],
+            toolchains: vec!["rust".into(), "node".into(), "xcode".into()],
             default_workdir: Some("/Users/dev/work".into()),
         };
         let s = serde_json::to_string(&f).unwrap();
         let back: MeshFrame = serde_json::from_str(&s).unwrap();
         match back {
-            MeshFrame::PairRequest { code, node_name, .. } => {
+            MeshFrame::PairRequest { code, toolchains, .. } => {
                 assert_eq!(code, "123-456");
-                assert_eq!(node_name, "macbook");
+                assert_eq!(toolchains.len(), 3);
             }
             _ => panic!("unexpected frame"),
         }

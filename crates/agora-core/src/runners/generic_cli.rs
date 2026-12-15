@@ -138,6 +138,41 @@ pub fn detect_installed_harnesses() -> Vec<DetectedHarness> {
         .collect()
 }
 
+/// Probe PATH for installed dev toolchains. Pure `std::env` + `Path::is_file()`
+/// probing — no shell spawning, identical behaviour on Windows / macOS / Linux.
+/// Returns deduplicated lowercase names in a fixed canonical order.
+pub fn detect_installed_toolchains() -> Vec<String> {
+    // `xcodebuild` only exists on macOS, so the `xcode` entry is conditionally
+    // included; every other toolchain is cross-platform.
+    #[cfg(target_os = "macos")]
+    let probes: &[(&str, &[&str])] = &[
+        ("rust", &["cargo"]),
+        ("node", &["node"]),
+        ("python", &["python3", "python"]),
+        ("go", &["go"]),
+        ("docker", &["docker"]),
+        ("java", &["java"]),
+        ("xcode", &["xcodebuild"]),
+        ("git", &["git"]),
+    ];
+    #[cfg(not(target_os = "macos"))]
+    let probes: &[(&str, &[&str])] = &[
+        ("rust", &["cargo"]),
+        ("node", &["node"]),
+        ("python", &["python3", "python"]),
+        ("go", &["go"]),
+        ("docker", &["docker"]),
+        ("java", &["java"]),
+        ("git", &["git"]),
+    ];
+
+    probes
+        .iter()
+        .filter(|(_, bins)| bins.iter().any(|b| find_on_path(b).is_some()))
+        .map(|(name, _)| (*name).to_string())
+        .collect()
+}
+
 /// Built-in preset argument templates (`<prompt>` substituted with the prompt).
 pub fn build_preset_args(preset: &str, prompt: &str) -> Vec<String> {
     match preset {
@@ -475,6 +510,34 @@ mod tests {
                 assert_eq!(h.bin_path, h.id);
             }
         }
+    }
+
+    #[test]
+    fn detects_toolchains_deduped_lowercase_no_panic() {
+        let found = detect_installed_toolchains();
+        // No panics; every name is lowercase and unique.
+        let mut seen = std::collections::HashSet::new();
+        for name in &found {
+            assert_eq!(*name, name.to_ascii_lowercase(), "name must be lowercase");
+            assert!(seen.insert(name.clone()), "duplicate toolchain name: {name}");
+        }
+        // Names must come from the canonical whitelist, in order.
+        let mut expected = vec![
+            "rust", "node", "python", "go", "docker", "java", "git",
+        ];
+        #[cfg(target_os = "macos")]
+        expected.push("xcode");
+        for name in &found {
+            assert!(expected.contains(&name.as_str()), "unexpected toolchain: {name}");
+        }
+        let order: Vec<usize> = found
+            .iter()
+            .map(|n| expected.iter().position(|e| *e == n.as_str()).unwrap())
+            .collect();
+        assert!(
+            order.windows(2).all(|w| w[0] < w[1]),
+            "toolchains must preserve canonical order"
+        );
     }
 
     #[test]

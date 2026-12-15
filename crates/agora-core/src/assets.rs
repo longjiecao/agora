@@ -36,10 +36,31 @@ pub fn default_hermes_skills_dir() -> PathBuf {
 }
 
 pub fn default_shared_skills_dir() -> PathBuf {
-    let base = std::env::var("APPDATA")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(base).join("agora").join("shared-skills")
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("agora")
+            .join("shared-skills")
+    }
+    #[cfg(windows)]
+    {
+        let base = std::env::var("APPDATA")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(base).join("agora").join("shared-skills")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("agora")
+            .join("shared-skills")
+    }
 }
 
 /// Extract `name` and `description` from a `SKILL.md` YAML frontmatter block.
@@ -193,6 +214,18 @@ pub fn save_distilled_skill(name: &str, scope: &str, markdown: &str) -> Result<S
                         &dir.to_string_lossy(),
                     ])
                     .output();
+            }
+        }
+    }
+
+    // On Unix, mirror the Junction with a symlink into Antigravity's skills dir.
+    #[cfg(unix)]
+    if scope == "shared" || scope == "agy-only" {
+        if let Some(agy_root) = default_agy_skills_dir() {
+            let _ = std::fs::create_dir_all(&agy_root);
+            let link = agy_root.join(&safe_name);
+            if !link.exists() {
+                let _ = std::os::unix::fs::symlink(&dir, &link);
             }
         }
     }
