@@ -158,7 +158,10 @@ impl AgoraHub {
         format!("{y:04}-{m:02}-{d:02}")
     }
 
-    /// Create a room for a local Git repo and seed `@agy`, `@hermes-arch`, `@hermes-coder`.
+    /// Create a room for a local Git repo and smartly seed ONLY detected local CLI agents
+    /// (Hermes / Claude Code / Codex / Gemini CLI / OpenCode / Aider) as ready-to-run primary
+    /// members. External GUI IDEs (Antigravity / Cursor / WorkBuddy / QCode) are added on demand
+    /// when injected via the GUI IDE detector so new rooms work immediately with zero manual setup.
     pub fn create_room_with_defaults(&self, name: &str, repo_path: &str) -> Result<Room> {
         let base_branch = worktree::current_branch(repo_path).unwrap_or_else(|_| "main".into());
         let room = Room {
@@ -166,7 +169,7 @@ impl AgoraHub {
             name: name.trim().to_string(),
             repo_path: repo_path.trim().to_string(),
             base_branch,
-            collab_mode: CollabMode::Lead,
+            collab_mode: CollabMode::Peer,
             lead_agent_id: None,
             max_auto_hops: 3,
             anti_sycophancy: true,
@@ -177,7 +180,86 @@ impl AgoraHub {
             created_at: now_ms(),
         };
         self.db.create_room(&room)?;
-        let _ = self.db.seed_default_agents(&room.id)?;
+
+        let detected = crate::runners::generic_cli::detect_installed_harnesses();
+        let mut seeded_any = false;
+        let mut first_lead_id: Option<String> = None;
+
+        // 1. Hermes CLI (if installed) -> arch (read-only) + coder (worktree)
+        if let Some(h) = detected.iter().find(|h| h.id == "hermes" && h.available) {
+            let arch_id = new_id();
+            first_lead_id = Some(arch_id.clone());
+            let _ = self.db.upsert_agent(&Agent {
+                id: arch_id,
+                room_id: room.id.clone(),
+                handle: "hermes-arch".into(),
+                display_name: "Hermes Architect".into(),
+                adapter_type: adapter::CLI_HERMES.into(),
+                model: None,
+                reasoning: Some("high".into()),
+                write_mode: WriteMode::ReadOnly,
+                system_prompt: "你是严格的架构与代码审查官，聚焦边界条件、并发安全与性能风险。".into(),
+                external_session_id: None,
+                adapter_config: json!({ "bin_path": h.bin_path, "session_source": "tool" }),
+                capabilities: json!({ "kind": "cli", "harness": "hermes" }),
+                status: AgentStatus::Idle,
+            });
+            let _ = self.db.upsert_agent(&Agent {
+                id: new_id(),
+                room_id: room.id.clone(),
+                handle: "hermes-coder".into(),
+                display_name: "Hermes Coder".into(),
+                adapter_type: adapter::CLI_HERMES.into(),
+                model: None,
+                reasoning: None,
+                write_mode: WriteMode::Worktree,
+                system_prompt: "你是主力全栈实现工程师，负责在隔离 Worktree 中编码并跑通测试。".into(),
+                external_session_id: None,
+                adapter_config: json!({ "bin_path": h.bin_path, "session_source": "tool" }),
+                capabilities: json!({ "kind": "cli", "harness": "hermes" }),
+                status: AgentStatus::Idle,
+            });
+            seeded_any = true;
+        }
+
+        // 2. Any other detected local CLI harnesses (Claude Code, Codex, Gemini CLI, OpenCode, Aider)
+        for h in detected.iter().filter(|h| h.id != "hermes" && h.available) {
+            let aid = new_id();
+            if first_lead_id.is_none() {
+                first_lead_id = Some(aid.clone());
+            }
+            let _ = self.db.upsert_agent(&Agent {
+                id: aid,
+                room_id: room.id.clone(),
+                handle: h.id.clone(),
+                display_name: h.display_name.clone(),
+                adapter_type: adapter::CLI_GENERIC.into(),
+                model: None,
+                reasoning: None,
+                write_mode: WriteMode::Worktree,
+                system_prompt: String::new(),
+                external_session_id: None,
+                adapter_config: json!({ "preset": h.id, "bin_path": h.bin_path }),
+                capabilities: json!({ "kind": "cli", "harness": h.id }),
+                status: AgentStatus::Idle,
+            });
+            seeded_any = true;
+        }
+
+        // Fallback if no local CLI was found
+        if !seeded_any {
+            let _ = self.db.seed_default_agents(&room.id)?;
+        } else if let Some(lid) = first_lead_id {
+            let _ = self.db.update_room_settings(
+                &room.id,
+                CollabMode::Peer,
+                Some(&lid),
+                3,
+                true,
+                &room.worktree_env_files,
+            );
+        }
+
         let saved = self.db.get_room(&room.id)?.unwrap_or(room);
         self.emit(HubEvent::RoomUpdated {
             room_id: saved.id.clone(),

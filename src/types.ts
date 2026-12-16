@@ -222,6 +222,16 @@ export interface DetectedHarness {
   available: boolean;
 }
 
+export interface DetectedGuiIde {
+  id: string;
+  display_name: string;
+  config_path: string;
+  detected: boolean;
+  already_injected: boolean;
+}
+
+export type ThemeMode = "dark" | "light" | "warm" | "dopamine";
+
 export interface SkillDiffItem {
   name: string;
   remote_node_id: string;

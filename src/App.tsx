@@ -4,6 +4,7 @@ import {
   Folder,
   LayoutGrid,
   Lock,
+  Palette,
   Paperclip,
   Plus,
   Send,
@@ -25,8 +26,35 @@ import type {
   Message,
   RoomSnapshot,
   SkillRecord,
+  ThemeMode,
   WriteMode,
 } from "./types";
+
+const THEME_OPTIONS: { id: ThemeMode; label: string; dot: string }[] = [
+  { id: "dark", label: "暗黑", dot: "#1f2937" },
+  { id: "light", label: "亮白", dot: "#e5e7eb" },
+  { id: "warm", label: "暖色", dot: "#d97706" },
+  { id: "dopamine", label: "多巴胺", dot: "#ec4899" },
+];
+
+function agentKindBadge(a: Agent): { label: string; cls: string } {
+  if (a.adapter_type === "mcp_client") {
+    return {
+      label: "GUI",
+      cls: "bg-[#8b5cf6]/15 text-[#a78bfa] border-[#8b5cf6]/35",
+    };
+  }
+  if (a.adapter_type === "http_openai") {
+    return {
+      label: "API",
+      cls: "bg-[#06b6d4]/15 text-[#22d3ee] border-[#06b6d4]/35",
+    };
+  }
+  return {
+    label: "CLI",
+    cls: "bg-[#22c55e]/15 text-[#22c55e] border-[#22c55e]/35",
+  };
+}
 
 function initials(handle: string): string {
   const clean = handle.replace(/^hermes-/, "");
@@ -48,7 +76,17 @@ export default function App() {
   const [steerText, setSteerText] = useState("");
   const [steeringBusy, setSteeringBusy] = useState(false);
   const [mentionPickerOpen, setMentionPickerOpen] = useState(false);
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    const saved = localStorage.getItem("agora-theme") as ThemeMode | null;
+    return saved && ["dark", "light", "warm", "dopamine"].includes(saved) ? saved : "dark";
+  });
+  const [themeMenuOpen, setThemeMenuOpen] = useState(false);
   const [newRoomOpen, setNewRoomOpen] = useState(false);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem("agora-theme", theme);
+  }, [theme]);
   const [newRoomName, setNewRoomName] = useState("");
   const [newRoomPath, setNewRoomPath] = useState("");
   const [addAgentOpen, setAddAgentOpen] = useState(false);
@@ -526,6 +564,42 @@ export default function App() {
             </>
           )}
 
+          <div className="relative">
+            <button
+              onClick={() => setThemeMenuOpen((v) => !v)}
+              title="切换界面主题（暗黑 / 亮白 / 暖色 / 多巴胺）"
+              className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--primary)] font-medium transition"
+            >
+              <Palette className="w-3.5 h-3.5 text-[var(--primary)]" />
+              <span>{THEME_OPTIONS.find((t) => t.id === theme)?.label ?? "主题"}</span>
+            </button>
+            {themeMenuOpen && (
+              <div className="absolute right-0 top-9 z-40 w-32 p-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] shadow-xl space-y-0.5">
+                {THEME_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    onClick={() => {
+                      setTheme(opt.id);
+                      setThemeMenuOpen(false);
+                    }}
+                    className={`w-full px-2 py-1 rounded text-left flex items-center justify-between hover:bg-[var(--bg)] ${
+                      theme === opt.id ? "text-[var(--primary)] font-semibold" : "text-[var(--fg)]"
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <span
+                        className="w-2.5 h-2.5 rounded-full border border-[var(--border)]"
+                        style={{ backgroundColor: opt.dot }}
+                      />
+                      <span>{opt.label}</span>
+                    </span>
+                    {theme === opt.id && <span className="text-[10px]">当前</span>}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
           <span className="font-mono px-2 py-1 rounded-md border border-[var(--border)] bg-[var(--bg)] text-[var(--muted)]">
             ${(boot?.usage_today.total_cost_usd ?? 0).toFixed(3)} / $
             {(boot?.daily_cost_limit ?? 50).toFixed(0)}
@@ -600,13 +674,22 @@ export default function App() {
                         {initials(a.handle)}
                       </div>
                       <div className="min-w-0 flex-1">
-                        <div className="font-medium truncate">@{a.handle}</div>
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-medium truncate">@{a.handle}</span>
+                          <span
+                            className={`px-1 py-0.2 rounded border text-[9px] font-mono shrink-0 ${agentKindBadge(a).cls}`}
+                          >
+                            {agentKindBadge(a).label}
+                          </span>
+                        </div>
                         <div className="text-[var(--muted)] truncate">
                           {a.adapter_type === "mcp_client"
-                            ? "MCP 客户端"
-                            : a.write_mode === "worktree"
-                              ? "Worktree"
-                              : "只读审查"}
+                            ? "外部 IDE 客户端"
+                            : a.adapter_type === "http_openai"
+                              ? "HTTP 模型接口"
+                              : a.write_mode === "worktree"
+                                ? "Worktree 编码"
+                                : "只读审查"}
                         </div>
                       </div>
                       <span
@@ -802,8 +885,13 @@ export default function App() {
                             }`}
                           >
                             <span className="truncate">@{a.handle}</span>
-                            <span className="text-[10px] text-[var(--muted)]">
-                              {selected ? "已选" : a.adapter_type === "mcp_client" ? "MCP" : "CLI"}
+                            <span className="inline-flex items-center gap-1 shrink-0">
+                              <span
+                                className={`px-1 rounded border text-[9px] font-mono ${agentKindBadge(a).cls}`}
+                              >
+                                {agentKindBadge(a).label}
+                              </span>
+                              {selected && <span className="text-[10px]">已选</span>}
                             </span>
                           </button>
                         );

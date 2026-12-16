@@ -17,6 +17,7 @@ import { api } from "../api";
 import type {
   Agent,
   CheckpointInfo,
+  DetectedGuiIde,
   McpGatewaySnapshot,
   McpServerRecord,
   MergePrecheck,
@@ -103,7 +104,7 @@ export function InspectorPane({
   const [skillModal, setSkillModal] = useState(false);
   const [skillName, setSkillName] = useState("");
   const [skillBody, setSkillBody] = useState("");
-  const [ideClient, setIdeClient] = useState("agy");
+  const [guiIdes, setGuiIdes] = useState<DetectedGuiIde[]>([]);
   const [copiedHint, setCopiedHint] = useState<string | null>(null);
   const [pairing, setPairing] = useState<PairingCodeInfo | null>(null);
   const [nodeProfiles, setNodeProfiles] = useState<RemoteNodeProfile[]>([]);
@@ -130,6 +131,7 @@ export function InspectorPane({
       .then(setSkillDiffs)
       .catch(() => setSkillDiffs([]));
     api.mcpGatewaySnapshot().then(setMcpGw).catch(() => {});
+    api.detectGuiIdes().then(setGuiIdes).catch(() => {});
   }, [meshInfo, room, skills, mcpServers]);
 
   useEffect(() => {
@@ -567,38 +569,104 @@ export function InspectorPane({
       ) : (
         /* Tab 2: Multi-IDE MCP, Remote Nodes & Shared Skills */
         <div className="flex-1 min-h-0 p-2.5 space-y-2.5 overflow-y-auto scroll-thin text-xs">
-          {/* Multi-IDE MCP Onboarding */}
+          {/* Multi-IDE MCP Auto-Detection & One-Click Injection */}
           <div className="p-3 rounded-xl border border-[var(--border)] bg-[var(--card)] space-y-2">
-            <div className="font-semibold inline-flex items-center gap-1.5">
-              <Plug className="w-3.5 h-3.5 text-[var(--primary)]" />
-              外部 IDE 客户端接入（单 exe）
+            <div className="flex items-center justify-between">
+              <span className="font-semibold inline-flex items-center gap-1.5">
+                <Plug className="w-3.5 h-3.5 text-[var(--primary)]" />
+                外部 GUI IDE 一键检测与注入
+              </span>
+              <button
+                onClick={async () => {
+                  const list = await api.detectGuiIdes();
+                  setGuiIdes(list);
+                  const count = list.filter((i) => i.detected).length;
+                  setCopiedHint(`已检测本机 GUI IDE：发现 ${count} 个`);
+                }}
+                className="text-[var(--primary)] hover:underline inline-flex items-center gap-1"
+              >
+                <RefreshCw className="w-3 h-3" /> 一键检测
+              </button>
             </div>
-            <div className="flex flex-wrap gap-1">
-              {["agy", "cursor", "claude-desktop", "workbuddy", "qcode"].map((id) => (
-                <button
-                  key={id}
-                  onClick={() => setIdeClient(id)}
-                  className={`px-2 py-0.5 rounded border font-mono ${
-                    ideClient === id
-                      ? "border-[var(--primary)] bg-[var(--primary)]/15 text-[var(--primary)]"
-                      : "border-[var(--border)] text-[var(--muted)]"
-                  }`}
+
+            <div className="space-y-1.5">
+              {guiIdes.map((ide) => (
+                <div
+                  key={ide.id}
+                  className="p-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] flex items-center justify-between gap-2"
                 >
-                  {id}
-                </button>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-medium text-[var(--fg)] truncate">
+                        {ide.display_name}
+                      </span>
+                      <span className="px-1 rounded border text-[9px] font-mono bg-[#8b5cf6]/15 text-[#a78bfa] border-[#8b5cf6]/35">
+                        GUI
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-[var(--muted)] truncate">
+                      {ide.already_injected
+                        ? "已注入 Agora MCP"
+                        : ide.detected
+                          ? "已检测到本机配置"
+                          : "未检测到目录（仍可强制注入）"}
+                    </div>
+                  </div>
+                  <button
+                    onClick={async () => {
+                      try {
+                        const msg = await api.injectGuiIde(ide.id, room?.id ?? null);
+                        setCopiedHint(msg);
+                        setGuiIdes(await api.detectGuiIdes());
+                        onRefreshRoom();
+                      } catch (e) {
+                        setCopiedHint(`注入失败: ${String(e)}`);
+                      }
+                    }}
+                    className={`px-2 py-1 rounded text-[11px] shrink-0 font-medium ${
+                      ide.already_injected
+                        ? "border border-[#22c55e]/50 bg-[#22c55e]/15 text-[#22c55e]"
+                        : "bg-[var(--primary)] text-white hover:opacity-90"
+                    }`}
+                  >
+                    {ide.already_injected ? "重新注入" : "注入"}
+                  </button>
+                </div>
               ))}
             </div>
-            <button
-              onClick={async () => {
-                const snippet = await api.generateIdeMcpConfig(ideClient);
-                await navigator.clipboard.writeText(snippet);
-                setCopiedHint(`已复制 ${ideClient} 的 MCP 配置`);
-                setTimeout(() => setCopiedHint(null), 2500);
-              }}
-              className="w-full py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 inline-flex items-center justify-center gap-1.5 font-medium"
-            >
-              <Copy className="w-3 h-3" /> 复制 @{ideClient} MCP 配置 JSON
-            </button>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                onClick={async () => {
+                  try {
+                    const injected = await api.injectAllGuiIdes(room?.id ?? null);
+                    setCopiedHint(
+                      injected.length > 0
+                        ? `已一键注入：${injected.join("、")}`
+                        : "未检测到已安装的 GUI IDE，可点击上方单独注入",
+                    );
+                    setGuiIdes(await api.detectGuiIdes());
+                    onRefreshRoom();
+                  } catch (e) {
+                    setCopiedHint(`一键注入失败: ${String(e)}`);
+                  }
+                }}
+                className="flex-1 py-1.5 rounded-md bg-[var(--primary)] text-white hover:opacity-90 font-medium"
+              >
+                一键全部注入
+              </button>
+              <button
+                onClick={async () => {
+                  const snippet = await api.generateIdeMcpConfig("agy");
+                  await navigator.clipboard.writeText(snippet);
+                  setCopiedHint("已复制 Antigravity MCP 配置 JSON");
+                }}
+                className="px-2.5 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 inline-flex items-center gap-1"
+                title="复制手动配置 JSON"
+              >
+                <Copy className="w-3 h-3" /> 复制 JSON
+              </button>
+            </div>
             {copiedHint && <div className="text-[#22c55e]">{copiedHint}</div>}
           </div>
 

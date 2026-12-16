@@ -4,7 +4,7 @@
 //! endpoint (`\\.\pipe\agora-hub`), forwards `HubEvent` broadcasts to the React
 //! frontend via `agora://event`, and exposes typed Tauri commands.
 
-use agora_core::assets::{self, SkillCompareResult, SkillDiffItem};
+use agora_core::assets::{self, DetectedGuiIde, SkillCompareResult, SkillDiffItem};
 use agora_core::db::{Db, McpServerRecord, SkillRecord};
 use agora_core::hub::{AgoraHub, HubEvent};
 use agora_core::ipc;
@@ -841,6 +841,93 @@ fn cmd_mcp_import_template(
 }
 
 #[tauri::command]
+fn cmd_detect_gui_ides() -> Vec<DetectedGuiIde> {
+    assets::detect_gui_ides()
+}
+
+#[tauri::command]
+fn cmd_inject_gui_ide(
+    state: State<'_, AppState>,
+    ide_id: String,
+    room_id: Option<String>,
+) -> Result<String, String> {
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "agora-desktop.exe".to_string());
+    let msg = assets::inject_gui_ide_mcp(&ide_id, &exe).map_err(|e| e.to_string())?;
+    if let Some(rid) = room_id {
+        if state
+            .hub
+            .db
+            .get_agent_by_handle(&rid, &ide_id)
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            let _ = state.hub.db.upsert_agent(&Agent {
+                id: new_id(),
+                room_id: rid.clone(),
+                handle: ide_id.clone(),
+                display_name: ide_id.to_uppercase(),
+                adapter_type: adapter::MCP_CLIENT.into(),
+                model: None,
+                reasoning: None,
+                write_mode: WriteMode::ReadOnly,
+                system_prompt: String::new(),
+                external_session_id: None,
+                adapter_config: serde_json::json!({ "client": ide_id }),
+                capabilities: serde_json::json!({ "kind": "gui", "mcp_client": true }),
+                status: AgentStatus::Idle,
+            });
+            state.hub.emit(HubEvent::RoomUpdated { room_id: rid });
+        }
+    }
+    Ok(msg)
+}
+
+#[tauri::command]
+fn cmd_inject_all_gui_ides(
+    state: State<'_, AppState>,
+    room_id: Option<String>,
+) -> Result<Vec<String>, String> {
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "agora-desktop.exe".to_string());
+    let detected = assets::detect_gui_ides();
+    let names = assets::inject_all_detected_gui_ides(&exe).map_err(|e| e.to_string())?;
+    if let Some(rid) = room_id {
+        for ide in detected.into_iter().filter(|i| i.detected) {
+            if state
+                .hub
+                .db
+                .get_agent_by_handle(&rid, &ide.id)
+                .ok()
+                .flatten()
+                .is_none()
+            {
+                let _ = state.hub.db.upsert_agent(&Agent {
+                    id: new_id(),
+                    room_id: rid.clone(),
+                    handle: ide.id.clone(),
+                    display_name: ide.display_name.clone(),
+                    adapter_type: adapter::MCP_CLIENT.into(),
+                    model: None,
+                    reasoning: None,
+                    write_mode: WriteMode::ReadOnly,
+                    system_prompt: String::new(),
+                    external_session_id: None,
+                    adapter_config: serde_json::json!({ "client": ide.id }),
+                    capabilities: serde_json::json!({ "kind": "gui", "mcp_client": true }),
+                    status: AgentStatus::Idle,
+                });
+            }
+        }
+        state.hub.emit(HubEvent::RoomUpdated { room_id: rid });
+    }
+    Ok(names)
+}
+
+#[tauri::command]
 fn cmd_save_pasted_image(bytes: Vec<u8>) -> Result<String, String> {
     let path = std::env::temp_dir().join(format!("agora_paste_{}.png", new_id()));
     std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
@@ -970,6 +1057,9 @@ pub fn run() {
             cmd_mcp_probe_server,
             cmd_mcp_proxy_call,
             cmd_mcp_import_template,
+            cmd_detect_gui_ides,
+            cmd_inject_gui_ide,
+            cmd_inject_all_gui_ides,
             cmd_save_pasted_image,
         ])
         .run(tauri::generate_context!())

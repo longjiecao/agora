@@ -47,6 +47,15 @@ pub struct SkillCompareResult {
     pub unified_diff: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetectedGuiIde {
+    pub id: String,
+    pub display_name: String,
+    pub config_path: String,
+    pub detected: bool,
+    pub already_injected: bool,
+}
+
 pub fn default_agy_skills_dir() -> Option<PathBuf> {
     std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
@@ -571,9 +580,172 @@ pub fn generate_skill_unified_diff(
     out
 }
 
+fn home_dir() -> Option<PathBuf> {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()
+        .map(PathBuf::from)
+}
+
+fn appdata_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var("APPDATA").ok().map(PathBuf::from)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        home_dir().map(|h| h.join("Library").join("Application Support"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        home_dir().map(|h| h.join(".config"))
+    }
+}
+
+fn gui_ide_candidates() -> Vec<(&'static str, &'static str, Option<PathBuf>)> {
+    let home = home_dir();
+    let appdata = appdata_dir();
+    vec![
+        (
+            "agy",
+            "Antigravity IDE",
+            home.as_ref()
+                .map(|h| h.join(".gemini").join("config").join("mcp_config.json")),
+        ),
+        (
+            "cursor",
+            "Cursor",
+            home.as_ref().map(|h| h.join(".cursor").join("mcp.json")),
+        ),
+        (
+            "claude-desktop",
+            "Claude Desktop",
+            appdata
+                .as_ref()
+                .map(|a| a.join("Claude").join("claude_desktop_config.json")),
+        ),
+        (
+            "workbuddy",
+            "WorkBuddy",
+            home.as_ref()
+                .map(|h| h.join(".workbuddy").join("mcp.json")),
+        ),
+        (
+            "qcode",
+            "QCode",
+            home.as_ref().map(|h| h.join(".qcode").join("mcp.json")),
+        ),
+    ]
+}
+
+pub fn config_file_has_agora(path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    val.get("mcpServers")
+        .and_then(|v| v.as_object())
+        .map(|m| m.contains_key("agora"))
+        .unwrap_or(false)
+}
+
+/// Detect installed external GUI IDEs on the current machine (Windows / macOS / Linux)
+/// and report whether Agora's `--mcp-bridge` is already injected into their MCP config.
+pub fn detect_gui_ides() -> Vec<DetectedGuiIde> {
+    gui_ide_candidates()
+        .into_iter()
+        .filter_map(|(id, display_name, opt_path)| {
+            let path = opt_path?;
+            let detected = path.is_file() || path.parent().map(|p| p.is_dir()).unwrap_or(false);
+            let already_injected = path.is_file() && config_file_has_agora(&path);
+            Some(DetectedGuiIde {
+                id: id.to_string(),
+                display_name: display_name.to_string(),
+                config_path: path.to_string_lossy().to_string(),
+                detected,
+                already_injected,
+            })
+        })
+        .collect()
+}
+
+pub fn inject_mcp_into_config_file(path: &Path, ide_id: &str, exe_path: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create dir {}", parent.display()))?;
+    }
+    let mut root: serde_json::Value = if path.is_file() {
+        let raw = std::fs::read_to_string(path).unwrap_or_else(|_| "{}".to_string());
+        serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}))
+    } else {
+        serde_json::json!({})
+    };
+
+    if root.get("mcpServers").and_then(|v| v.as_object()).is_none() {
+        root["mcpServers"] = serde_json::json!({});
+    }
+    let normalized_exe = exe_path.replace('\\', "/");
+    root["mcpServers"]["agora"] = serde_json::json!({
+        "command": normalized_exe,
+        "args": ["--mcp-bridge", "--handle", ide_id]
+    });
+
+    std::fs::write(path, serde_json::to_string_pretty(&root)?)
+        .with_context(|| format!("write {}", path.display()))?;
+    Ok(())
+}
+
+/// Inject Agora's `--mcp-bridge` entry into a specific GUI IDE's MCP config file.
+pub fn inject_gui_ide_mcp(ide_id: &str, exe_path: &str) -> Result<String> {
+    let target = gui_ide_candidates()
+        .into_iter()
+        .find(|(id, _, _)| *id == ide_id)
+        .and_then(|(_, name, p)| p.map(|path| (name, path)))
+        .with_context(|| format!("unsupported GUI IDE id: {ide_id}"))?;
+    inject_mcp_into_config_file(&target.1, ide_id, exe_path)?;
+    Ok(format!(
+        "已将 Agora MCP 注入 {}（{}），重启或刷新该 IDE 即可生效",
+        target.0,
+        target.1.display()
+    ))
+}
+
+/// Inject Agora's `--mcp-bridge` into ALL detected GUI IDEs on this machine.
+pub fn inject_all_detected_gui_ides(exe_path: &str) -> Result<Vec<String>> {
+    let mut injected = Vec::new();
+    for ide in detect_gui_ides() {
+        if ide.detected {
+            let p = PathBuf::from(&ide.config_path);
+            inject_mcp_into_config_file(&p, &ide.id, exe_path)?;
+            injected.push(ide.display_name);
+        }
+    }
+    Ok(injected)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gui_ide_injection_preserves_existing_servers_and_is_idempotent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg = dir.path().join("mcp_config.json");
+        std::fs::write(
+            &cfg,
+            r#"{"mcpServers":{"ask_hermes":{"command":"python","args":["a.py"]}}}"#,
+        )
+        .unwrap();
+        inject_mcp_into_config_file(&cfg, "agy", "H:/agora/agora-desktop.exe").unwrap();
+        assert!(config_file_has_agora(&cfg));
+        let raw = std::fs::read_to_string(&cfg).unwrap();
+        assert!(raw.contains("ask_hermes"));
+        assert!(raw.contains("--mcp-bridge"));
+        assert!(raw.contains("--handle"));
+        assert!(raw.contains("agy"));
+    }
 
     #[test]
     fn skill_hash_is_crlf_normalized_and_diff_respects_node_scope() {

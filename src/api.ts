@@ -5,6 +5,7 @@ import type {
   BootstrapPayload,
   CheckpointInfo,
   CollabMode,
+  DetectedGuiIde,
   DetectedHarness,
   HubEvent,
   McpGatewaySnapshot,
@@ -178,6 +179,11 @@ export const api = {
     template: StatelessMcpTemplate,
     envValues: Record<string, string>,
   ) => invoke<string>("cmd_mcp_import_template", { template, envValues }),
+  detectGuiIdes: () => invoke<DetectedGuiIde[]>("cmd_detect_gui_ides"),
+  injectGuiIde: (ideId: string, roomId: string | null = null) =>
+    invoke<string>("cmd_inject_gui_ide", { ideId, roomId }),
+  injectAllGuiIdes: (roomId: string | null = null) =>
+    invoke<string[]>("cmd_inject_all_gui_ides", { roomId }),
   savePastedImage: (bytes: number[]) =>
     invoke<string>("cmd_save_pasted_image", { bytes }),
   subscribeEvents: (cb: (ev: HubEvent) => void): Promise<UnlistenFn> =>
