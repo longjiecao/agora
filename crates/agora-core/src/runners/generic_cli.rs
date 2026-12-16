@@ -12,7 +12,7 @@ use crate::runner::{AgentEvent, AgentRunner, BoxFuture, RunRequest};
 use crate::runners::hermes::{extract_escalation, parse_stream_json_line, StreamLine};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch};
 
 /// Conservative fallback pricing ($/1K tokens) when the CLI emits no usage.
@@ -39,6 +39,9 @@ const PRESETS: &[PresetDef] = &[
         id: "hermes",
         bin: "hermes",
         display_name: "Hermes CLI",
+        #[cfg(windows)]
+        known_paths: &[r"G:\Hermes\hermes-agent\.hermes\bin\hermes.exe"],
+        #[cfg(not(windows))]
         known_paths: &[r"G:\Hermes\hermes-agent\.hermes\bin\hermes"],
     },
     PresetDef {
@@ -73,21 +76,113 @@ const PRESETS: &[PresetDef] = &[
     },
 ];
 
-/// Candidate executable names for `name` on this platform (`.exe`/`.cmd`/`.bat`
-/// are probed on Windows, mirroring `CreateProcess`'s own resolution order).
+/// Candidate executable names for `name` on this platform.
+/// On Windows, `.exe`/`.cmd`/`.bat` are probed BEFORE the bare name so npm's
+/// extensionless POSIX shims (`claude`, `codex`, `gemini`) never shadow `.cmd`.
 fn candidate_names(name: &str) -> Vec<String> {
     #[cfg(windows)]
     {
-        vec![
-            name.to_string(),
-            format!("{name}.exe"),
-            format!("{name}.cmd"),
-            format!("{name}.bat"),
-        ]
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".exe")
+            || lower.ends_with(".cmd")
+            || lower.ends_with(".bat")
+            || lower.ends_with(".com")
+        {
+            vec![name.to_string()]
+        } else {
+            vec![
+                format!("{name}.exe"),
+                format!("{name}.cmd"),
+                format!("{name}.bat"),
+                name.to_string(),
+            ]
+        }
     }
     #[cfg(not(windows))]
     {
         vec![name.to_string()]
+    }
+}
+
+/// Extract target `.js`/`.mjs`/`.cjs` script path relative to `%dp0%` from an
+/// npm-generated `.cmd` wrapper so it can be launched directly via `node.exe`
+/// (bypassing Windows `cmd.exe` newline-argument restrictions and 8KB limits).
+pub(crate) fn parse_npm_cmd_target(cmd_contents: &str, cmd_dir: &Path) -> Option<(String, PathBuf)> {
+    for line in cmd_contents.lines() {
+        let trimmed = line.trim();
+        let Some(pos) = trimmed.find("%dp0%\\") else {
+            continue;
+        };
+        let rest = &trimmed[pos + "%dp0%\\".len()..];
+        let rel = rest.split(['"', '\'', ' ']).next().unwrap_or("").trim();
+        let lower = rel.to_ascii_lowercase();
+        if (lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs"))
+            && !rel.is_empty()
+        {
+            let script = cmd_dir.join(rel.replace('/', "\\"));
+            let local_node = cmd_dir.join("node.exe");
+            let node_bin = if local_node.is_file() {
+                local_node.to_string_lossy().into_owned()
+            } else {
+                find_on_path("node").unwrap_or_else(|| "node".to_string())
+            };
+            return Some((node_bin, script));
+        }
+    }
+    None
+}
+
+/// Resolve Windows binary & arguments safely when `.cmd`/`.bat` wrappers encounter
+/// multi-line prompts (`\r` / `\n` are rejected by Rust `Command::spawn` on `.cmd`/`.bat`).
+fn resolve_windows_spawn(
+    bin: &str,
+    args: &[String],
+    preset: &str,
+    full_prompt: &str,
+) -> (String, Vec<String>, Option<String>) {
+    #[cfg(not(windows))]
+    {
+        let _ = (preset, full_prompt);
+        return (bin.to_string(), args.to_vec(), None);
+    }
+    #[cfg(windows)]
+    {
+        let resolved_bin = if !bin.contains(['\\', '/']) {
+            find_on_path(bin).unwrap_or_else(|| bin.to_string())
+        } else {
+            bin.to_string()
+        };
+        let lower = resolved_bin.to_ascii_lowercase();
+        let is_batch = lower.ends_with(".cmd") || lower.ends_with(".bat");
+        let has_newlines = args.iter().any(|a| a.contains(['\r', '\n']));
+        if is_batch && has_newlines {
+            let p = Path::new(&resolved_bin);
+            if let (Some(dir), Ok(raw)) = (p.parent(), std::fs::read_to_string(p)) {
+                if let Some((node_bin, script)) = parse_npm_cmd_target(&raw, dir) {
+                    if script.is_file() {
+                        let mut new_args = Vec::with_capacity(args.len() + 1);
+                        new_args.push(script.to_string_lossy().into_owned());
+                        new_args.extend(args.iter().cloned());
+                        return (node_bin, new_args, None);
+                    }
+                }
+            }
+            // Fallback for non-npm batch wrappers on presets that accept stdin prompts.
+            if matches!(preset, "claude" | "codex" | "gemini") {
+                let mut filtered = Vec::with_capacity(args.len());
+                for a in args {
+                    if a == full_prompt {
+                        if preset == "codex" {
+                            filtered.push("-".to_string());
+                        }
+                    } else {
+                        filtered.push(a.clone());
+                    }
+                }
+                return (resolved_bin, filtered, Some(full_prompt.to_string()));
+            }
+        }
+        (resolved_bin, args.to_vec(), None)
     }
 }
 
@@ -296,22 +391,41 @@ impl AgentRunner for GenericCliRunner {
                 None => build_preset_args(preset, &full_prompt),
             };
 
-            let mut cmd = hidden_tokio_command(&bin);
-            cmd.args(&args)
+            let (spawn_bin, spawn_args, stdin_prompt) =
+                resolve_windows_spawn(&bin, &args, preset, &full_prompt);
+
+            let mut cmd = hidden_tokio_command(&spawn_bin);
+            cmd.args(&spawn_args)
                 .current_dir(&req.cwd)
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
+            if stdin_prompt.is_some() {
+                cmd.stdin(std::process::Stdio::piped());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
 
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
                     let _ = remove_prompt(prompt_path.as_ref()).await;
                     let _ = tx.send(AgentEvent::Error {
-                        message: format!("无法启动 {preset} ({bin}): {e}"),
+                        message: format!("无法启动 {preset} ({spawn_bin}): {e}"),
                     });
                     return Err(e.into());
                 }
             };
+            if let Some(prompt_text) = stdin_prompt {
+                if let Some(mut child_stdin) = child.stdin.take() {
+                    tokio::spawn(async move {
+                        let _ = child_stdin.write_all(prompt_text.as_bytes()).await;
+                        let _ = child_stdin.shutdown().await;
+                    });
+                }
+            }
 
             // Bind the tree to a Windows Job Object / Unix Process Group so Stop kills descendants.
             #[cfg(windows)]
@@ -367,15 +481,13 @@ impl AgentRunner for GenericCliRunner {
                         let _ = remove_prompt(prompt_path.as_ref()).await;
                         return Ok(());
                     }
-                    _ = cancel.changed() => {
-                        if *cancel.borrow() {
-                            let _ = child.kill().await;
-                            let _ = tx.send(AgentEvent::Error {
-                                message: "任务已被用户中止".to_string(),
-                            });
-                            let _ = remove_prompt(prompt_path.as_ref()).await;
-                            return Ok(());
-                        }
+                    _ = crate::runner::wait_for_cancel(&mut cancel) => {
+                        let _ = child.kill().await;
+                        let _ = tx.send(AgentEvent::Error {
+                            message: "任务已被用户中止".to_string(),
+                        });
+                        let _ = remove_prompt(prompt_path.as_ref()).await;
+                        return Ok(());
                     }
                     next = lines.next_line() => {
                         match next {
@@ -394,9 +506,6 @@ impl AgentRunner for GenericCliRunner {
                                         });
                                     }
                                     StreamLine::TextDelta(t) => {
-                                        if !accumulated.is_empty() {
-                                            accumulated.push('\n');
-                                        }
                                         accumulated.push_str(&t);
                                         let _ = tx.send(AgentEvent::TextDelta { text: t });
                                     }
@@ -437,6 +546,7 @@ impl AgentRunner for GenericCliRunner {
             };
             let _ = remove_prompt(prompt_path.as_ref()).await;
 
+            let has_structured_final = final_text.is_some();
             let reply = final_text.unwrap_or(accumulated).trim().to_string();
             if !exact_usage {
                 let est_in = (full_prompt.chars().count() as i64 / 3).max(1);
@@ -450,30 +560,48 @@ impl AgentRunner for GenericCliRunner {
                 });
             }
 
-            if reply.is_empty() {
-                if let Ok(st) = status {
-                    if !st.success() {
-                        let detail = stderr_tail.trim();
-                        let msg = if detail.is_empty() {
-                            format!("{preset} 异常退出 (code: {:?})", st.code())
-                        } else {
-                            format!("{preset} 异常退出 (code: {:?}): {}", st.code(), detail)
-                        };
-                        let _ = tx.send(AgentEvent::Error { message: msg });
-                        return Ok(());
-                    }
+            if let Ok(st) = status {
+                if !st.success() && (!has_structured_final || reply.is_empty()) {
+                    let detail = if !stderr_tail.trim().is_empty() {
+                        stderr_tail.trim().to_string()
+                    } else {
+                        reply
+                    };
+                    let msg = if detail.is_empty() {
+                        format!("{preset} 异常退出 (code: {:?})", st.code())
+                    } else {
+                        format!("{preset} 异常退出 (code: {:?}): {}", st.code(), detail)
+                    };
+                    let _ = tx.send(AgentEvent::Error { message: msg });
+                    return Ok(());
                 }
             }
 
-            if let Some((reason, options)) = extract_escalation(&reply) {
-                let _ = tx.send(AgentEvent::DecisionRequested { reason, options });
+            if reply.is_empty() {
+                let _ = tx.send(AgentEvent::StatusChanged {
+                    status: AgentStatus::Idle,
+                    label: "空闲".to_string(),
+                });
+                return Ok(());
             }
 
-            let mentions = parse_mentions(&reply);
-            let _ = tx.send(AgentEvent::FinalReply {
-                summary: reply,
-                mentions,
-            });
+            // Avoid duplicate double-posting: emit EITHER a DecisionCard OR a normal FinalReply.
+            if let Some((reason, options)) = extract_escalation(&reply) {
+                let _ = tx.send(AgentEvent::DecisionRequested {
+                    reason: if reply.len() > reason.len() {
+                        reply.clone()
+                    } else {
+                        reason
+                    },
+                    options,
+                });
+            } else {
+                let mentions = parse_mentions(&reply);
+                let _ = tx.send(AgentEvent::FinalReply {
+                    summary: reply,
+                    mentions,
+                });
+            }
             let _ = tx.send(AgentEvent::StatusChanged {
                 status: AgentStatus::Idle,
                 label: "空闲".to_string(),
@@ -574,5 +702,24 @@ mod tests {
             out,
             vec!["-p", "hi there", "--file", r"C:\tmp\p.txt"]
         );
+    }
+
+    #[test]
+    fn parses_npm_cmd_wrapper_target() {
+        let cmd = r#"@ECHO off
+"%_prog%"  "%dp0%\node_modules\@anthropic-ai\claude-code\cli.js" %*
+"#;
+        let parsed = parse_npm_cmd_target(cmd, Path::new(r"C:\npm"));
+        let (_, script) = parsed.expect("should parse npm .cmd js target");
+        assert!(script
+            .to_string_lossy()
+            .ends_with(r"node_modules\@anthropic-ai\claude-code\cli.js"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_candidates_prefer_exe_and_cmd_before_bare_shim() {
+        let cands = candidate_names("claude");
+        assert_eq!(cands, vec!["claude.exe", "claude.cmd", "claude.bat", "claude"]);
     }
 }

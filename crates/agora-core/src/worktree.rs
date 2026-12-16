@@ -86,7 +86,10 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<(bool, String, String)> {
 
 fn run_git_env(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<(bool, String, String)> {
     let mut cmd = hidden_command("git");
-    cmd.current_dir(cwd).args(args);
+    cmd.current_dir(cwd)
+        .arg("-c")
+        .arg("core.quotepath=false")
+        .args(args);
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -96,6 +99,36 @@ fn run_git_env(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<(bool
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     Ok((out.status.success(), stdout, stderr))
+}
+
+fn validate_ref_arg(name: &str, label: &str) -> Result<()> {
+    let t = name.trim();
+    if t.is_empty() || t.starts_with('-') {
+        bail!("invalid {label}: '{name}'");
+    }
+    Ok(())
+}
+
+fn checkpoint_slug(raw: &str) -> String {
+    let mut s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while s.contains("--") {
+        s = s.replace("--", "-");
+    }
+    let trimmed = s.trim_matches(['-', '_']);
+    if trimmed.is_empty() {
+        "wt".to_string()
+    } else {
+        trimmed.chars().take(64).collect()
+    }
 }
 
 fn sanitize_slug(raw: &str) -> String {
@@ -166,6 +199,7 @@ pub fn create_worktree(
     task_slug: &str,
     env_files: &[String],
 ) -> Result<CreatedWorktree> {
+    validate_ref_arg(base_branch, "base branch")?;
     let repo = repo_path.as_ref();
     let (ok, rev_out, rev_err) = run_git(repo, &["rev-parse", base_branch])?;
     if !ok {
@@ -192,16 +226,22 @@ pub fn create_worktree(
         bail!("git worktree add failed: {}", err.trim());
     }
 
-    // Auto-copy configured ignored env files (e.g. .env, .env.local)
+    // Auto-copy configured ignored env files (e.g. .env, .env.local), guarding against
+    // absolute paths, drive-relative paths, or `..` traversal components.
     let mut copied_env_files = Vec::new();
     for rel in env_files {
         let rel_trimmed = rel.trim();
-        if rel_trimmed.is_empty() || rel_trimmed.contains("..") {
+        let rel_path = Path::new(rel_trimmed);
+        let has_parent_dir = rel_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_) | std::path::Component::RootDir));
+        let has_drive = rel_trimmed.as_bytes().get(1) == Some(&b':');
+        if rel_trimmed.is_empty() || rel_path.is_absolute() || has_parent_dir || has_drive {
             continue;
         }
-        let src = repo.join(rel_trimmed);
+        let src = repo.join(rel_path);
         if src.is_file() {
-            let dst = wt_path.join(rel_trimmed);
+            let dst = wt_path.join(rel_path);
             if let Some(parent) = dst.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -226,13 +266,22 @@ pub fn inspect_worktree_diff(
     base_branch: &str,
     branch_name: &str,
 ) -> Result<WorktreeDiff> {
+    validate_ref_arg(base_branch, "base branch")?;
     let wt = worktree_path.as_ref();
 
-    let (ok_stat, stat_out, stat_err) = run_git(wt, &["diff", "--numstat", base_branch])?;
+    // Use merge-base when available so newer commits on `base_branch` aren't shown as reverse diffs.
+    let diff_base = match run_git(wt, &["merge-base", base_branch, "HEAD"]) {
+        Ok((true, mb, _)) if !mb.trim().is_empty() => mb.trim().to_string(),
+        _ => base_branch.to_string(),
+    };
+
+    let (ok_stat, stat_out, stat_err) =
+        run_git(wt, &["diff", "--no-renames", "--numstat", &diff_base])?;
     if !ok_stat {
         bail!("git diff --numstat failed: {}", stat_err.trim());
     }
-    let (_, name_status_out, _) = run_git(wt, &["diff", "--name-status", base_branch])?;
+    let (_, name_status_out, _) =
+        run_git(wt, &["diff", "--no-renames", "--name-status", &diff_base])?;
     let mut status_map = std::collections::HashMap::new();
     for line in name_status_out.lines() {
         let mut parts = line.split('\t');
@@ -261,9 +310,56 @@ pub fn inspect_worktree_diff(
         }
     }
 
-    let (ok_diff, diff_out, diff_err) = run_git(wt, &["diff", "--unified=3", base_branch])?;
+    let (ok_diff, mut diff_out, diff_err) =
+        run_git(wt, &["diff", "--no-renames", "--unified=3", &diff_base])?;
     if !ok_diff {
         bail!("git diff failed: {}", diff_err.trim());
+    }
+
+    // Include untracked newly created files (excluding `.worktrees/`) so newly authored
+    // modules appear in Inspector Diff and can be reviewed/commented on.
+    if let Ok((true, untracked_out, _)) =
+        run_git(wt, &["ls-files", "--others", "--exclude-standard"])
+    {
+        for rel in untracked_out
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty() && *l != ".worktrees" && !l.starts_with(".worktrees/"))
+        {
+            let full = wt.join(rel);
+            if !full.is_file() {
+                continue;
+            }
+            let text_opt = std::fs::read(&full)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok());
+            let additions = text_opt
+                .as_ref()
+                .map(|s| s.lines().count() as i64)
+                .unwrap_or(0);
+            if !files.iter().any(|f| f.path == rel) {
+                files.push(DiffFileStat {
+                    path: rel.to_string(),
+                    status: "A".to_string(),
+                    additions,
+                    deletions: 0,
+                });
+            }
+            if let Some(txt) = text_opt {
+                if !diff_out.is_empty() && !diff_out.ends_with('\n') {
+                    diff_out.push('\n');
+                }
+                let line_cnt = txt.lines().count().max(1);
+                diff_out.push_str(&format!(
+                    "diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{line_cnt} @@\n"
+                ));
+                for l in txt.lines() {
+                    diff_out.push('+');
+                    diff_out.push_str(l);
+                    diff_out.push('\n');
+                }
+            }
+        }
     }
 
     Ok(WorktreeDiff {
@@ -304,9 +400,30 @@ pub fn sync_worktree_from_main(
         bail!("无法读取主仓库 HEAD: {}", head_err.trim());
     }
     let main_head = head_out.trim();
-    let (ok_reset, _, reset_err) = run_git(wt, &["reset", "--hard", main_head])?;
-    if !ok_reset {
-        bail!("重置 Worktree 基线失败: {}", reset_err.trim());
+
+    // Preserve committed work on the worktree branch: rebase onto `main_head` when ahead,
+    // only fast-forward/reset when the worktree branch has 0 unique commits.
+    let ahead_range = format!("{main_head}..HEAD");
+    let (ok_cnt, cnt_out, _) = run_git(wt, &["rev-list", "--count", &ahead_range])?;
+    let ahead_count: usize = if ok_cnt {
+        cnt_out.trim().parse().unwrap_or(0)
+    } else {
+        0
+    };
+    if ahead_count > 0 {
+        let (ok_rb, _, err_rb) = run_git(wt, &["rebase", main_head])?;
+        if !ok_rb {
+            let _ = run_git(wt, &["rebase", "--abort"]);
+            bail!(
+                "Worktree 分支有 {ahead_count} 个已提交改动且与主目录存在冲突（已安全中止 rebase，未丢失任何提交）：{}",
+                err_rb.trim()
+            );
+        }
+    } else {
+        let (ok_reset, _, reset_err) = run_git(wt, &["reset", "--hard", main_head])?;
+        if !ok_reset {
+            bail!("重置 Worktree 基线失败: {}", reset_err.trim());
+        }
     }
 
     // Read main repo's uncommitted tracked diff without touching main working tree
@@ -410,33 +527,79 @@ pub fn safe_merge_with_strategy(
     commit_msg: Option<&str>,
     strategy: MergeStrategy,
 ) -> Result<MergeOutcome> {
+    validate_ref_arg(base_branch, "base branch")?;
+    validate_ref_arg(agent_branch, "agent branch")?;
     let repo = repo_path.as_ref();
 
     if strategy == MergeStrategy::ApplyPatch {
         let diff_cwd = worktree_path.unwrap_or(repo);
-        let diff_args: Vec<&str> = if worktree_path.is_some() {
-            vec!["diff", "--binary", base_branch]
-        } else {
-            vec!["diff", "--binary", base_branch, agent_branch]
+        // Use merge-base so commits added to `base_branch` after branching are never reverted.
+        let diff_base = match run_git(diff_cwd, &["merge-base", base_branch, agent_branch]) {
+            Ok((true, mb, _)) if !mb.trim().is_empty() => mb.trim().to_string(),
+            _ => base_branch.to_string(),
         };
-        let (ok_d, patch_text, err_d) = run_git(diff_cwd, &diff_args)?;
-        if !ok_d {
-            bail!("生成补丁失败: {}", err_d.trim());
-        }
-        if patch_text.trim().is_empty() {
+
+        let patch_bytes = if worktree_path.is_some() {
+            // Stage tracked + untracked files into a temporary index so untracked new files
+            // are included in the binary patch without touching the worktree's real index.
+            let tmp_idx = std::env::temp_dir().join(format!(
+                "agora-patch-idx-{}.idx",
+                uuid::Uuid::new_v4()
+            ));
+            let tmp_idx_str = tmp_idx.to_string_lossy().to_string();
+            let envs = [("GIT_INDEX_FILE", tmp_idx_str.as_str())];
+            let add_ok = run_git_env(diff_cwd, &["add", "-A", "--", ".", ":(exclude).worktrees"], &envs)
+                .map(|(ok, _, _)| ok)
+                .unwrap_or(false);
+            let out_bytes = if add_ok {
+                let mut cmd = hidden_command("git");
+                cmd.current_dir(diff_cwd)
+                    .env("GIT_INDEX_FILE", &tmp_idx_str)
+                    .args(["diff", "--cached", "--binary", &diff_base]);
+                cmd.output()
+                    .with_context(|| "generate patch from temp index")?
+            } else {
+                let mut cmd = hidden_command("git");
+                cmd.current_dir(diff_cwd)
+                    .args(["diff", "--binary", &diff_base]);
+                cmd.output().with_context(|| "generate patch")?
+            };
+            let _ = std::fs::remove_file(&tmp_idx);
+            if !out_bytes.status.success() {
+                bail!(
+                    "生成补丁失败: {}",
+                    String::from_utf8_lossy(&out_bytes.stderr).trim()
+                );
+            }
+            out_bytes.stdout
+        } else {
+            let mut cmd = hidden_command("git");
+            cmd.current_dir(diff_cwd)
+                .args(["diff", "--binary", &diff_base, agent_branch]);
+            let out_bytes = cmd.output().with_context(|| "generate branch patch")?;
+            if !out_bytes.status.success() {
+                bail!(
+                    "生成补丁失败: {}",
+                    String::from_utf8_lossy(&out_bytes.stderr).trim()
+                );
+            }
+            out_bytes.stdout
+        };
+
+        if patch_bytes.iter().all(|b| b.is_ascii_whitespace()) {
             return Ok(MergeOutcome {
                 merged: true,
                 merge_commit: None,
                 conflicted_files: Vec::new(),
                 message: "Worktree 相对主分支无文件变更，无需应用补丁".to_string(),
-                main_dirty: false,
+                main_dirty: !is_clean(repo).unwrap_or(true),
             });
         }
         let tmp_patch = std::env::temp_dir().join(format!(
             "agora-apply-patch-{}.patch",
             uuid::Uuid::new_v4()
         ));
-        std::fs::write(&tmp_patch, patch_text.as_bytes())?;
+        std::fs::write(&tmp_patch, &patch_bytes)?;
         let patch_str = tmp_patch.to_string_lossy().to_string();
         let (ok_apply, _, apply_err) = run_git(repo, &["apply", "--3way", &patch_str])?;
         let _ = std::fs::remove_file(&tmp_patch);
@@ -454,7 +617,7 @@ pub fn safe_merge_with_strategy(
             merge_commit: None,
             conflicted_files: Vec::new(),
             message: format!("已将 {agent_branch} 的变更以补丁方式合入主目录工作区（未自动提交）"),
-            main_dirty: false,
+            main_dirty: true,
         });
     }
 
@@ -472,20 +635,51 @@ pub fn safe_merge_with_strategy(
                 });
             }
             MergeStrategy::AutoStash => {
-                let (ok_st, _, err_st) = run_git(
+                let prev_stash = run_git(repo, &["rev-parse", "--verify", "-q", "refs/stash"])
+                    .ok()
+                    .filter(|(ok, _, _)| *ok)
+                    .map(|(_, o, _)| o.trim().to_string());
+                // Only add `:(exclude).worktrees` when `.worktrees` is not already gitignored
+                // (passing `:(exclude)` on an ignored path causes `git stash push` to abort).
+                let wt_is_unignored_untracked = run_git(
                     repo,
-                    &[
-                        "stash",
-                        "push",
-                        "-u",
-                        "-m",
-                        "agora-auto-stash-before-merge",
-                    ],
-                )?;
+                    &["ls-files", "--others", "--exclude-standard"],
+                )
+                .ok()
+                .map(|(ok, out, _)| {
+                    ok && out
+                        .lines()
+                        .any(|l| l.trim() == ".worktrees" || l.trim().starts_with(".worktrees/"))
+                })
+                .unwrap_or(false);
+                let (ok_st, out_st, err_st) = if wt_is_unignored_untracked {
+                    run_git(
+                        repo,
+                        &[
+                            "stash",
+                            "push",
+                            "-u",
+                            "-m",
+                            "agora-auto-stash-before-merge",
+                            "--",
+                            ".",
+                            ":(exclude).worktrees",
+                        ],
+                    )?
+                } else {
+                    run_git(
+                        repo,
+                        &["stash", "push", "-u", "-m", "agora-auto-stash-before-merge"],
+                    )?
+                };
                 if !ok_st {
                     bail!("自动暂存主目录改动失败: {}", err_st.trim());
                 }
-                stashed = true;
+                let next_stash = run_git(repo, &["rev-parse", "--verify", "-q", "refs/stash"])
+                    .ok()
+                    .filter(|(ok, _, _)| *ok)
+                    .map(|(_, o, _)| o.trim().to_string());
+                stashed = !out_st.contains("No local changes to save") && next_stash != prev_stash;
             }
             MergeStrategy::ApplyPatch => unreachable!(),
         }
@@ -571,17 +765,17 @@ pub fn cleanup_worktree(
     delete_branch: bool,
 ) -> Result<()> {
     let repo = repo_path.as_ref();
-    let _ = run_git(repo, &["worktree", "remove", "--force", worktree_path]);
+    let (ok_rm, _, err_rm) = run_git(repo, &["worktree", "remove", "--force", worktree_path])?;
     let _ = run_git(repo, &["worktree", "prune"]);
     if delete_branch {
         if let Some(b) = branch_name {
-            let _ = run_git(repo, &["branch", "-D", b]);
-            // Prune local checkpoints belonging to this agent's worktree. Branch
-            // names are `agora/<handle>/<slug>-<suffix>`; the handle is the wt_id.
-            if let Some(handle) = b.strip_prefix("agora/").and_then(|r| r.split('/').next()) {
-                let _ = prune_checkpoints(repo, handle);
+            if validate_ref_arg(b, "branch").is_ok() {
+                let _ = run_git(repo, &["branch", "-D", b]);
             }
         }
+    }
+    if !ok_rm && Path::new(worktree_path).exists() {
+        bail!("git worktree remove failed: {}", err_rm.trim());
     }
     Ok(())
 }
@@ -615,7 +809,7 @@ pub fn create_checkpoint(
     label: &str,
 ) -> Result<CheckpointInfo> {
     let wt = worktree_path.as_ref();
-    let safe_wt = sanitize_slug(wt_id);
+    let safe_wt = checkpoint_slug(wt_id);
     let ts_ms = next_checkpoint_ts_ms();
     let ref_name = format!("refs/agora/checkpoints/{safe_wt}/{ts_ms}");
 
@@ -628,10 +822,7 @@ pub fn create_checkpoint(
     let envs = [("GIT_INDEX_FILE", tmp_idx_str.as_str())];
 
     // Stage entire working tree into the temporary index (excluding nested `.worktrees/`).
-    let add_res = match run_git_env(wt, &["add", "-A", "--", ".", ":(exclude).worktrees"], &envs) {
-        Ok((true, o, e)) => Ok((true, o, e)),
-        _ => run_git_env(wt, &["add", "-A"], &envs),
-    };
+    let add_res = run_git_env(wt, &["add", "-A", "--", ".", ":(exclude).worktrees"], &envs);
     let tree_res = match add_res {
         Ok((true, _, _)) => run_git_env(wt, &["write-tree"], &envs),
         Ok((false, _, err)) => {
@@ -690,7 +881,7 @@ pub fn list_checkpoints(
     wt_id: &str,
 ) -> Result<Vec<CheckpointInfo>> {
     let wt = worktree_path.as_ref();
-    let safe_wt = sanitize_slug(wt_id);
+    let safe_wt = checkpoint_slug(wt_id);
     let prefix = format!("refs/agora/checkpoints/{safe_wt}");
     let (ok, out, err) = run_git(
         wt,
@@ -729,9 +920,13 @@ pub fn list_checkpoints(
     Ok(list)
 }
 
-/// Restore the entire worktree to a saved local checkpoint snapshot.
-/// Preserves `.env` and `.env.local` while removing post-checkpoint untracked files.
-pub fn rollback_checkpoint(worktree_path: impl AsRef<Path>, ref_name: &str) -> Result<String> {
+/// Restore the entire worktree to a saved local checkpoint snapshot, preserving
+/// `.env`, `.env.local`, and any custom `preserve_files` while keeping `.git/index` aligned to `HEAD`.
+pub fn rollback_checkpoint_preserving(
+    worktree_path: impl AsRef<Path>,
+    ref_name: &str,
+    preserve_files: &[String],
+) -> Result<String> {
     if !ref_name.starts_with("refs/agora/checkpoints/") {
         bail!("invalid checkpoint ref: {ref_name}");
     }
@@ -740,12 +935,40 @@ pub fn rollback_checkpoint(worktree_path: impl AsRef<Path>, ref_name: &str) -> R
     if !ok_rt {
         bail!("git read-tree --reset -u failed: {}", err_rt.trim());
     }
-    let (ok_clean, _, err_clean) =
-        run_git(wt, &["clean", "-fd", "-e", ".env", "-e", ".env.local"])?;
+    // Restore `.git/index` to `HEAD` (without touching working tree) so files aren't left staged.
+    let _ = run_git(wt, &["reset", "--quiet"]);
+
+    let mut clean_args: Vec<String> = vec![
+        "clean".to_string(),
+        "-fd".to_string(),
+        "-e".to_string(),
+        ".env".to_string(),
+        "-e".to_string(),
+        ".env.local".to_string(),
+        "-e".to_string(),
+        ".worktrees".to_string(),
+    ];
+    for p in preserve_files {
+        let trimmed = p.trim();
+        if !trimmed.is_empty()
+            && !trimmed.starts_with('-')
+            && trimmed != ".env"
+            && trimmed != ".env.local"
+        {
+            clean_args.push("-e".to_string());
+            clean_args.push(trimmed.to_string());
+        }
+    }
+    let clean_refs: Vec<&str> = clean_args.iter().map(|s| s.as_str()).collect();
+    let (ok_clean, _, err_clean) = run_git(wt, &clean_refs)?;
     if !ok_clean {
         bail!("git clean failed: {}", err_clean.trim());
     }
     Ok(format!("已将 Worktree 完整回滚至快照 {ref_name}"))
+}
+
+pub fn rollback_checkpoint(worktree_path: impl AsRef<Path>, ref_name: &str) -> Result<String> {
+    rollback_checkpoint_preserving(worktree_path, ref_name, &[])
 }
 
 /// Restore a single file from a saved local checkpoint snapshot.
@@ -772,7 +995,7 @@ pub fn rollback_file_from_checkpoint(
 /// Delete all local checkpoint refs belonging to a worktree.
 pub fn prune_checkpoints(repo_path: impl AsRef<Path>, wt_id: &str) -> Result<()> {
     let repo = repo_path.as_ref();
-    let safe_wt = sanitize_slug(wt_id);
+    let safe_wt = checkpoint_slug(wt_id);
     let prefix = format!("refs/agora/checkpoints/{safe_wt}");
     let (ok, out, _) = run_git(repo, &["for-each-ref", "--format=%(refname)", &prefix])?;
     if ok {
@@ -1014,5 +1237,68 @@ mod tests {
                 .replace("\r\n", "\n"),
             "hello from main uncommitted\n"
         );
+    }
+
+    #[test]
+    fn sync_preserves_commits_apply_patch_includes_untracked_and_rollback_preserves_custom_env() {
+        let (dir, base) = init_temp_repo();
+        std::fs::write(dir.path().join(".gitignore"), ".env*\n.worktrees/\n").unwrap();
+        assert!(run_git(dir.path(), &["add", ".gitignore"]).unwrap().0);
+        assert!(run_git(dir.path(), &["commit", "-m", "ignore env*"]).unwrap().0);
+        std::fs::write(dir.path().join(".env.test"), "TEST_KEY=1\n").unwrap();
+        let created = create_worktree(
+            dir.path(),
+            &base,
+            "coder",
+            "b21-safety",
+            &[".env.test".to_string()],
+        )
+        .unwrap();
+        let wt = PathBuf::from(&created.worktree_path);
+
+        // Worktree makes a committed file `wt_commit.txt`
+        std::fs::write(wt.join("wt_commit.txt"), "committed in wt\n").unwrap();
+        assert!(run_git(&wt, &["add", "wt_commit.txt"]).unwrap().0);
+        assert!(run_git(&wt, &["commit", "-m", "wt commit"]).unwrap().0);
+
+        // Main advances with a separate non-conflicting commit `main_extra.txt`
+        std::fs::write(dir.path().join("main_extra.txt"), "extra on main\n").unwrap();
+        assert!(run_git(dir.path(), &["add", "main_extra.txt"]).unwrap().0);
+        assert!(run_git(dir.path(), &["commit", "-m", "main extra"]).unwrap().0);
+
+        // sync_worktree_from_main must preserve wt_commit.txt via rebase!
+        sync_worktree_from_main(dir.path(), &wt, &base).unwrap();
+        assert!(wt.join("wt_commit.txt").is_file());
+        assert!(wt.join("main_extra.txt").is_file());
+
+        // Add untracked file in worktree -> inspect_worktree_diff & ApplyPatch must include it
+        std::fs::write(wt.join("new_untracked.rs"), "pub fn added() {}\n").unwrap();
+        let diff = inspect_worktree_diff(&wt, &base, &created.branch_name).unwrap();
+        assert!(diff.files.iter().any(|f| f.path == "new_untracked.rs"));
+        assert!(diff.unified_diff.contains("pub fn added()"));
+
+        // ApplyPatch to main: includes both committed + untracked, sets main_dirty = true, keeps main_extra.txt!
+        let apply_res = safe_merge_with_strategy(
+            dir.path(),
+            &base,
+            &created.branch_name,
+            Some(&wt),
+            None,
+            MergeStrategy::ApplyPatch,
+        )
+        .unwrap();
+        assert!(apply_res.merged, "ApplyPatch failed: {}", apply_res.message);
+        assert!(apply_res.main_dirty);
+        assert!(dir.path().join("wt_commit.txt").is_file());
+        assert!(dir.path().join("new_untracked.rs").is_file());
+        assert!(dir.path().join("main_extra.txt").is_file());
+
+        // Checkpoint & rollback_checkpoint_preserving keeps .env.test & leaves index clean
+        let cp = create_checkpoint(&wt, "wt-123456789012345678901234567890-abcd", "cp").unwrap();
+        std::fs::write(wt.join("stray.txt"), "junk\n").unwrap();
+        rollback_checkpoint_preserving(&wt, &cp.ref_name, &[".env.test".to_string()]).unwrap();
+        assert!(!wt.join("stray.txt").exists());
+        assert!(wt.join(".env.test").is_file());
+        assert!(run_git(&wt, &["diff", "--cached", "--quiet"]).unwrap().0);
     }
 }

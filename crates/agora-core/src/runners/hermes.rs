@@ -420,15 +420,13 @@ impl AgentRunner for HermesCliRunner {
                             let _ = tokio::fs::remove_file(&prompt_path).await;
                             return Ok(());
                         }
-                        _ = cancel.changed() => {
-                            if *cancel.borrow() {
-                                let _ = child.kill().await;
-                                let _ = tx.send(AgentEvent::Error {
-                                    message: "任务已被用户中止".to_string(),
-                                });
-                                let _ = tokio::fs::remove_file(&prompt_path).await;
-                                return Ok(());
-                            }
+                        _ = crate::runner::wait_for_cancel(&mut cancel) => {
+                            let _ = child.kill().await;
+                            let _ = tx.send(AgentEvent::Error {
+                                message: "任务已被用户中止".to_string(),
+                            });
+                            let _ = tokio::fs::remove_file(&prompt_path).await;
+                            return Ok(());
                         }
                         next = lines.next_line() => {
                             match next {
@@ -476,9 +474,6 @@ impl AgentRunner for HermesCliRunner {
                                             }
                                         }
                                         StreamLine::TextDelta(t) => {
-                                            if !accumulated.is_empty() {
-                                                accumulated.push('\n');
-                                            }
                                             accumulated.push_str(&t);
                                             let _ = tx.send(AgentEvent::TextDelta { text: t });
                                         }
@@ -491,10 +486,16 @@ impl AgentRunner for HermesCliRunner {
                                                     let out = toks.get("output").and_then(|n| n.as_i64()).unwrap_or(0);
                                                     if inp > 0 || out > 0 {
                                                         exact_usage = true;
+                                                        let cost = v
+                                                            .get("cost_usd")
+                                                            .and_then(|c| c.as_f64())
+                                                            .unwrap_or_else(|| {
+                                                                ((inp + out) as f64 / 1000.0) * FALLBACK_COST_PER_1K
+                                                            });
                                                         let _ = tx.send(AgentEvent::Usage {
                                                             input_tokens: inp,
                                                             output_tokens: out,
-                                                            cost_usd: 0.0,
+                                                            cost_usd: cost,
                                                             source: "stream_json".to_string(),
                                                         });
                                                     }
@@ -542,6 +543,7 @@ impl AgentRunner for HermesCliRunner {
                 // Self-healing fallback: if resuming an old session failed because `--in` cwd changed
                 // or session policy/ID is invalid, automatically retry ONCE cleanly without `--resume`.
                 let failed_resume = attempt == 0
+                    && !loop_tripped
                     && resume_sid.is_some()
                     && final_text.is_none()
                     && accumulated.trim().is_empty()
@@ -570,6 +572,7 @@ impl AgentRunner for HermesCliRunner {
                 return Ok(());
             }
 
+            let has_structured_final = final_text.is_some();
             let reply = final_text.unwrap_or(accumulated).trim().to_string();
             if !exact_usage {
                 let est_in = (full_prompt.chars().count() as i64 / 3).max(1);
@@ -583,19 +586,29 @@ impl AgentRunner for HermesCliRunner {
                 });
             }
 
-            if reply.is_empty() {
-                if let Ok(st) = exit_status {
-                    if !st.success() {
-                        let detail = stderr_tail.trim();
-                        let msg = if detail.is_empty() {
-                            format!("Hermes 异常退出 (code: {:?})", st.code())
-                        } else {
-                            format!("Hermes 异常退出 (code: {:?}): {}", st.code(), detail)
-                        };
-                        let _ = tx.send(AgentEvent::Error { message: msg });
-                        return Ok(());
-                    }
+            if let Ok(st) = exit_status {
+                if !st.success() && (!has_structured_final || reply.is_empty()) {
+                    let detail = if !stderr_tail.trim().is_empty() {
+                        stderr_tail.trim().to_string()
+                    } else {
+                        reply
+                    };
+                    let msg = if detail.is_empty() {
+                        format!("Hermes 异常退出 (code: {:?})", st.code())
+                    } else {
+                        format!("Hermes 异常退出 (code: {:?}): {}", st.code(), detail)
+                    };
+                    let _ = tx.send(AgentEvent::Error { message: msg });
+                    return Ok(());
                 }
+            }
+
+            if reply.is_empty() {
+                let _ = tx.send(AgentEvent::StatusChanged {
+                    status: AgentStatus::Idle,
+                    label: "空闲".to_string(),
+                });
+                return Ok(());
             }
 
             // Avoid duplicate double-posting: emit EITHER a DecisionCard OR a normal FinalReply.

@@ -192,34 +192,70 @@ fn inject_default_handle(line: &str, default_handle: &str) -> String {
 /// Guarantees:
 /// - `initialize`, `ping`, and `tools/list` ALWAYS return the full Agora MCP tool schema
 ///   immediately even if Agora Desktop isn't running yet (never caches empty `tools: []`).
-/// - `tools/call` lazily connects and transparently auto-reconnects to `\\.\pipe\agora-hub`
-///   (or Unix socket) if Agora Desktop is started later or restarted mid-session.
+/// - Forwarded calls (`tools/call`, etc.) run concurrently in spawned tasks so a long-polling
+///   `board_listen` never head-of-line blocks `ping` or other concurrent tool calls.
 pub async fn run_mcp_bridge_stdio(default_handle: String) -> Result<()> {
     let pipe = pipe_name();
     eprintln!("[agora-mcp-bridge] handle=@{default_handle}, pipe={pipe}");
 
     let stdin = BufReader::new(io::stdin());
     let mut stdin_lines = stdin.lines();
-    let mut stdout = io::stdout();
+    let (stdout_tx, mut stdout_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let writer_task = tokio::spawn(async move {
+        let mut stdout = io::stdout();
+        while let Some(mut line) = stdout_rx.recv().await {
+            if !line.ends_with('\n') {
+                line.push('\n');
+            }
+            if stdout.write_all(line.as_bytes()).await.is_err() {
+                break;
+            }
+            let _ = stdout.flush().await;
+        }
+    });
 
-    let mut conn: Option<(
+    type PooledConn = (
         tokio::io::Lines<BufReader<tokio::io::ReadHalf<IpcClientStream>>>,
         tokio::io::WriteHalf<IpcClientStream>,
-    )> = None;
+    );
+    let pool: Arc<tokio::sync::Mutex<Vec<PooledConn>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
 
     while let Ok(Some(line)) = stdin_lines.next_line().await {
         let trimmed = line.trim().trim_start_matches('\u{feff}');
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
+        let msg = match serde_json::from_str::<Value>(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                });
+                if let Ok(s) = serde_json::to_string(&err_resp) {
+                    let _ = stdout_tx.send(s);
+                }
+                continue;
+            }
         };
         let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
         let Some(id) = msg.get("id").cloned() else {
             continue;
         };
         if method.starts_with("notifications/") {
+            continue;
+        }
+        if method.is_empty() {
+            let err_resp = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32600, "message": "Invalid Request: missing method" }
+            });
+            if let Ok(s) = serde_json::to_string(&err_resp) {
+                let _ = stdout_tx.send(s);
+            }
             continue;
         }
 
@@ -235,7 +271,7 @@ pub async fn run_mcp_bridge_stdio(default_handle: String) -> Result<()> {
                 "result": {
                     "protocolVersion": client_proto,
                     "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "agora", "version": "0.6.3" }
+                    "serverInfo": { "name": "agora", "version": "0.6.4" }
                 }
             })),
             "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
@@ -248,92 +284,114 @@ pub async fn run_mcp_bridge_stdio(default_handle: String) -> Result<()> {
         };
 
         if let Some(resp) = local_resp {
-            let mut out = serde_json::to_string(&resp)?;
-            out.push('\n');
-            stdout.write_all(out.as_bytes()).await?;
-            stdout.flush().await?;
+            if let Ok(s) = serde_json::to_string(&resp) {
+                let _ = stdout_tx.send(s);
+            }
             continue;
         }
 
-        // Forward `tools/call` (and any other method) to Agora Hub with transparent reconnect.
+        // Forward `tools/call` (and any other method) concurrently so `board_listen`
+        // never blocks subsequent `ping` / `tools/call` / cancellation messages.
         let rewritten = inject_default_handle(trimmed, &default_handle);
         let mut req_bytes = rewritten.into_bytes();
         req_bytes.push(b'\n');
 
-        let mut forwarded_line: Option<String> = None;
-        let mut last_err: Option<String> = None;
+        let pipe_clone = pipe.clone();
+        let pool_clone = Arc::clone(&pool);
+        let out_tx = stdout_tx.clone();
+        let method_owned = method.to_string();
 
-        for attempt in 0..2 {
-            if conn.is_none() {
-                match connect_named_pipe(&pipe).await {
-                    Ok(stream) => {
-                        let (r, w) = io::split(stream);
-                        conn = Some((BufReader::new(r).lines(), w));
-                    }
-                    Err(e) => {
-                        last_err = Some(e.to_string());
-                        break;
-                    }
-                }
-            }
-            if let Some((ref mut pipe_lines, ref mut pipe_w)) = conn {
-                if let Err(e) = pipe_w.write_all(&req_bytes).await {
+        tokio::spawn(async move {
+            let mut forwarded_line: Option<String> = None;
+            let mut last_err: Option<String> = None;
+
+            // Only retry if a pooled idle pipe closed before/on first send; never retry a
+            // fresh connection after `write_all` succeeded (avoids duplicate mutations).
+            for attempt in 0..2 {
+                let pooled = { pool_clone.lock().await.pop() };
+                let from_pool = pooled.is_some();
+                let mut conn_pair = match pooled {
+                    Some(c) => c,
+                    None => match connect_named_pipe(&pipe_clone).await {
+                        Ok(stream) => {
+                            let (r, w) = io::split(stream);
+                            (BufReader::new(r).lines(), w)
+                        }
+                        Err(e) => {
+                            last_err = Some(e.to_string());
+                            break;
+                        }
+                    },
+                };
+
+                if let Err(e) = conn_pair.1.write_all(&req_bytes).await {
                     last_err = Some(e.to_string());
-                    conn = None;
-                    if attempt == 0 {
+                    if from_pool && attempt == 0 {
                         continue;
                     }
                     break;
                 }
-                let _ = pipe_w.flush().await;
-                match pipe_lines.next_line().await {
+                let _ = conn_pair.1.flush().await;
+                match conn_pair.0.next_line().await {
                     Ok(Some(resp_line)) if !resp_line.trim().is_empty() => {
                         forwarded_line = Some(resp_line);
+                        // Return healthy connection to pool (cap at 8 idle connections).
+                        let mut p = pool_clone.lock().await;
+                        if p.len() < 8 {
+                            p.push(conn_pair);
+                        }
                         break;
                     }
                     Ok(_) => {
                         last_err = Some("Agora Hub pipe closed".to_string());
-                        conn = None;
-                        if attempt == 0 {
+                        if from_pool && attempt == 0 {
                             continue;
                         }
+                        break;
                     }
                     Err(e) => {
                         last_err = Some(e.to_string());
-                        conn = None;
-                        if attempt == 0 {
+                        if from_pool && attempt == 0 {
                             continue;
                         }
+                        break;
                     }
                 }
             }
-        }
 
-        if let Some(resp_line) = forwarded_line {
-            let mut out = resp_line.trim().as_bytes().to_vec();
-            out.push(b'\n');
-            stdout.write_all(&out).await?;
-            stdout.flush().await?;
-        } else {
-            let err_msg = format!(
-                "Agora 桌面端未运行或已重启（{}）：{}。请打开 Agora 后直接重试，无需重启 IDE。",
-                pipe,
-                last_err.unwrap_or_else(|| "connection unavailable".to_string())
-            );
-            let resp = json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "content": [{ "type": "text", "text": err_msg }],
-                    "isError": true
+            if let Some(resp_line) = forwarded_line {
+                let _ = out_tx.send(resp_line.trim().to_string());
+            } else {
+                let err_msg = format!(
+                    "Agora 桌面端未运行或已重启（{}）：{}。请打开 Agora 后直接重试，无需重启 IDE。",
+                    pipe_clone,
+                    last_err.unwrap_or_else(|| "connection unavailable".to_string())
+                );
+                let resp = if method_owned == "tools/call" {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": err_msg }],
+                            "isError": true
+                        }
+                    })
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32000, "message": err_msg }
+                    })
+                };
+                if let Ok(s) = serde_json::to_string(&resp) {
+                    let _ = out_tx.send(s);
                 }
-            });
-            let mut out = serde_json::to_string(&resp)?;
-            out.push('\n');
-            stdout.write_all(out.as_bytes()).await?;
-            stdout.flush().await?;
-        }
+            }
+        });
     }
+
+    drop(stdout_tx);
+    let _ = writer_task.await;
     Ok(())
 }
 

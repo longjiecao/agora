@@ -23,6 +23,7 @@ import type {
   CheckpointInfo,
   McpGatewaySnapshot,
   McpServerRecord,
+  McpToolSchema,
   MergePrecheck,
   MeshInfoPayload,
   PairingCodeInfo,
@@ -32,6 +33,7 @@ import type {
   SkillCompareResult,
   SkillDiffItem,
   SkillRecord,
+  StatelessMcpTemplate,
   WorktreeDiff,
   WorktreeRecord,
 } from "../types";
@@ -64,13 +66,28 @@ function parseUnifiedDiff(raw: string): { file: string; lines: ParsedDiffLine[] 
 
   for (const line of raw.split("\n")) {
     if (line.startsWith("diff --git ")) {
-      const m = line.match(/b\/(.+)$/);
+      // Fallback extraction; `+++ b/...` or `--- a/...` below provides the exact unambiguous path.
+      const m = line.match(/^diff --git "?a\/.+?"? "?b\/(.+?)"?$/);
       current = { file: m ? m[1] : line, lines: [] };
       sections.push(current);
       continue;
     }
     if (!current) continue;
-    if (line.startsWith("--- ") || line.startsWith("+++ ") || line.startsWith("index ")) {
+    if (line.startsWith("+++ ")) {
+      const target = line.slice(4).trim().replace(/^"|"$/g, "");
+      if (target !== "/dev/null") {
+        current.file = target.startsWith("b/") ? target.slice(2) : target;
+      }
+      continue;
+    }
+    if (line.startsWith("--- ")) {
+      const src = line.slice(4).trim().replace(/^"|"$/g, "");
+      if (src !== "/dev/null" && current.file.includes(" a/")) {
+        current.file = src.startsWith("a/") ? src.slice(2) : src;
+      }
+      continue;
+    }
+    if (line.startsWith("index ")) {
       continue;
     }
     if (line.startsWith("@@")) {
@@ -139,29 +156,59 @@ export const InspectorPane = memo(function InspectorPane({
   const [mcpGw, setMcpGw] = useState<McpGatewaySnapshot | null>(null);
   const [mcpHint, setMcpHint] = useState<string | null>(null);
   const [mcpCallOutput, setMcpCallOutput] = useState<string | null>(null);
+  const [pendingTemplate, setPendingTemplate] = useState<StatelessMcpTemplate | null>(null);
+  const [templateEnvValues, setTemplateEnvValues] = useState<Record<string, string>>({});
+  const [pendingProxyTool, setPendingProxyTool] = useState<{
+    nodeId: string;
+    nodeName: string;
+    serverId: string;
+    tool: McpToolSchema;
+  } | null>(null);
+  const [proxyArgsJson, setProxyArgsJson] = useState("{}");
 
-  // Option B: auto-switch to "MCP 与技能" for free-discussion workspaces (no bound directory)
+  // Reset room-scoped transient inspector state whenever switching rooms.
   useEffect(() => {
-    if (!room) return;
-    if (!room.repo_path) {
+    setSelectedWtId("main");
+    setStatusMsg(null);
+    setMainDirtyMerge(false);
+    setCommentTarget(null);
+    setCommentText("");
+    setShowCheckpoints(false);
+    setShowMainCheckpoints(false);
+    setSkillCompare(null);
+    setMcpCallOutput(null);
+    setPendingTemplate(null);
+    setTemplateEnvValues({});
+    setPendingProxyTool(null);
+    setAgentFilter("all");
+    if (room && !room.repo_path) {
       setTab("assets");
     }
-    setAgentFilter("all");
-  }, [room?.id, room?.repo_path]);
+  }, [room?.id]);
+
+  useEffect(() => {
+    if (room && !room.repo_path) {
+      setTab("assets");
+    }
+  }, [room?.repo_path]);
 
   useEffect(() => {
     // Only scan disk for MCP/Skill/Node assets when the user is actually viewing Tab 2
     if (tab !== "assets") return;
-    api.listRemoteNodeProfiles().then(setNodeProfiles).catch(() => {});
+    let cancelled = false;
+    api.listRemoteNodeProfiles().then((v) => !cancelled && setNodeProfiles(v)).catch(() => {});
     if ((meshInfo?.nodes.length ?? 0) > 0) {
       api
         .listCrossMachineSkillDiffs(room?.id ?? null)
-        .then(setSkillDiffs)
-        .catch(() => setSkillDiffs([]));
+        .then((v) => !cancelled && setSkillDiffs(v))
+        .catch(() => !cancelled && setSkillDiffs([]));
     } else {
       setSkillDiffs([]);
     }
-    api.mcpGatewaySnapshot().then(setMcpGw).catch(() => {});
+    api.mcpGatewaySnapshot().then((v) => !cancelled && setMcpGw(v)).catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [tab, meshInfo, room?.id, skills, mcpServers]);
 
   const roomId = room?.id ?? null;
@@ -171,7 +218,14 @@ export const InspectorPane = memo(function InspectorPane({
       setRemoteDiffs([]);
       return;
     }
-    api.listRemoteDiffs(roomId).then(setRemoteDiffs).catch(() => setRemoteDiffs([]));
+    let cancelled = false;
+    api
+      .listRemoteDiffs(roomId)
+      .then((v) => !cancelled && setRemoteDiffs(v))
+      .catch(() => !cancelled && setRemoteDiffs([]));
+    return () => {
+      cancelled = true;
+    };
   }, [roomId, meshInfo]);
 
   const activeWorktrees = useMemo(
@@ -195,11 +249,15 @@ export const InspectorPane = memo(function InspectorPane({
       setCheckpoints([]);
       return;
     }
+    let cancelled = false;
     api
       .listCheckpoints(roomId, selectedWtIdVal)
-      .then(setCheckpoints)
-      .catch(() => setCheckpoints([]));
-  }, [roomId, selectedWtIdVal, diff]);
+      .then((v) => !cancelled && setCheckpoints(v))
+      .catch(() => !cancelled && setCheckpoints([]));
+    return () => {
+      cancelled = true;
+    };
+  }, [roomId, selectedWtIdVal, diff, worktrees]);
 
   useEffect(() => {
     if (!roomId || !selectedWtIdVal) {
@@ -219,7 +277,7 @@ export const InspectorPane = memo(function InspectorPane({
     return () => {
       cancelled = true;
     };
-  }, [roomId, selectedWtIdVal]);
+  }, [roomId, selectedWtIdVal, worktrees]);
 
   useEffect(() => {
     if (!roomId || selectedWtIdVal || !room?.repo_path || !room?.base_branch) {
@@ -239,7 +297,7 @@ export const InspectorPane = memo(function InspectorPane({
     return () => {
       cancelled = true;
     };
-  }, [roomId, room?.repo_path, room?.base_branch, selectedWtIdVal, tab]);
+  }, [roomId, room?.repo_path, room?.base_branch, selectedWtIdVal, tab, worktrees]);
 
   const parsedSections = useMemo(
     () => (diff ? parseUnifiedDiff(diff.unified_diff) : []),
@@ -283,7 +341,12 @@ export const InspectorPane = memo(function InspectorPane({
       if (agentFilter === "shared") {
         if (!(owners.length > 1 || owners.includes("*"))) return false;
       } else if (agentFilter !== "all") {
-        if (!owners.includes(agentFilter) && !owners.includes("*")) return false;
+        const matchesFilter =
+          owners.includes(agentFilter) ||
+          owners.includes("*") ||
+          (agentFilter === "claude-desktop" && owners.includes("claude")) ||
+          (agentFilter === "claude" && owners.includes("claude-desktop"));
+        if (!matchesFilter) return false;
       }
       if (!q) return true;
       return (
@@ -873,14 +936,18 @@ export const InspectorPane = memo(function InspectorPane({
                           {checkpoints.length > 0 && room && selectedWt && (
                             <button
                               onClick={async () => {
-                                const msg = await api.rollbackFile(
-                                  room.id,
-                                  selectedWt.id,
-                                  checkpoints[0].ref_name,
-                                  sec.file,
-                                );
-                                setStatusMsg(msg);
-                                onRefreshRoom();
+                                try {
+                                  const msg = await api.rollbackFile(
+                                    room.id,
+                                    selectedWt.id,
+                                    checkpoints[0].ref_name,
+                                    sec.file,
+                                  );
+                                  setStatusMsg(msg);
+                                  onRefreshRoom();
+                                } catch (e) {
+                                  setStatusMsg(String(e));
+                                }
                               }}
                               className="font-sans text-[11px] font-normal px-1.5 py-0.5 rounded border border-[var(--border)] text-[var(--muted)] hover:text-[var(--fg)] shrink-0"
                             >
@@ -892,7 +959,7 @@ export const InspectorPane = memo(function InspectorPane({
                           <div
                             key={idx}
                             onClick={() => {
-                              if (l.lineNo && (l.kind === "add" || l.kind === "del")) {
+                              if (l.lineNo !== null && (l.kind === "add" || l.kind === "del")) {
                                 setCommentTarget({ file: sec.file, line: l.lineNo });
                               }
                             }}
@@ -934,6 +1001,7 @@ export const InspectorPane = memo(function InspectorPane({
                           取消
                         </button>
                         <button
+                          disabled={!commentText.trim()}
                           onClick={() => {
                             if (commentText.trim()) {
                               onSendInlineComment(
@@ -946,7 +1014,7 @@ export const InspectorPane = memo(function InspectorPane({
                             setCommentText("");
                             setCommentTarget(null);
                           }}
-                          className="px-2 py-0.5 rounded bg-[var(--primary)] text-white"
+                          className="px-2 py-0.5 rounded bg-[var(--primary)] text-white disabled:opacity-40"
                         >
                           提交批注
                         </button>
@@ -1090,9 +1158,13 @@ export const InspectorPane = memo(function InspectorPane({
                         {onlinePeerCount > 0 && (
                           <button
                             onClick={async () => {
-                              const msg = await api.mcpToggleExpose(m.id, !m.exposed);
-                              setMcpHint(msg);
-                              setMcpGw(await api.mcpGatewaySnapshot());
+                              try {
+                                const msg = await api.mcpToggleExpose(m.id, !m.exposed);
+                                setMcpHint(msg);
+                                setMcpGw(await api.mcpGatewaySnapshot());
+                              } catch (e) {
+                                setMcpHint(`操作失败: ${String(e)}`);
+                              }
                             }}
                             className={`px-2 py-0.5 rounded text-[10px] border ${
                               m.exposed
@@ -1139,6 +1211,22 @@ export const InspectorPane = memo(function InspectorPane({
                               key={t.name}
                               title={t.description || t.name}
                               onClick={async () => {
+                                const props =
+                                  (t.input_schema as { properties?: Record<string, unknown> })
+                                    ?.properties ?? {};
+                                const propKeys = Object.keys(props);
+                                if (propKeys.length > 0) {
+                                  const draft: Record<string, string> = {};
+                                  for (const k of propKeys) draft[k] = "";
+                                  setPendingProxyTool({
+                                    nodeId: rn.node_id,
+                                    nodeName: rn.node_name,
+                                    serverId: ent.server_id,
+                                    tool: t,
+                                  });
+                                  setProxyArgsJson(JSON.stringify(draft, null, 2));
+                                  return;
+                                }
                                 try {
                                   setMcpCallOutput(`正在代理调用 ${rn.node_name}:${ent.server_id}/${t.name}...`);
                                   const res = await api.mcpProxyCall(
@@ -1146,6 +1234,7 @@ export const InspectorPane = memo(function InspectorPane({
                                     ent.server_id,
                                     t.name,
                                     {},
+                                    room?.id ?? null,
                                   );
                                   setMcpCallOutput(JSON.stringify(res, null, 2));
                                 } catch (e) {
@@ -1170,10 +1259,21 @@ export const InspectorPane = memo(function InspectorPane({
                             <button
                               key={tpl.server_id}
                               onClick={async () => {
-                                const msg = await api.mcpImportTemplate(tpl, {});
-                                setMcpHint(msg);
-                                setMcpGw(await api.mcpGatewaySnapshot());
-                                onSyncAssets();
+                                if (tpl.env_keys.length > 0) {
+                                  const initEnv: Record<string, string> = {};
+                                  for (const k of tpl.env_keys) initEnv[k] = "";
+                                  setTemplateEnvValues(initEnv);
+                                  setPendingTemplate(tpl);
+                                  return;
+                                }
+                                try {
+                                  const msg = await api.mcpImportTemplate(tpl, {});
+                                  setMcpHint(msg);
+                                  setMcpGw(await api.mcpGatewaySnapshot());
+                                  onSyncAssets();
+                                } catch (e) {
+                                  setMcpHint(`导入失败: ${String(e)}`);
+                                }
                               }}
                               className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] text-[10px]"
                             >
@@ -1185,6 +1285,101 @@ export const InspectorPane = memo(function InspectorPane({
                     )}
                   </div>
                 ))}
+              </div>
+            )}
+
+            {pendingTemplate && (
+              <div className="p-2.5 rounded-lg border border-[var(--primary)] bg-[var(--bg)] space-y-2">
+                <div className="flex items-center justify-between text-[11px] font-medium">
+                  <span>导入无状态模板「{pendingTemplate.server_id}」（密钥仅存本地）</span>
+                  <button
+                    onClick={() => setPendingTemplate(null)}
+                    className="text-[var(--muted)] hover:text-[var(--fg)]"
+                  >
+                    取消
+                  </button>
+                </div>
+                <div className="space-y-1.5">
+                  {pendingTemplate.env_keys.map((k) => (
+                    <div key={k} className="space-y-0.5">
+                      <label className="block font-mono text-[10px] text-[var(--muted)]">{k}</label>
+                      <input
+                        type="password"
+                        value={templateEnvValues[k] ?? ""}
+                        onChange={(e) =>
+                          setTemplateEnvValues((prev) => ({ ...prev, [k]: e.target.value }))
+                        }
+                        placeholder={`输入本地 ${k}`}
+                        className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] font-mono text-[11px] focus:outline-none"
+                      />
+                    </div>
+                  ))}
+                </div>
+                <div className="flex justify-end gap-1.5">
+                  <button
+                    onClick={async () => {
+                      try {
+                        const msg = await api.mcpImportTemplate(pendingTemplate, templateEnvValues);
+                        setMcpHint(msg);
+                        setPendingTemplate(null);
+                        setMcpGw(await api.mcpGatewaySnapshot());
+                        onSyncAssets();
+                      } catch (e) {
+                        setMcpHint(`导入失败: ${String(e)}`);
+                      }
+                    }}
+                    className="px-2.5 py-1 rounded bg-[var(--primary)] text-white text-[11px] font-medium"
+                  >
+                    确认写入本地配置
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {pendingProxyTool && (
+              <div className="p-2.5 rounded-lg border border-[var(--primary)] bg-[var(--bg)] space-y-2">
+                <div className="flex items-center justify-between text-[11px] font-medium">
+                  <span className="truncate">
+                    调用 {pendingProxyTool.nodeName}:{pendingProxyTool.serverId}/{pendingProxyTool.tool.name}
+                  </span>
+                  <button
+                    onClick={() => setPendingProxyTool(null)}
+                    className="text-[var(--muted)] hover:text-[var(--fg)] shrink-0"
+                  >
+                    取消
+                  </button>
+                </div>
+                <textarea
+                  rows={4}
+                  value={proxyArgsJson}
+                  onChange={(e) => setProxyArgsJson(e.target.value)}
+                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] font-mono text-[11px] focus:outline-none"
+                />
+                <div className="flex justify-end gap-1.5">
+                  <button
+                    onClick={async () => {
+                      try {
+                        const parsed = JSON.parse(proxyArgsJson || "{}") as Record<string, unknown>;
+                        const tgt = pendingProxyTool;
+                        setPendingProxyTool(null);
+                        setMcpCallOutput(`正在代理调用 ${tgt.nodeName}:${tgt.serverId}/${tgt.tool.name}...`);
+                        const res = await api.mcpProxyCall(
+                          tgt.nodeId,
+                          tgt.serverId,
+                          tgt.tool.name,
+                          parsed,
+                          room?.id ?? null,
+                        );
+                        setMcpCallOutput(JSON.stringify(res, null, 2));
+                      } catch (e) {
+                        setMcpCallOutput(`代理调用失败: ${String(e)}`);
+                      }
+                    }}
+                    className="px-2.5 py-1 rounded bg-[var(--primary)] text-white text-[11px] font-medium"
+                  >
+                    执行远程工具
+                  </button>
+                </div>
               </div>
             )}
 
@@ -1397,6 +1592,8 @@ export const InspectorPane = memo(function InspectorPane({
                       setNodeProfiles(await api.listRemoteNodeProfiles());
                       setNodeEditorOpen(false);
                       setProfName("");
+                      setProfEndpoints("");
+                      setProfProxy("direct");
                     }}
                     className="w-full py-1 rounded bg-[var(--primary)] text-white font-medium"
                   >
@@ -1437,11 +1634,14 @@ export const InspectorPane = memo(function InspectorPane({
                     </button>
                     <button
                       onClick={async () => {
-                        const codeInfo = pairing ?? (await api.createPairingCode());
+                        const validExisting =
+                          pairing && pairing.expires_at > Date.now() + 5_000 ? pairing : null;
+                        const codeInfo = validExisting ?? (await api.createPairingCode());
                         setPairing(codeInfo);
                         const eps = p.endpoints.join(",");
                         const px = p.proxy_url ? ` --proxy "${p.proxy_url}"` : "";
-                        const cmd = `agora-node --endpoints "${eps}"${px} --pair-code ${codeInfo.code} --name ${p.node_name}`;
+                        const safeName = p.node_name.replace(/"/g, '\\"');
+                        const cmd = `agora-node --endpoints "${eps}"${px} --pair-code ${codeInfo.code} --name "${safeName}"`;
                         await navigator.clipboard.writeText(cmd);
                         setCopiedHint(`已复制 ${p.node_name} 无头命令`);
                         setTimeout(() => setCopiedHint(null), 2500);
@@ -1510,7 +1710,11 @@ export const InspectorPane = memo(function InspectorPane({
                   }}
                   className="flex-1 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 font-medium"
                 >
-                  {pairing ? `配对码: ${pairing.code}` : "生成 6 位配对码"}
+                  {pairing && pairing.expires_at > Date.now()
+                    ? `配对码: ${pairing.code}`
+                    : pairing
+                      ? "配对码已过期，点击重新生成"
+                      : "生成 6 位配对码"}
                 </button>
               </div>
               {copiedHint && <div className="text-[#22c55e]">{copiedHint}</div>}
@@ -1576,7 +1780,12 @@ export const InspectorPane = memo(function InspectorPane({
                           {d.status === "remote_only" && (
                             <button
                               onClick={async () => {
-                                await api.pullRemoteSkill(d.remote_node_id, d.name, null);
+                                await api.pullRemoteSkill(
+                                  d.remote_node_id,
+                                  d.name,
+                                  null,
+                                  room?.id ?? null,
+                                );
                                 setSkillSyncHint(`已从 ${d.remote_node_name} 拉取并挂载 ${d.name}`);
                                 onSyncAssets();
                               }}
@@ -1651,6 +1860,7 @@ export const InspectorPane = memo(function InspectorPane({
                           skillCompare.remote_node_id,
                           skillCompare.name,
                           mergedSkillDraft,
+                          room?.id ?? null,
                         );
                         setSkillSyncHint(`已保存合并后的 ${skillCompare.name} 至本机共享库`);
                         setSkillCompare(null);

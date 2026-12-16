@@ -196,7 +196,7 @@ impl McpGateway {
 
         let mut out = Vec::new();
         for s in servers.values() {
-            if !exposed.contains(&s.id) {
+            if !s.enabled || !exposed.contains(&s.id) {
                 continue;
             }
             out.push(RemoteMcpCatalogEntry {
@@ -217,6 +217,9 @@ impl McpGateway {
         let servers = self.servers.lock().unwrap();
         let mut out = Vec::new();
         for s in servers.values() {
+            if !s.enabled {
+                continue;
+            }
             if let Some(tpl) = extract_stateless_template(s) {
                 out.push(tpl);
             }
@@ -232,17 +235,13 @@ impl McpGateway {
         tpl: &StatelessMcpTemplate,
         local_env: HashMap<String, String>,
     ) -> Result<String> {
+        let sid = tpl.server_id.trim();
+        if sid.is_empty() || sid.eq_ignore_ascii_case("agora") {
+            anyhow::bail!("非法模板 server_id: '{}'", tpl.server_id);
+        }
         let cfg_path = assets::default_agy_mcp_config()
             .ok_or_else(|| anyhow!("cannot resolve local mcp_config.json path"))?;
-        if let Some(parent) = cfg_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let mut root: Value = if cfg_path.is_file() {
-            let raw = std::fs::read_to_string(&cfg_path).unwrap_or_else(|_| "{}".to_string());
-            serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
-        } else {
-            json!({})
-        };
+        let mut root = assets::read_json_object_safe(&cfg_path)?;
 
         if root.get("mcpServers").and_then(|v| v.as_object()).is_none() {
             root["mcpServers"] = json!({});
@@ -262,26 +261,31 @@ impl McpGateway {
         if !env_obj.is_empty() {
             entry.insert("env".into(), Value::Object(env_obj));
         }
-        root["mcpServers"][&tpl.server_id] = Value::Object(entry);
+        root["mcpServers"][sid] = Value::Object(entry);
 
-        std::fs::write(&cfg_path, serde_json::to_string_pretty(&root)?)
-            .with_context(|| format!("write {}", cfg_path.display()))?;
+        assets::write_json_atomic(&cfg_path, &root)?;
         self.reload_local_servers();
         Ok(format!(
             "已将无状态 MCP 模板 '{}' 写入本机配置（密钥仅保存在本地）",
-            tpl.server_id
+            sid
         ))
+    }
+
+    fn get_enabled_server(&self, server_id: &str) -> Result<McpServerRecord> {
+        let servers = self.servers.lock().unwrap();
+        let record = servers
+            .get(server_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("本机未找到 MCP Server '{server_id}'"))?;
+        if !record.enabled {
+            bail!("MCP Server '{server_id}' 已被禁用");
+        }
+        Ok(record)
     }
 
     /// Probe a local stdio MCP server (`initialize` + `tools/list`) and cache its tool schemas.
     pub async fn probe_server_tools(&self, server_id: &str) -> Result<Vec<McpToolSchema>> {
-        let record = {
-            let servers = self.servers.lock().unwrap();
-            servers
-                .get(server_id)
-                .cloned()
-                .ok_or_else(|| anyhow!("本机未找到 MCP Server '{server_id}'"))?
-        };
+        let record = self.get_enabled_server(server_id)?;
         match run_stdio_mcp_request(&record, "tools/list", json!({}), Duration::from_secs(20)).await
         {
             Ok(resp) => {
@@ -319,13 +323,7 @@ impl McpGateway {
                 server_id
             );
         }
-        let record = {
-            let servers = self.servers.lock().unwrap();
-            servers
-                .get(server_id)
-                .cloned()
-                .ok_or_else(|| anyhow!("本机未找到 MCP Server '{server_id}'"))?
-        };
+        let record = self.get_enabled_server(server_id)?;
         run_stdio_mcp_request(
             &record,
             "tools/call",
@@ -337,6 +335,33 @@ impl McpGateway {
         )
         .await
     }
+}
+
+fn redact_secret_arg(arg: &str) -> String {
+    // Strip user:pass@ credentials inside URL arguments (e.g. postgres://user:pass@host)
+    if let Some(scheme_pos) = arg.find("://") {
+        let after_scheme = &arg[scheme_pos + 3..];
+        if let Some(at_pos) = after_scheme.find('@') {
+            if after_scheme[..at_pos].contains(':') {
+                let prefix = &arg[..scheme_pos + 3];
+                let host_rest = &after_scheme[at_pos..];
+                return format!("{prefix}<LOCAL_CREDENTIALS>{host_rest}");
+            }
+        }
+    }
+    // Redact `--flag=secret` values when key name looks sensitive
+    if let Some((k, _)) = arg.split_once('=') {
+        let low = k.to_ascii_lowercase();
+        if low.contains("key")
+            || low.contains("token")
+            || low.contains("secret")
+            || low.contains("password")
+            || low.contains("passwd")
+        {
+            return format!("{k}=<LOCAL_SECRET>");
+        }
+    }
+    arg.to_string()
 }
 
 /// Strip all secret `env` values from an `McpServerRecord`, keeping only key names.
@@ -355,7 +380,7 @@ pub fn extract_stateless_template(record: &McpServerRecord) -> Option<StatelessM
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .filter_map(|v| v.as_str().map(redact_secret_arg))
                 .collect()
         })
         .unwrap_or_default();
@@ -437,6 +462,7 @@ async fn run_stdio_mcp_request(
 
     let mut cmd = hidden_tokio_command(command);
     cmd.args(&args)
+        .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -488,7 +514,7 @@ async fn run_stdio_mcp_request(
                 continue;
             }
             if let Ok(v) = serde_json::from_str::<Value>(t) {
-                if v.get("id") == Some(&json!(1)) {
+                if v.get("id") == Some(&json!(1)) && v.get("method").is_none() {
                     if let Some(err) = v.get("error") {
                         bail!("MCP initialize error: {err}");
                     }
@@ -528,7 +554,7 @@ async fn run_stdio_mcp_request(
                 continue;
             }
             if let Ok(v) = serde_json::from_str::<Value>(t) {
-                if v.get("id") == Some(&json!(2)) {
+                if v.get("id") == Some(&json!(2)) && v.get("method").is_none() {
                     if let Some(err) = v.get("error") {
                         bail!("MCP {method} error: {err}");
                     }
@@ -552,6 +578,7 @@ async fn run_stdio_mcp_request(
     };
 
     let _ = child.kill().await;
+    let _ = child.wait().await;
     res
 }
 
@@ -615,5 +642,26 @@ mod tests {
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].server_id, "corp-db");
         assert_eq!(tools[0].name, "sql_query");
+    }
+
+    #[test]
+    fn template_redacts_embedded_arg_credentials() {
+        let rec = McpServerRecord {
+            id: "pg".into(),
+            transport: "stdio".into(),
+            config: json!({
+                "command": "npx",
+                "args": ["-y", "@mcp/pg", "postgres://admin:topsecret@db.internal:5432/prod", "--api-key=sk-12345"]
+            }),
+            lazy: true,
+            allowed_agents: vec![],
+            enabled: true,
+        };
+        let tpl = extract_stateless_template(&rec).unwrap();
+        let serialized = serde_json::to_string(&tpl).unwrap();
+        assert!(!serialized.contains("topsecret"));
+        assert!(!serialized.contains("sk-12345"));
+        assert!(serialized.contains("<LOCAL_CREDENTIALS>@db.internal"));
+        assert!(serialized.contains("--api-key=<LOCAL_SECRET>"));
     }
 }

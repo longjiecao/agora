@@ -313,7 +313,7 @@ pub fn promote_skill_to_shared(name: &str, room_repo_path: Option<&str>) -> Resu
 /// Save a distilled `SKILL.md` into Agora's `shared-skills/<name>` directory
 /// and create a Windows Directory Junction into Antigravity's skills folder when `scope == "shared"`.
 pub fn save_distilled_skill(name: &str, scope: &str, markdown: &str) -> Result<SkillRecord> {
-    let safe_name: String = name
+    let mut safe_name: String = name
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
@@ -323,6 +323,11 @@ pub fn save_distilled_skill(name: &str, scope: &str, markdown: &str) -> Result<S
             }
         })
         .collect();
+    let trimmed_dashes = safe_name.trim_matches('-');
+    if trimmed_dashes.is_empty() {
+        let short_hash = &compute_skill_hash(name)[..8];
+        safe_name = format!("skill-{short_hash}");
+    }
     let dir = default_shared_skills_dir().join(&safe_name);
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("create skill dir {}", dir.display()))?;
@@ -335,7 +340,10 @@ pub fn save_distilled_skill(name: &str, scope: &str, markdown: &str) -> Result<S
         if let Some(agy_root) = default_agy_skills_dir() {
             let _ = std::fs::create_dir_all(&agy_root);
             let link = agy_root.join(&safe_name);
-            if !link.exists() {
+            if link.symlink_metadata().is_ok() && !link.exists() {
+                let _ = std::fs::remove_dir(&link).or_else(|_| std::fs::remove_file(&link));
+            }
+            if link.symlink_metadata().is_err() {
                 let _ = hidden_command("cmd")
                     .args([
                         "/C",
@@ -355,7 +363,10 @@ pub fn save_distilled_skill(name: &str, scope: &str, markdown: &str) -> Result<S
         if let Some(agy_root) = default_agy_skills_dir() {
             let _ = std::fs::create_dir_all(&agy_root);
             let link = agy_root.join(&safe_name);
-            if !link.exists() {
+            if link.symlink_metadata().is_ok() && !link.exists() {
+                let _ = std::fs::remove_file(&link);
+            }
+            if link.symlink_metadata().is_err() {
                 let _ = std::os::unix::fs::symlink(&dir, &link);
             }
         }
@@ -389,13 +400,19 @@ pub fn ensure_hermes_external_dir() -> Result<bool> {
     if raw.contains(&shared_str) {
         return Ok(false);
     }
-    // Insert right after the `skills:` key if present
+    let has_external_dirs = raw
+        .lines()
+        .any(|l| l.trim_start().starts_with("external_dirs:"));
     let mut out = String::with_capacity(raw.len() + shared_str.len() + 64);
     let mut inserted = false;
     for line in raw.lines() {
         out.push_str(line);
         out.push('\n');
-        if !inserted && line.trim() == "skills:" {
+        if !inserted && has_external_dirs && line.trim_start().starts_with("external_dirs:") {
+            let indent = &line[..line.len() - line.trim_start().len()];
+            out.push_str(&format!("{indent}  - \"{}\"\n", shared_str));
+            inserted = true;
+        } else if !inserted && !has_external_dirs && line.trim() == "skills:" {
             out.push_str("  external_dirs:\n");
             out.push_str(&format!("    - \"{}\"\n", shared_str));
             inserted = true;
@@ -886,17 +903,149 @@ pub fn detect_gui_ides() -> Vec<DetectedGuiIde> {
         .collect()
 }
 
-pub fn inject_mcp_into_config_file(path: &Path, ide_id: &str, exe_path: &str) -> Result<()> {
+/// Strip UTF-8 BOM, `//` / `/* */` JSONC comments, and trailing commas while
+/// preserving string literals so IDE JSONC configs parse safely.
+pub(crate) fn strip_jsonc(raw: &str) -> String {
+    let s = raw.trim_start_matches('\u{feff}');
+    let mut no_comments = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    let mut in_str = false;
+    let mut escaped = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_str {
+            no_comments.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+            no_comments.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            continue;
+        }
+        no_comments.push(c);
+        i += 1;
+    }
+
+    // Remove trailing commas before `}` or `]`.
+    let mut out = String::with_capacity(no_comments.len());
+    let nc: Vec<char> = no_comments.chars().collect();
+    let mut j = 0;
+    in_str = false;
+    escaped = false;
+    while j < nc.len() {
+        let c = nc[j];
+        if in_str {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            j += 1;
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+            out.push(c);
+            j += 1;
+            continue;
+        }
+        if c == ',' {
+            let mut k = j + 1;
+            while k < nc.len() && nc[k].is_whitespace() {
+                k += 1;
+            }
+            if k < nc.len() && (nc[k] == '}' || nc[k] == ']') {
+                j += 1;
+                continue;
+            }
+        }
+        out.push(c);
+        j += 1;
+    }
+    out
+}
+
+/// Safely read a JSON/JSONC object config file. Refuses to silently replace
+/// unreadable or malformed configs with `{}` so existing settings cannot be wiped.
+pub(crate) fn read_json_object_safe(path: &Path) -> Result<serde_json::Value> {
+    if !path.exists() {
+        return Ok(serde_json::json!({}));
+    }
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("读取配置文件 {} 失败（已中止写入以保护原配置）", path.display()))?;
+    if raw.trim_start_matches('\u{feff}').trim().is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    let cleaned = strip_jsonc(&raw);
+    let val: serde_json::Value = serde_json::from_str(&cleaned).with_context(|| {
+        format!(
+            "解析配置文件 {} 失败（JSON 格式错误，已保留原文件未覆盖）",
+            path.display()
+        )
+    })?;
+    if !val.is_object() {
+        bail!(
+            "配置文件 {} 根节点必须是 JSON 对象（已保留原文件未覆盖）",
+            path.display()
+        );
+    }
+    Ok(val)
+}
+
+/// Atomically write a JSON file via same-directory temp file + `.bak` backup.
+pub(crate) fn write_json_atomic(path: &Path, val: &serde_json::Value) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create dir {}", parent.display()))?;
     }
-    let mut root: serde_json::Value = if path.is_file() {
-        let raw = std::fs::read_to_string(path).unwrap_or_else(|_| "{}".to_string());
-        serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}))
-    } else {
-        serde_json::json!({})
-    };
+    let content = serde_json::to_string_pretty(val)?;
+    if path.is_file() {
+        let bak = path.with_extension("json.bak");
+        let _ = std::fs::copy(path, &bak);
+    }
+    let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
+    std::fs::write(&tmp, content.as_bytes())
+        .with_context(|| format!("write temp {}", tmp.display()))?;
+    if std::fs::rename(&tmp, path).is_err() {
+        // Fallback when target is locked/replace needed on Windows
+        let res = std::fs::write(path, content.as_bytes())
+            .with_context(|| format!("write {}", path.display()));
+        let _ = std::fs::remove_file(&tmp);
+        res?;
+    }
+    Ok(())
+}
+
+pub fn inject_mcp_into_config_file(path: &Path, ide_id: &str, exe_path: &str) -> Result<()> {
+    let mut root = read_json_object_safe(path)?;
 
     if root.get("mcpServers").and_then(|v| v.as_object()).is_none() {
         root["mcpServers"] = serde_json::json!({});
@@ -907,9 +1056,7 @@ pub fn inject_mcp_into_config_file(path: &Path, ide_id: &str, exe_path: &str) ->
         "args": ["--mcp-bridge", "--handle", ide_id]
     });
 
-    std::fs::write(path, serde_json::to_string_pretty(&root)?)
-        .with_context(|| format!("write {}", path.display()))?;
-    Ok(())
+    write_json_atomic(path, &root)
 }
 
 /// Inject Agora's `--mcp-bridge` entry into a specific GUI IDE's MCP config file.
@@ -1041,5 +1188,26 @@ mod tests {
         let ud = generate_skill_unified_diff("clash", "Local", "a\nb\n", "Home-Mac", "a\nc\n");
         assert!(ud.contains("- b"));
         assert!(ud.contains("+ c"));
+    }
+
+    #[test]
+    fn jsonc_bom_preserved_and_invalid_json_is_never_overwritten() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let jsonc_cfg = dir.path().join("settings.json");
+        std::fs::write(
+            &jsonc_cfg,
+            "\u{feff}{\n  // user comment\n  \"mcpServers\": { \"existing\": { \"command\": \"http://x\" }, },\n}\n",
+        )
+        .unwrap();
+        inject_mcp_into_config_file(&jsonc_cfg, "cursor", "C:/agora.exe").unwrap();
+        let raw = std::fs::read_to_string(&jsonc_cfg).unwrap();
+        assert!(raw.contains("existing"));
+        assert!(raw.contains("agora"));
+
+        let broken_cfg = dir.path().join("broken.json");
+        let original = "{ broken json keep me";
+        std::fs::write(&broken_cfg, original).unwrap();
+        assert!(inject_mcp_into_config_file(&broken_cfg, "cursor", "C:/agora.exe").is_err());
+        assert_eq!(std::fs::read_to_string(&broken_cfg).unwrap(), original);
     }
 }

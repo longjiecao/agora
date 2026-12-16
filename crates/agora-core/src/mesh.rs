@@ -210,6 +210,7 @@ pub enum MeshFrame {
 }
 
 struct ConnectedNode {
+    conn_gen: u64,
     info: RemoteNodeInfo,
     tx: mpsc::UnboundedSender<MeshFrame>,
 }
@@ -386,19 +387,33 @@ pub async fn dial_ws_with_proxy(
         s.write_all(req.as_bytes()).await?;
         let mut buf = Vec::with_capacity(256);
         let mut byte = [0u8; 1];
+        let mut got_headers = false;
         while buf.len() < 4096 {
-            s.read_exact(&mut byte).await?;
-            buf.push(byte[0]);
-            if buf.ends_with(b"\r\n\r\n") {
-                break;
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                s.read_exact(&mut byte),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {
+                    buf.push(byte[0]);
+                    if buf.ends_with(b"\r\n\r\n") {
+                        got_headers = true;
+                        break;
+                    }
+                }
+                Ok(Err(e)) => return Err(e).context("read HTTP proxy CONNECT response"),
+                Err(_) => bail!("HTTP proxy CONNECT response timed out (15s)"),
             }
         }
-        let status_line = String::from_utf8_lossy(&buf);
-        if !status_line.contains(" 200 ") {
-            bail!(
-                "HTTP proxy CONNECT rejected: {}",
-                status_line.lines().next().unwrap_or("")
-            );
+        if !got_headers {
+            bail!("HTTP proxy CONNECT headers exceeded 4096 bytes");
+        }
+        let resp_text = String::from_utf8_lossy(&buf);
+        let first_line = resp_text.lines().next().unwrap_or("");
+        let status_code = first_line.split_whitespace().nth(1).unwrap_or("");
+        if !first_line.starts_with("HTTP/") || status_code != "200" {
+            bail!("HTTP proxy CONNECT rejected: {}", first_line);
         }
         s
     };
@@ -505,6 +520,7 @@ pub struct MeshRegistry {
     pub token: String,
     pub bind_addr: String,
     pub mcp_gateway: Arc<McpGateway>,
+    next_conn_gen: std::sync::atomic::AtomicU64,
     nodes: Mutex<HashMap<String, ConnectedNode>>,
     task_sinks: Mutex<HashMap<String, (mpsc::UnboundedSender<AgentEvent>, u64)>>,
     pairing_codes: Mutex<HashMap<String, i64>>,
@@ -524,6 +540,7 @@ impl MeshRegistry {
             token: load_or_create_mesh_token(),
             bind_addr: mesh_bind_addr(),
             mcp_gateway: McpGateway::new(),
+            next_conn_gen: std::sync::atomic::AtomicU64::new(1),
             nodes: Mutex::new(HashMap::new()),
             task_sinks: Mutex::new(HashMap::new()),
             pairing_codes: Mutex::new(HashMap::new()),
@@ -749,13 +766,25 @@ impl MeshRegistry {
             } => {
                 let resp = match assets::read_local_skill_content(&skill_name, None) {
                     Ok(content) => {
-                        let hash = assets::compute_skill_hash(&content);
-                        MeshFrame::SkillFetchResponse {
-                            request_id,
-                            skill_name,
-                            content: Some(content),
-                            content_hash: Some(hash),
-                            error: None,
+                        if let Some(scope) = assets::parse_skill_node_scope(&content) {
+                            MeshFrame::SkillFetchResponse {
+                                request_id,
+                                skill_name: skill_name.clone(),
+                                content: None,
+                                content_hash: None,
+                                error: Some(format!(
+                                    "Skill '{skill_name}' 已标记为本机专属 (node_scope={scope})，拒绝跨机拉取"
+                                )),
+                            }
+                        } else {
+                            let hash = assets::compute_skill_hash(&content);
+                            MeshFrame::SkillFetchResponse {
+                                request_id,
+                                skill_name,
+                                content: Some(content),
+                                content_hash: Some(hash),
+                                error: None,
+                            }
                         }
                     }
                     Err(e) => MeshFrame::SkillFetchResponse {
@@ -790,9 +819,14 @@ impl MeshRegistry {
             MeshFrame::SkillPush {
                 skill_name,
                 content,
+                content_hash,
                 scope,
-                ..
             } => {
+                let computed = assets::compute_skill_hash(&content);
+                if !content_hash.is_empty() && computed != content_hash {
+                    warn!("rejected pushed skill '{skill_name}': content_hash mismatch");
+                    return true;
+                }
                 let effective_scope = if scope.is_empty() { "shared" } else { &scope };
                 if let Err(e) = assets::save_distilled_skill(&skill_name, effective_scope, &content)
                 {
@@ -973,10 +1007,13 @@ impl MeshRegistry {
 
     #[cfg(test)]
     pub fn register_test_node(&self, info: RemoteNodeInfo, tx: mpsc::UnboundedSender<MeshFrame>) {
+        let conn_gen = self
+            .next_conn_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.nodes
             .lock()
             .unwrap()
-            .insert(info.node_id.clone(), ConnectedNode { info, tx });
+            .insert(info.node_id.clone(), ConnectedNode { conn_gen, info, tx });
     }
 
     #[cfg(test)]
@@ -1021,21 +1058,23 @@ impl MeshRegistry {
                 return;
             }
             let self_info = reg.self_node_info();
-            let token = peer_token.unwrap_or_default();
+            let mut token = peer_token.unwrap_or_default();
+            let mut active_pair_code = pair_code;
             let mut ep_idx = 0usize;
+            let mut backoff_secs = 2u64;
 
-            for attempt in 0..profile.endpoints.len().max(1) * 2 {
+            loop {
                 let url = profile.endpoints[ep_idx % profile.endpoints.len()].clone();
                 ep_idx = ep_idx.wrapping_add(1);
                 info!(
-                    "outbound peer connect -> {} (proxy={:?}, attempt={})",
-                    url, profile.proxy_url, attempt + 1
+                    "outbound peer connect -> {} (proxy={:?})",
+                    url, profile.proxy_url
                 );
 
                 match dial_ws_with_proxy(&url, profile.proxy_url.as_deref()).await {
                     Ok(ws_stream) => {
                         let (mut ws_write, mut ws_read) = ws_stream.split();
-                        let first = if let Some(ref code) = pair_code {
+                        let first = if let Some(ref code) = active_pair_code {
                             MeshFrame::PairRequest {
                                 code: code.clone(),
                                 node_id: self_info.node_id.clone(),
@@ -1059,56 +1098,58 @@ impl MeshRegistry {
                             }
                         };
 
+                        let mut handshake_peer: Option<RemoteNodeInfo> = None;
+                        let mut handshake_rejected = false;
                         if let Ok(txt) = serde_json::to_string(&first) {
-                            if ws_write.send(WsMessage::Text(txt.into())).await.is_err() {
-                                continue;
-                            }
-                        }
-
-                        let peer_info = match ws_read.next().await {
-                            Some(Ok(WsMessage::Text(ack))) => {
-                                match serde_json::from_str::<MeshFrame>(&ack) {
-                                    Ok(MeshFrame::AuthAck { ok: true, peer_info, .. }) => {
-                                        peer_info
-                                    }
-                                    Ok(MeshFrame::PairAck {
-                                        ok: true,
-                                        issued_token,
-                                        peer_info,
-                                        ..
-                                    }) => {
-                                        if let Some(t) = issued_token {
-                                            let _ = &t;
+                            if ws_write.send(WsMessage::Text(txt.into())).await.is_ok() {
+                                if let Some(Ok(WsMessage::Text(ack))) = ws_read.next().await {
+                                    match serde_json::from_str::<MeshFrame>(&ack) {
+                                        Ok(MeshFrame::AuthAck { ok: true, peer_info, .. }) => {
+                                            handshake_peer = peer_info;
                                         }
-                                        peer_info
-                                    }
-                                    _ => {
-                                        warn!("outbound peer handshake rejected by {url}");
-                                        return;
+                                        Ok(MeshFrame::PairAck {
+                                            ok: true,
+                                            issued_token,
+                                            peer_info,
+                                            ..
+                                        }) => {
+                                            if let Some(t) = issued_token {
+                                                token = t;
+                                                active_pair_code = None;
+                                            }
+                                            handshake_peer = peer_info;
+                                        }
+                                        Ok(MeshFrame::AuthAck { ok: false, .. })
+                                        | Ok(MeshFrame::PairAck { ok: false, .. }) => {
+                                            warn!("outbound peer handshake rejected by {url}");
+                                            handshake_rejected = true;
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
-                            _ => continue,
+                        }
+                        if handshake_rejected {
+                            return;
+                        }
+                        let Some(remote_info) = handshake_peer else {
+                            tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+                            backoff_secs = (backoff_secs * 2).min(20);
+                            continue;
                         };
+                        backoff_secs = 2;
 
-                        let remote_info = peer_info.unwrap_or_else(|| RemoteNodeInfo {
-                            node_id: profile.node_id.clone(),
-                            node_name: profile.node_name.clone(),
-                            os: "remote".into(),
-                            arch: "unknown".into(),
-                            harnesses: vec![],
-                            toolchains: vec![],
-                            default_workdir: None,
-                            connected_at: now_ms(),
-                            online: true,
-                        });
                         let remote_id = remote_info.node_id.clone();
                         let remote_name = remote_info.node_name.clone();
+                        let conn_gen = reg
+                            .next_conn_gen
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
                         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<MeshFrame>();
                         reg.nodes.lock().unwrap().insert(
                             remote_id.clone(),
                             ConnectedNode {
+                                conn_gen,
                                 info: remote_info,
                                 tx: out_tx.clone(),
                             },
@@ -1196,16 +1237,27 @@ impl MeshRegistry {
                         }
 
                         writer.abort();
-                        reg.nodes.lock().unwrap().remove(&remote_id);
-                        reg.remote_skills.lock().unwrap().remove(&remote_id);
-                        reg.remote_mcp_catalogs.lock().unwrap().remove(&remote_id);
-                        notify();
-                        return;
+                        let should_cleanup = {
+                            let mut nodes = reg.nodes.lock().unwrap();
+                            if nodes.get(&remote_id).map(|n| n.conn_gen) == Some(conn_gen) {
+                                nodes.remove(&remote_id);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if should_cleanup {
+                            reg.remote_skills.lock().unwrap().remove(&remote_id);
+                            reg.remote_mcp_catalogs.lock().unwrap().remove(&remote_id);
+                            notify();
+                        }
                     }
                     Err(e) => {
                         warn!("outbound connect to {url} failed: {e:#}");
                     }
                 }
+                tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+                backoff_secs = (backoff_secs * 2).min(20);
             }
         });
     }
@@ -1332,10 +1384,17 @@ impl MeshRegistry {
                     connected_at: now_ms(),
                     online: true,
                 };
-                reg.nodes
-                    .lock()
-                    .unwrap()
-                    .insert(node_id.clone(), ConnectedNode { info, tx: out_tx.clone() });
+                let conn_gen = reg
+                    .next_conn_gen
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                reg.nodes.lock().unwrap().insert(
+                    node_id.clone(),
+                    ConnectedNode {
+                        conn_gen,
+                        info,
+                        tx: out_tx.clone(),
+                    },
+                );
                 // Immediately send our local Skill manifest & exposed MCP catalog to the newly connected peer
                 let local_self = reg.self_node_info();
                 let _ = out_tx.send(MeshFrame::SkillManifest {
@@ -1433,11 +1492,23 @@ impl MeshRegistry {
                 }
 
                 write_task.abort();
-                reg.nodes.lock().unwrap().remove(&node_id);
-                reg.remote_skills.lock().unwrap().remove(&node_id);
-                reg.remote_mcp_catalogs.lock().unwrap().remove(&node_id);
-                info!("peer disconnected: {node_name} ({node_id})");
-                notify();
+                let should_cleanup = {
+                    let mut nodes = reg.nodes.lock().unwrap();
+                    if nodes.get(&node_id).map(|n| n.conn_gen) == Some(conn_gen) {
+                        nodes.remove(&node_id);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_cleanup {
+                    reg.remote_skills.lock().unwrap().remove(&node_id);
+                    reg.remote_mcp_catalogs.lock().unwrap().remove(&node_id);
+                    info!("peer disconnected: {node_name} ({node_id})");
+                    notify();
+                } else {
+                    info!("stale peer connection closed after reconnect: {node_name} ({node_id})");
+                }
             });
         }
     }

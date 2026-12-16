@@ -93,6 +93,9 @@ export default function App() {
   const [scanHelpOpen, setScanHelpOpen] = useState(false);
   const [input, setInput] = useState("");
   const [replyTarget, setReplyTarget] = useState<Message | null>(null);
+  const [anchorWindow, setAnchorWindow] = useState<{ targetId: string; messages: Message[] } | null>(
+    null,
+  );
   const [pastedImage, setPastedImage] = useState<string | null>(null);
   const [pastedPreview, setPastedPreview] = useState<string | null>(null);
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
@@ -233,16 +236,43 @@ export default function App() {
   const [agentWriteMode, setAgentWriteMode] = useState<WriteMode>("direct");
   const [agentModel, setAgentModel] = useState("");
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  function parseMentions(text: string): string[] {
+    const out: string[] = [];
+    for (let i = 0; i < text.length; i++) {
+      if (text[i] !== "@") continue;
+      const prev = i > 0 ? text[i - 1] : "";
+      const prev2 = i > 1 ? text[i - 2] : "";
+      const prevEmailLocal =
+        i > 0 &&
+        (/[a-zA-Z0-9]/.test(prev) || (/[._+-]/.test(prev) && /[a-zA-Z0-9]/.test(prev2)));
+      let j = i + 1;
+      while (j < text.length && /[a-zA-Z0-9_-]/.test(text[j])) j++;
+      const next = j < text.length ? text[j] : "";
+      const next2 = j + 1 < text.length ? text[j + 1] : "";
+      const looksEmailDomain =
+        next === "." &&
+        /[a-zA-Z]/.test(next2) &&
+        i > 0 &&
+        !/\s/.test(prev) &&
+        !/[，。：；（）【(\["':,]/.test(prev);
+      if (!prevEmailLocal && !looksEmailDomain && j > i + 1) {
+        const h = text.slice(i + 1, j).toLowerCase().replace(/[-_]+$/, "");
+        if (h && !out.includes(h)) out.push(h);
+      }
+      i = Math.max(j - 1, i);
+    }
+    return out;
+  }
+
   function hasMention(text: string, handle: string): boolean {
-    const escaped = handle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    return new RegExp(`(^|\\s)@${escaped}(?=\\s|$)`, "i").test(text);
+    return parseMentions(text).includes(handle.toLowerCase());
   }
 
   function toggleMention(handle: string) {
     setInput((prev) => {
       const escaped = handle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const re = new RegExp(`(^|\\s)@${escaped}(?=\\s|$)`, "gi");
-      if (re.test(prev)) {
+      const re = new RegExp(`(^|[^a-zA-Z0-9._+-])@${escaped}(?![a-zA-Z0-9_-])`, "gi");
+      if (hasMention(prev, handle)) {
         return prev
           .replace(re, "$1")
           .replace(/\s{2,}/g, " ")
@@ -281,9 +311,17 @@ export default function App() {
     setActiveRoomId((prev) => prev ?? b.rooms[0]?.id ?? null);
   }, []);
 
+  const snapshotReqSeqRef = useRef(0);
   const loadSnapshot = useCallback(async (roomId: string) => {
-    const snap = await api.getRoomSnapshot(roomId);
-    setSnapshot(snap);
+    const seq = ++snapshotReqSeqRef.current;
+    try {
+      const snap = await api.getRoomSnapshot(roomId);
+      if (activeRoomIdRef.current === roomId && snapshotReqSeqRef.current === seq) {
+        setSnapshot(snap);
+      }
+    } catch {
+      // Room may have been deleted while refresh was in flight.
+    }
   }, []);
 
   const syncAssets = useCallback(async () => {
@@ -327,9 +365,11 @@ export default function App() {
 
   useEffect(() => {
     // Switching workspaces clears transient room-scoped UI state so nothing leaks across rooms.
+    setSnapshot((prev) => (prev?.room.id === activeRoomId ? prev : null));
     setLiveTraces({});
     setLiveStreams({});
     setReplyTarget(null);
+    setAnchorWindow(null);
     setPastedImage(null);
     setErrorBanner(null);
     setConfirmKey(null);
@@ -341,6 +381,7 @@ export default function App() {
   }, [activeRoomId, loadSnapshot]);
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     let refreshTimer: number | null = null;
     const scheduleRefresh = (needMesh: boolean) => {
@@ -367,13 +408,15 @@ export default function App() {
           return;
         }
         if (ev.type === "tool_trace") {
-          setLiveTraces((prev) => {
-            const list = prev[ev.agent_handle] ?? [];
-            return {
-              ...prev,
-              [ev.agent_handle]: [...list.slice(-30), { tool: ev.tool, summary: ev.summary }],
-            };
-          });
+          if (ev.room_id === activeRoomIdRef.current) {
+            setLiveTraces((prev) => {
+              const list = prev[ev.agent_handle] ?? [];
+              return {
+                ...prev,
+                [ev.agent_handle]: [...list.slice(-30), { tool: ev.tool, summary: ev.summary }],
+              };
+            });
+          }
           return;
         }
         if (ev.type === "text_delta") {
@@ -385,7 +428,7 @@ export default function App() {
           }
           return;
         }
-        if (ev.type === "message_added") {
+        if (ev.type === "message_added" && ev.room_id === activeRoomIdRef.current) {
           const sender = ev.message.sender_handle;
           setLiveStreams((prev) => {
             if (!(sender in prev)) return prev;
@@ -393,9 +436,25 @@ export default function App() {
             delete next[sender];
             return next;
           });
+          setLiveTraces((prev) => {
+            if (!(sender in prev)) return prev;
+            const next = { ...prev };
+            delete next[sender];
+            return next;
+          });
         }
-        if (ev.type === "agent_status_changed" && ev.status === "idle") {
+        if (
+          ev.type === "agent_status_changed" &&
+          ev.room_id === activeRoomIdRef.current &&
+          ev.status === "idle"
+        ) {
           setLiveStreams((prev) => {
+            if (!(ev.agent_handle in prev)) return prev;
+            const next = { ...prev };
+            delete next[ev.agent_handle];
+            return next;
+          });
+          setLiveTraces((prev) => {
             if (!(ev.agent_handle in prev)) return prev;
             const next = { ...prev };
             delete next[ev.agent_handle];
@@ -405,9 +464,14 @@ export default function App() {
         scheduleRefresh(false);
       })
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
       });
     return () => {
+      disposed = true;
       if (refreshTimer !== null) window.clearTimeout(refreshTimer);
       if (unlisten) unlisten();
     };
@@ -422,18 +486,54 @@ export default function App() {
     for (const m of messages) map.set(m.id, m);
     return map;
   }, [messages]);
+  const displayedMessages = useMemo(
+    () => (anchorWindow ? anchorWindow.messages.map((m) => messageById.get(m.id) ?? m) : messages),
+    [anchorWindow, messageById, messages],
+  );
+  const displayedMessageById = useMemo(() => {
+    const map = new Map(messageById);
+    for (const m of displayedMessages) map.set(m.id, m);
+    return map;
+  }, [displayedMessages, messageById]);
   const handleQuote = useCallback((m: Message) => {
     setReplyTarget(m);
     requestAnimationFrame(() => textareaRef.current?.focus());
   }, []);
-  const handleJumpToMessage = useCallback((msgId: string) => {
-    const el = document.getElementById(`msg-${msgId}`);
-    if (!el) return;
+  const scrollFlashTarget = useCallback((msgId: string, domPrefix: "msg" | "decision" = "msg") => {
+    const el =
+      document.getElementById(`${domPrefix}-${msgId}`) ??
+      document.getElementById(`msg-${msgId}`);
+    if (!el) return false;
     el.scrollIntoView({ behavior: "smooth", block: "center" });
     el.classList.remove("quote-flash");
     void el.offsetWidth;
     el.classList.add("quote-flash");
+    return true;
   }, []);
+  const handleJumpToMessage = useCallback(
+    async (msgId: string, domPrefix: "msg" | "decision" = "msg") => {
+      if (scrollFlashTarget(msgId, domPrefix)) return;
+      const rid = activeRoomIdRef.current;
+      if (!rid) return;
+      try {
+        const around = await api.listMessagesAround(rid, msgId, 30, 30);
+        if (activeRoomIdRef.current !== rid || around.length === 0) {
+          setErrorBanner("未找到目标历史消息（可能已被清理）");
+          return;
+        }
+        isNearBottomRef.current = false;
+        setAnchorWindow({ targetId: msgId, messages: around });
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            scrollFlashTarget(msgId, domPrefix);
+          });
+        });
+      } catch (e) {
+        setErrorBanner(String(e));
+      }
+    },
+    [scrollFlashTarget],
+  );
   const mcpStates = snapshot?.mcp_states ?? {};
   const leadAgent = useMemo(
     () => agents.find((a) => a.id === room?.lead_agent_id) ?? agents[0] ?? null,
@@ -448,13 +548,20 @@ export default function App() {
   // Determine the effective message recipient (mirrors backend hub.rs routing)
   const effectiveTarget = useMemo(() => {
     if (!room || agents.length === 0) return null;
-    if (hasMention(input, "all")) {
+    const parsed = parseMentions(input);
+    if (parsed.includes("all")) {
       return { label: "@all", mode: "explicit" as const };
     }
-    const explicit = agents.filter((a) => hasMention(input, a.handle));
-    if (explicit.length > 0) {
+    if (parsed.length > 0) {
+      const explicit = agents.filter((a) => parsed.includes(a.handle.toLowerCase()));
+      if (explicit.length > 0) {
+        return {
+          label: explicit.map((a) => `@${a.handle}`).join(" "),
+          mode: "explicit" as const,
+        };
+      }
       return {
-        label: explicit.map((a) => `@${a.handle}`).join(" "),
+        label: "无匹配成员（仅记录消息）",
         mode: "explicit" as const,
       };
     }
@@ -488,12 +595,12 @@ export default function App() {
   // Smart auto-scroll: follow new messages/streams ONLY while user is near the bottom.
   // Never yank the scroll position away while the user is reading earlier messages!
   useEffect(() => {
-    if (!isNearBottomRef.current) return;
+    if (anchorWindow || !isNearBottomRef.current) return;
     const id = requestAnimationFrame(() => {
       endRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
     });
     return () => cancelAnimationFrame(id);
-  }, [messages.length, activeStreamsFingerprint]);
+  }, [activeRoomId, anchorWindow, messages.length, activeStreamsFingerprint]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -502,15 +609,38 @@ export default function App() {
     el.style.height = `${Math.min(el.scrollHeight, 132)}px`;
   }, [input]);
 
-  const handleApprovePlan = useCallback((roomId: string, msgId: string) => {
-    api.approvePlan(roomId, msgId);
-  }, []);
+  const handleApprovePlan = useCallback(
+    async (roomId: string, msgId: string) => {
+      try {
+        await api.approvePlan(roomId, msgId);
+        if (anchorWindow) {
+          const refreshed = await api.listMessagesAround(roomId, anchorWindow.targetId, 30, 30);
+          if (refreshed.length > 0 && activeRoomIdRef.current === roomId) {
+            setAnchorWindow((prev) => (prev ? { ...prev, messages: refreshed } : null));
+          }
+        }
+      } catch (e) {
+        setErrorBanner(String(e));
+      }
+    },
+    [anchorWindow],
+  );
 
   const handleResolveDecision = useCallback(
-    (roomId: string, msgId: string, choiceId: string) => {
-      api.resolveDecision(roomId, msgId, choiceId, null);
+    async (roomId: string, msgId: string, choiceId: string) => {
+      try {
+        await api.resolveDecision(roomId, msgId, choiceId, null);
+        if (anchorWindow) {
+          const refreshed = await api.listMessagesAround(roomId, anchorWindow.targetId, 30, 30);
+          if (refreshed.length > 0 && activeRoomIdRef.current === roomId) {
+            setAnchorWindow((prev) => (prev ? { ...prev, messages: refreshed } : null));
+          }
+        }
+      } catch (e) {
+        setErrorBanner(String(e));
+      }
     },
-    [],
+    [anchorWindow],
   );
 
   const handleRefreshRoom = useCallback(() => {
@@ -518,13 +648,17 @@ export default function App() {
   }, [activeRoomId, loadSnapshot]);
 
   const handleSendInlineComment = useCallback(
-    (handle: string, file: string, line: number, note: string) => {
+    async (handle: string, file: string, line: number, note: string) => {
       if (activeRoomId) {
-        api.postMessage(
-          activeRoomId,
-          `@${handle} 请修改 ${file} 第 ${line} 行：${note}`,
-          null,
-        );
+        try {
+          await api.postMessage(
+            activeRoomId,
+            `@${handle} 请修改 ${file} 第 ${line} 行：${note}`,
+            null,
+          );
+        } catch (e) {
+          setErrorBanner(String(e));
+        }
       }
     },
     [activeRoomId],
@@ -566,7 +700,18 @@ export default function App() {
 
   async function handleAddAgent() {
     if (!room || !agentHandle.trim()) return;
-    const handle = agentHandle.trim().toLowerCase().replace(/^@/, "");
+    const handle = agentHandle.trim().toLowerCase().replace(/^@+/, "");
+    if (
+      !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(handle) ||
+      handle === "human" ||
+      handle === "system" ||
+      handle === "all"
+    ) {
+      setErrorBanner(
+        "成员代号（handle）格式无效：仅支持 1-32 位小写字母、数字、下划线或连字符，且不能为 human/system/all",
+      );
+      return;
+    }
     const adapterType =
       agentPreset === "hermes"
         ? "cli_hermes"
@@ -595,11 +740,16 @@ export default function App() {
       capabilities: {},
       status: "idle",
     };
-    await api.addAgent(agent);
-    setAddAgentOpen(false);
-    setAgentHandle("");
-    setAgentModel("");
-    await loadSnapshot(room.id);
+    try {
+      await api.addAgent(agent);
+      setAddAgentOpen(false);
+      setAgentHandle("");
+      setAgentModel("");
+      setAgentNodeId("");
+      await loadSnapshot(room.id);
+    } catch (e) {
+      setErrorBanner(String(e));
+    }
   }
 
   async function handleCreateRoom() {
@@ -644,6 +794,7 @@ export default function App() {
     setInput("");
     setPastedImage(null);
     setReplyTarget(null);
+    setAnchorWindow(null);
     setErrorBanner(null);
     isNearBottomRef.current = true;
     setShowScrollBottom(false);
@@ -665,10 +816,15 @@ export default function App() {
       if (item.type.startsWith("image/")) {
         const file = item.getAsFile();
         if (!file) continue;
-        const buf = new Uint8Array(await file.arrayBuffer());
-        const saved = await api.savePastedImage(Array.from(buf));
-        setPastedImage(saved);
+        // Must call preventDefault synchronously before awaiting, otherwise text/HTML pastes too.
         e.preventDefault();
+        try {
+          const buf = new Uint8Array(await file.arrayBuffer());
+          const saved = await api.savePastedImage(Array.from(buf));
+          setPastedImage(saved);
+        } catch (err) {
+          setErrorBanner(String(err));
+        }
         break;
       }
     }
@@ -713,9 +869,7 @@ export default function App() {
             <button
               onClick={() => {
                 const first = pendingDecisions[0];
-                document
-                  .getElementById(`decision-${first.id}`)
-                  ?.scrollIntoView({ behavior: "smooth", block: "center" });
+                void handleJumpToMessage(first.id, "decision");
               }}
               className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[#eab308]/15 text-[#eab308] border border-[#eab308]/35 font-medium"
             >
@@ -1545,12 +1699,30 @@ export default function App() {
                 </div>
               ) : (
                 <>
-                  {messages.map((m) => (
+                  {anchorWindow && (
+                    <div className="sticky top-0 z-10 flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg border border-[var(--primary)]/40 bg-[var(--card)]/95 backdrop-blur text-[11px] shadow-sm">
+                      <span className="text-[var(--muted)]">
+                        正在查看历史定位片段（共 {displayedMessages.length} 条）
+                      </span>
+                      <button
+                        onClick={() => {
+                          setAnchorWindow(null);
+                          requestAnimationFrame(() => scrollToBottom("auto"));
+                        }}
+                        className="px-2 py-0.5 rounded bg-[var(--primary)] text-white font-medium"
+                      >
+                        回到最新消息
+                      </button>
+                    </div>
+                  )}
+                  {displayedMessages.map((m) => (
                     <div key={m.id} id={`msg-${m.id}`}>
                       <MessageItem
                         message={m}
                         roomId={room.id}
-                        quotedMessage={m.reply_to_id ? (messageById.get(m.reply_to_id) ?? null) : null}
+                        quotedMessage={
+                          m.reply_to_id ? (displayedMessageById.get(m.reply_to_id) ?? null) : null
+                        }
                         onApprovePlan={handleApprovePlan}
                         onResolveDecision={handleResolveDecision}
                         onCopyWakeup={copyIdeWakeupPrompt}

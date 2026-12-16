@@ -27,9 +27,11 @@ impl Default for HttpOpenAiRunner {
 
 impl HttpOpenAiRunner {
     pub fn new() -> Self {
-        Self {
-            client: reqwest::Client::new(),
-        }
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { client }
     }
 }
 
@@ -158,38 +160,40 @@ impl AgentRunner for HttpOpenAiRunner {
                 label: "正在等待模型响应".to_string(),
             });
 
-            let resp = loop {
-                tokio::select! {
-                    _ = cancel.changed() => {
-                        if *cancel.borrow() {
-                            let _ = tx.send(AgentEvent::Error {
-                                message: "任务已被用户中止".to_string(),
-                            });
-                            return Ok(());
-                        }
+            let deadline =
+                tokio::time::sleep(std::time::Duration::from_secs(req.run_budget_secs.max(1)));
+            tokio::pin!(deadline);
+
+            let fut = async {
+                let resp = request.await.map_err(|e| format!("请求 {model} 失败: {e}"))?;
+                let status = resp.status();
+                let body: Value = resp
+                    .json()
+                    .await
+                    .map_err(|e| format!("解析响应失败 (HTTP {status}): {e}"))?;
+                Ok::<(reqwest::StatusCode, Value), String>((status, body))
+            };
+            tokio::pin!(fut);
+
+            let (status, body) = tokio::select! {
+                _ = &mut deadline => {
+                    let _ = tx.send(AgentEvent::Error {
+                        message: format!("任务超过预算时长 ({}s)，已自动熔断", req.run_budget_secs),
+                    });
+                    return Ok(());
+                }
+                _ = crate::runner::wait_for_cancel(&mut cancel) => {
+                    let _ = tx.send(AgentEvent::Error {
+                        message: "任务已被用户中止".to_string(),
+                    });
+                    return Ok(());
+                }
+                res = &mut fut => match res {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        let _ = tx.send(AgentEvent::Error { message: msg });
+                        return Ok(());
                     }
-                    r = &mut request => break r,
-                }
-            };
-
-            let resp = match resp {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = tx.send(AgentEvent::Error {
-                        message: format!("请求 {model} 失败: {e}"),
-                    });
-                    return Ok(());
-                }
-            };
-
-            let status = resp.status();
-            let body: Value = match resp.json().await {
-                Ok(b) => b,
-                Err(e) => {
-                    let _ = tx.send(AgentEvent::Error {
-                        message: format!("解析响应失败 (HTTP {status}): {e}"),
-                    });
-                    return Ok(());
                 }
             };
 
@@ -237,15 +241,23 @@ impl AgentRunner for HttpOpenAiRunner {
                 });
             }
 
+            // Avoid duplicate double-posting: emit EITHER a DecisionCard OR a normal FinalReply.
             if let Some((reason, options)) = extract_escalation(&reply) {
-                let _ = tx.send(AgentEvent::DecisionRequested { reason, options });
+                let _ = tx.send(AgentEvent::DecisionRequested {
+                    reason: if reply.len() > reason.len() {
+                        reply.clone()
+                    } else {
+                        reason
+                    },
+                    options,
+                });
+            } else {
+                let mentions = parse_mentions(&reply);
+                let _ = tx.send(AgentEvent::FinalReply {
+                    summary: reply,
+                    mentions,
+                });
             }
-
-            let mentions = parse_mentions(&reply);
-            let _ = tx.send(AgentEvent::FinalReply {
-                summary: reply,
-                mentions,
-            });
             let _ = tx.send(AgentEvent::StatusChanged {
                 status: AgentStatus::Idle,
                 label: "空闲".to_string(),

@@ -408,20 +408,34 @@ pub struct UsageSummary {
 }
 
 /// Extract `@handle` mentions from free text. Handles are `[a-z0-9_-]+`.
+/// Rejects email addresses (`foo.bar@gmail.com`, `a_b@example.com`, `张@example.com`).
 pub fn parse_mentions(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
     while i < chars.len() {
         if chars[i] == '@' {
-            let prev_ok = i == 0 || !chars[i - 1].is_ascii_alphanumeric();
+            let prev_is_email_local = i > 0
+                && (chars[i - 1].is_ascii_alphanumeric()
+                    || (i >= 2
+                        && matches!(chars[i - 1], '.' | '_' | '+' | '-')
+                        && chars[i - 2].is_ascii_alphanumeric()));
             let mut j = i + 1;
             while j < chars.len()
                 && (chars[j].is_ascii_alphanumeric() || chars[j] == '-' || chars[j] == '_')
             {
                 j += 1;
             }
-            if prev_ok && j > i + 1 {
+            let looks_like_email_domain = j + 1 < chars.len()
+                && chars[j] == '.'
+                && chars[j + 1].is_ascii_alphabetic()
+                && i > 0
+                && !chars[i - 1].is_whitespace()
+                && !matches!(
+                    chars[i - 1],
+                    '，' | '。' | '：' | '；' | '（' | '【' | '(' | '[' | '"' | '\'' | ':' | ','
+                );
+            if !prev_is_email_local && !looks_like_email_domain && j > i + 1 {
                 let h: String = chars[i + 1..j].iter().collect::<String>().to_ascii_lowercase();
                 let h = h.trim_end_matches(['-', '_']).to_string();
                 if !h.is_empty() && !out.contains(&h) {
@@ -451,5 +465,13 @@ mod tests {
     #[test]
     fn mentions_dedup_and_trailing_punct() {
         assert_eq!(parse_mentions("@Human, @human- ok"), vec!["human".to_string()]);
+    }
+
+    #[test]
+    fn mentions_ignore_dotted_and_unicode_emails() {
+        assert_eq!(
+            parse_mentions("联系 foo.bar@gmail.com 或 a_b+1@example.io 或 张@example.com，请@agy帮忙"),
+            vec!["agy".to_string()]
+        );
     }
 }

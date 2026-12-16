@@ -201,11 +201,11 @@ impl UnixProcessGroupGuard {
         Self { pgid: pgid as i32 }
     }
 
-    /// SIGTERM the whole process group.
+    /// SIGTERM then SIGKILL the whole process group.
     pub fn terminate(&self) {
-        let _ = std::process::Command::new("kill")
-            .args(["-TERM", &format!("-{}", self.pgid)])
-            .status();
+        if self.pgid > 0 {
+            terminate_child_tree(self.pgid as u32);
+        }
     }
 }
 
@@ -213,5 +213,21 @@ impl UnixProcessGroupGuard {
 impl Drop for UnixProcessGroupGuard {
     fn drop(&mut self) {
         self.terminate();
+    }
+}
+
+/// Wait until cancellation is triggered (`true` sent) or the watch sender is dropped.
+/// Treating a dropped `watch::Sender` as immediate cancellation avoids 100% CPU busy-loops
+/// if a runner handle is replaced or dropped before sending `true`.
+pub async fn wait_for_cancel(cancel: &mut tokio::sync::watch::Receiver<bool>) {
+    if *cancel.borrow() {
+        return;
+    }
+    loop {
+        match cancel.changed().await {
+            Ok(()) if *cancel.borrow() => return,
+            Ok(()) => continue,
+            Err(_) => return,
+        }
     }
 }

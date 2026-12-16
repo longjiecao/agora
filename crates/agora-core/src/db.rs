@@ -215,7 +215,7 @@ impl Db {
             "CREATE TABLE IF NOT EXISTS rooms (
                 id                TEXT PRIMARY KEY,
                 name              TEXT NOT NULL,
-                repo_path         TEXT NOT NULL UNIQUE,
+                repo_path         TEXT NOT NULL,
                 base_branch       TEXT NOT NULL DEFAULT 'main',
                 collab_mode       TEXT NOT NULL DEFAULT 'lead',
                 lead_agent_id     TEXT,
@@ -326,21 +326,92 @@ impl Db {
             );",
         )?;
 
-        // v0.3 migration: add `local_only` to pre-existing databases. The column
-        // already exists in freshly-created databases, so the duplicate-column
-        // error is expected and safely ignored.
-        let _ = conn.execute(
+        Self::ensure_column(
+            &conn,
+            "rooms",
+            "local_only",
             "ALTER TABLE rooms ADD COLUMN local_only INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        Self::ensure_column(
+            &conn,
+            "agents",
+            "sort_order",
             "ALTER TABLE agents ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        Self::ensure_column(
+            &conn,
+            "agents",
+            "last_seen_seq",
             "ALTER TABLE agents ADD COLUMN last_seen_seq INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
+        )?;
+
+        let rooms_ddl: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'rooms'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if rooms_ddl
+            .as_deref()
+            .map(|s| s.to_ascii_uppercase().contains("UNIQUE"))
+            .unwrap_or(false)
+        {
+            conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+            let migrate_res = conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                 CREATE TABLE rooms_new (
+                     id                 TEXT PRIMARY KEY,
+                     name               TEXT NOT NULL,
+                     repo_path          TEXT NOT NULL,
+                     base_branch        TEXT NOT NULL DEFAULT 'main',
+                     collab_mode        TEXT NOT NULL DEFAULT 'lead',
+                     lead_agent_id      TEXT,
+                     max_auto_hops      INTEGER NOT NULL DEFAULT 0,
+                     anti_sycophancy    INTEGER NOT NULL DEFAULT 1,
+                     rolling_summary    TEXT NOT NULL DEFAULT '',
+                     worktree_env_files TEXT NOT NULL DEFAULT '[]',
+                     local_only         INTEGER NOT NULL DEFAULT 0,
+                     status             TEXT NOT NULL DEFAULT 'idle',
+                     created_at         INTEGER NOT NULL
+                 );
+                 INSERT INTO rooms_new (
+                     id, name, repo_path, base_branch, collab_mode, lead_agent_id,
+                     max_auto_hops, anti_sycophancy, rolling_summary,
+                     worktree_env_files, local_only, status, created_at
+                 )
+                 SELECT
+                     id, name, repo_path, base_branch, collab_mode, lead_agent_id,
+                     max_auto_hops, anti_sycophancy, rolling_summary,
+                     worktree_env_files, local_only, status, created_at
+                 FROM rooms;
+                 DROP TABLE rooms;
+                 ALTER TABLE rooms_new RENAME TO rooms;
+                 COMMIT;",
+            );
+            if migrate_res.is_err() {
+                let _ = conn.execute_batch("ROLLBACK;");
+            }
+            conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+            migrate_res?;
+        }
+
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_rooms_repo_path_unique
+             ON rooms(repo_path) WHERE repo_path != '';",
+        )?;
+        Ok(())
+    }
+
+    fn ensure_column(conn: &Connection, table: &str, column: &str, alter_sql: &str) -> Result<()> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let exists = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .any(|name| name == column);
+        if !exists {
+            conn.execute(alter_sql, [])?;
+        }
         Ok(())
     }
 
@@ -487,17 +558,19 @@ impl Db {
     }
 
     pub fn clear_room_messages(&self, room_id: &str) -> Result<()> {
-        let conn = self.conn()?;
-        conn.execute("DELETE FROM messages WHERE room_id = ?1", params![room_id])?;
-        conn.execute("DELETE FROM turn_chains WHERE room_id = ?1", params![room_id])?;
-        conn.execute(
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM messages WHERE room_id = ?1", params![room_id])?;
+        tx.execute("DELETE FROM turn_chains WHERE room_id = ?1", params![room_id])?;
+        tx.execute(
             "UPDATE rooms SET rolling_summary = '', status = 'idle' WHERE id = ?1",
             params![room_id],
         )?;
-        conn.execute(
+        tx.execute(
             "UPDATE agents SET external_session_id = NULL, status = 'idle', last_seen_seq = 0 WHERE room_id = ?1",
             params![room_id],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -552,24 +625,62 @@ impl Db {
             Some("medium"),
         );
 
-        self.upsert_agent(&agy)?;
-        self.upsert_agent(&arch)?;
-        self.upsert_agent(&coder)?;
-
-        {
-            let conn = self.conn()?;
-            let lead_id: String = conn.query_row(
-                "SELECT id FROM agents WHERE room_id = ?1 AND handle = 'agy'",
-                params![room_id],
-                |row| row.get(0),
-            )?;
-            conn.execute(
-                "UPDATE rooms SET lead_agent_id = ?2 WHERE id = ?1",
-                params![room_id, lead_id],
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        for agent in [&agy, &arch, &coder] {
+            tx.execute(
+                "INSERT INTO agents (id, room_id, handle, display_name, adapter_type, model,
+                                     reasoning, write_mode, system_prompt, external_session_id,
+                                     adapter_config_json, capabilities_json, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(room_id, handle) DO UPDATE SET
+                     display_name = excluded.display_name,
+                     adapter_type = excluded.adapter_type,
+                     model = excluded.model,
+                     reasoning = excluded.reasoning,
+                     write_mode = excluded.write_mode,
+                     system_prompt = excluded.system_prompt,
+                     adapter_config_json = excluded.adapter_config_json,
+                     capabilities_json = excluded.capabilities_json",
+                params![
+                    agent.id,
+                    agent.room_id,
+                    agent.handle,
+                    agent.display_name,
+                    agent.adapter_type,
+                    agent.model.as_deref(),
+                    agent.reasoning.as_deref(),
+                    agent.write_mode.as_str(),
+                    agent.system_prompt,
+                    agent.external_session_id.as_deref(),
+                    to_json(&agent.adapter_config)?,
+                    to_json(&agent.capabilities)?,
+                    agent.status.as_str(),
+                ],
             )?;
         }
 
-        Ok(vec![agy, arch, coder])
+        let lead_id: String = tx.query_row(
+            "SELECT id FROM agents WHERE room_id = ?1 AND handle = 'agy'",
+            params![room_id],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "UPDATE rooms SET lead_agent_id = ?2 WHERE id = ?1",
+            params![room_id, lead_id],
+        )?;
+        let mut out = Vec::with_capacity(3);
+        for handle in ["agy", "hermes-arch", "hermes-coder"] {
+            let row = tx.query_row(
+                &format!("SELECT {AGENT_COLS} FROM agents WHERE room_id = ?1 AND handle = ?2"),
+                params![room_id, handle],
+                agent_from_row,
+            )?;
+            out.push(row);
+        }
+        tx.commit()?;
+
+        Ok(out)
     }
 }
 
@@ -628,13 +739,15 @@ impl Db {
     }
 
     pub fn reorder_agents(&self, room_id: &str, agent_ids: &[String]) -> Result<()> {
-        let conn = self.conn()?;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
         for (idx, aid) in agent_ids.iter().enumerate() {
-            conn.execute(
+            tx.execute(
                 "UPDATE agents SET sort_order = ?1 WHERE id = ?2 AND room_id = ?3",
                 params![idx as i64, aid, room_id],
             )?;
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -890,6 +1003,18 @@ impl Db {
         Ok(())
     }
 
+    pub fn get_message_by_id(&self, msg_id: &str) -> Result<Option<Message>> {
+        let conn = self.conn()?;
+        let row = conn
+            .query_row(
+                &format!("SELECT {MESSAGE_COLS} FROM messages WHERE id = ?1"),
+                params![msg_id],
+                message_from_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
     /// Return the most recent `limit` messages in chronological (ascending)
     /// order, optionally only those created after `since_created_at`.
     pub fn list_messages(
@@ -950,7 +1075,8 @@ impl Db {
     }
 
     /// Strictly ordered unread delta messages (`rowid > after_seq`), filtering out
-    /// transient UI `status_capsule` noise. Returns `(rowid, Message)` in ascending order.
+    /// transient UI `status_capsule` noise. When more than `limit` unread exist,
+    /// returns the latest `limit` messages in chronological (ascending) order.
     pub fn list_messages_after_seq(
         &self,
         room_id: &str,
@@ -961,13 +1087,14 @@ impl Db {
         let mut stmt = conn.prepare(&format!(
             "SELECT rowid AS _seq, {MESSAGE_COLS} FROM messages
              WHERE room_id = ?1 AND rowid > ?2 AND msg_type != 'status_capsule'
-             ORDER BY rowid ASC LIMIT ?3"
+             ORDER BY rowid DESC LIMIT ?3"
         ))?;
-        let rows = stmt
+        let mut rows = stmt
             .query_map(params![room_id, after_seq, limit], |row| {
                 Ok((row.get::<_, i64>("_seq")?, message_from_row(row)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.reverse();
         Ok(rows)
     }
 
@@ -1163,15 +1290,17 @@ impl Db {
     /// Reconcile state left behind by an interrupted run. Returns
     /// `(rooms_recovered, agents_recovered)`.
     pub fn recover_interrupted_on_startup(&self) -> Result<(usize, usize)> {
-        let conn = self.conn()?;
-        let rooms = conn.execute(
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let rooms = tx.execute(
             "UPDATE rooms SET status = 'interrupted' WHERE status = 'running'",
             params![],
         )?;
-        let agents = conn.execute(
+        let agents = tx.execute(
             "UPDATE agents SET status = 'idle' WHERE status IN ('thinking', 'working')",
             params![],
         )?;
+        tx.commit()?;
         Ok((rooms, agents))
     }
 }
@@ -1630,5 +1759,84 @@ mod tests {
         // Delete removes the row.
         db.delete_remote_node_profile("node-a").unwrap();
         assert!(db.list_remote_node_profiles().unwrap().is_empty());
+    }
+
+    #[test]
+    fn multiple_free_discussion_rooms_and_legacy_migration() {
+        // 1. Fresh DB allows multiple free-discussion rooms (repo_path == "")
+        //    while still preventing duplicate non-empty repo paths.
+        let db = Db::open_in_memory().unwrap();
+        let mut free1 = test_room();
+        free1.id = "room-free-1".to_string();
+        free1.repo_path = String::new();
+        let mut free2 = test_room();
+        free2.id = "room-free-2".to_string();
+        free2.repo_path = String::new();
+        db.create_room(&free1).unwrap();
+        db.create_room(&free2).unwrap();
+
+        let mut git1 = test_room();
+        git1.id = "room-git-1".to_string();
+        git1.repo_path = "D:/repo-one".to_string();
+        let mut git2 = test_room();
+        git2.id = "room-git-2".to_string();
+        git2.repo_path = "D:/repo-one".to_string();
+        db.create_room(&git1).unwrap();
+        assert!(db.create_room(&git2).is_err());
+
+        // 2. Existing legacy DB with table-level `repo_path TEXT NOT NULL UNIQUE`
+        //    migrates cleanly preserving rooms + agents and unlocks free rooms.
+        let tmp_dir = std::env::temp_dir().join(format!("agora_legacy_db_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("legacy.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE rooms (
+                    id                 TEXT PRIMARY KEY,
+                    name               TEXT NOT NULL,
+                    repo_path          TEXT NOT NULL UNIQUE,
+                    base_branch        TEXT NOT NULL DEFAULT 'main',
+                    collab_mode        TEXT NOT NULL DEFAULT 'lead',
+                    lead_agent_id      TEXT,
+                    max_auto_hops      INTEGER NOT NULL DEFAULT 0,
+                    anti_sycophancy    INTEGER NOT NULL DEFAULT 1,
+                    rolling_summary    TEXT NOT NULL DEFAULT '',
+                    worktree_env_files TEXT NOT NULL DEFAULT '[]',
+                    local_only         INTEGER NOT NULL DEFAULT 0,
+                    status             TEXT NOT NULL DEFAULT 'idle',
+                    created_at         INTEGER NOT NULL
+                );
+                CREATE TABLE agents (
+                    id                   TEXT PRIMARY KEY,
+                    room_id              TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+                    handle               TEXT NOT NULL,
+                    display_name         TEXT NOT NULL,
+                    adapter_type         TEXT NOT NULL,
+                    model                TEXT,
+                    reasoning            TEXT,
+                    write_mode           TEXT NOT NULL DEFAULT 'read_only',
+                    system_prompt        TEXT NOT NULL DEFAULT '',
+                    external_session_id  TEXT,
+                    adapter_config_json  TEXT NOT NULL DEFAULT '{}',
+                    capabilities_json    TEXT NOT NULL DEFAULT '{}',
+                    status               TEXT NOT NULL DEFAULT 'offline',
+                    UNIQUE(room_id, handle)
+                );
+                INSERT INTO rooms (id, name, repo_path, created_at) VALUES ('r-legacy', 'Legacy Free', '', 1);
+                INSERT INTO agents (id, room_id, handle, display_name, adapter_type)
+                VALUES ('a-legacy', 'r-legacy', 'claude', 'Claude', 'cli_generic');",
+            )
+            .unwrap();
+        }
+        let migrated = Db::open(&db_path).unwrap();
+        assert_eq!(migrated.list_agents("r-legacy").unwrap().len(), 1);
+        let mut free3 = test_room();
+        free3.id = "r-free-new".to_string();
+        free3.repo_path = String::new();
+        migrated.create_room(&free3).unwrap();
+        assert_eq!(migrated.list_rooms().unwrap().len(), 2);
+        drop(migrated);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

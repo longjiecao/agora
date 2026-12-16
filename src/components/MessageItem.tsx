@@ -163,8 +163,8 @@ interface MessageItemProps {
   message: Message;
   roomId: string;
   quotedMessage?: Message | null;
-  onApprovePlan: (roomId: string, msgId: string) => void;
-  onResolveDecision: (roomId: string, msgId: string, choiceId: string) => void;
+  onApprovePlan: (roomId: string, msgId: string) => void | Promise<void>;
+  onResolveDecision: (roomId: string, msgId: string, choiceId: string) => void | Promise<void>;
   onCopyWakeup: (handle?: string) => void;
   onQuote: (message: Message) => void;
   onJumpToMessage: (msgId: string) => void;
@@ -183,6 +183,11 @@ export const MessageItem = React.memo(function MessageItem({
   // Local expanded state so clicking "执行日志" re-renders ONLY this single card (< 0.5ms)
   const [traceOpen, setTraceOpen] = useState(false);
   const [msgCopied, setMsgCopied] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    setSubmitting(false);
+  }, [m.id, m.is_resolved]);
 
   const imagePath =
     typeof m.detail?.image_path === "string" && m.detail.image_path.trim()
@@ -233,7 +238,7 @@ export const MessageItem = React.memo(function MessageItem({
   if (m.msg_type === "dispatch_plan" && m.detail) {
     const plan = m.detail as unknown as DispatchPlan;
     return (
-      <div className="flex gap-2.5 items-start">
+      <div id={`decision-${m.id}`} className="flex gap-2.5 items-start">
         <div className="w-6 h-6 rounded-md bg-[var(--primary)]/15 text-[var(--primary)] border border-[var(--primary)]/30 flex items-center justify-center text-[11px] font-semibold shrink-0 mt-0.5">
           {initials(m.sender_handle)}
         </div>
@@ -265,10 +270,19 @@ export const MessageItem = React.memo(function MessageItem({
           {!m.is_resolved && (
             <div className="flex gap-2 pt-1">
               <button
-                onClick={() => onApprovePlan(roomId, m.id)}
-                className="px-3 py-1.5 rounded-md bg-[var(--primary)] text-white font-medium hover:opacity-90 transition"
+                disabled={submitting}
+                onClick={async () => {
+                  if (submitting) return;
+                  setSubmitting(true);
+                  try {
+                    await onApprovePlan(roomId, m.id);
+                  } finally {
+                    setSubmitting(false);
+                  }
+                }}
+                className="px-3 py-1.5 rounded-md bg-[var(--primary)] text-white font-medium hover:opacity-90 disabled:opacity-50 transition"
               >
-                批准并并发执行
+                {submitting ? "提交中..." : "批准并并发执行"}
               </button>
             </div>
           )}
@@ -297,8 +311,17 @@ export const MessageItem = React.memo(function MessageItem({
               {options.map((opt) => (
                 <button
                   key={opt.id}
-                  onClick={() => onResolveDecision(roomId, m.id, opt.id)}
-                  className={`px-2.5 py-1.5 rounded-md font-medium transition ${
+                  disabled={submitting}
+                  onClick={async () => {
+                    if (submitting) return;
+                    setSubmitting(true);
+                    try {
+                      await onResolveDecision(roomId, m.id, opt.id);
+                    } finally {
+                      setSubmitting(false);
+                    }
+                  }}
+                  className={`px-2.5 py-1.5 rounded-md font-medium disabled:opacity-50 transition ${
                     opt.recommended
                       ? "bg-[var(--primary)] text-white hover:opacity-90"
                       : "border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30"

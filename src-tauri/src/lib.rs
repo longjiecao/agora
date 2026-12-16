@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::{Emitter, State};
+use tauri::{Emitter, Manager, State};
 use tracing::info;
 
 struct AppState {
@@ -160,6 +160,27 @@ fn cmd_get_room_snapshot(
     })
 }
 
+#[tauri::command]
+fn cmd_list_messages_around(
+    state: State<'_, AppState>,
+    room_id: String,
+    target_msg_id: String,
+    before: Option<usize>,
+    after: Option<usize>,
+) -> Result<Vec<agora_core::models::Message>, String> {
+    let rows = state
+        .hub
+        .db
+        .list_messages_around_id(
+            &room_id,
+            &target_msg_id,
+            before.unwrap_or(30),
+            after.unwrap_or(30),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(rows.into_iter().map(|(_, m)| m).collect())
+}
+
 #[derive(Debug, Deserialize)]
 struct UpdateRoomSettingsArgs {
     room_id: String,
@@ -199,22 +220,53 @@ fn cmd_update_room_settings(
 }
 
 #[tauri::command]
-fn cmd_add_agent(state: State<'_, AppState>, agent: Agent) -> Result<Agent, String> {
+fn cmd_add_agent(state: State<'_, AppState>, mut agent: Agent) -> Result<Agent, String> {
+    let normalized = agent
+        .handle
+        .trim()
+        .trim_start_matches('@')
+        .to_ascii_lowercase();
+    let valid_chars = !normalized.is_empty()
+        && normalized.len() <= 32
+        && normalized
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && normalized
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphanumeric())
+            .unwrap_or(false);
+    if !valid_chars || matches!(normalized.as_str(), "human" | "system" | "all") {
+        return Err(
+            "成员 handle 无效：仅支持 1-32 位小写字母、数字、下划线或连字符（不能为 human/system/all）"
+                .to_string(),
+        );
+    }
+    agent.handle = normalized.clone();
+    if agent.display_name.trim().is_empty() || agent.display_name.trim() == "@" {
+        agent.display_name = normalized;
+    }
     let is_remote = agent
         .adapter_config
         .get("node_id")
         .and_then(|v| v.as_str())
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
+    if is_remote {
+        if let Ok(Some(room)) = state.hub.db.get_room(&agent.room_id) {
+            if room.local_only {
+                return Err(
+                    "当前工作区已开启「仅本机合规锁」，禁止添加远端成员；如需跨机协作请先关闭合规锁"
+                        .to_string(),
+                );
+            }
+        }
+    }
     state
         .hub
         .db
         .upsert_agent(&agent)
         .map_err(|e| e.to_string())?;
-    // Adding a remote agent naturally unlocks cross-machine mode for that room
-    if is_remote {
-        let _ = state.hub.db.set_room_local_only(&agent.room_id, false);
-    }
     state.hub.emit(agora_core::hub::HubEvent::RoomUpdated {
         room_id: agent.room_id.clone(),
     });
@@ -309,10 +361,13 @@ async fn cmd_post_message(
     image_path: Option<String>,
     reply_to_id: Option<String>,
 ) -> Result<Message, String> {
-    state
-        .hub
-        .post_human_message_with_reply(&room_id, &text, image_path, reply_to_id)
-        .map_err(|e| e.to_string())
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || {
+        hub.post_human_message_with_reply(&room_id, &text, image_path, reply_to_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -337,9 +392,10 @@ async fn cmd_approve_plan(
     room_id: String,
     msg_id: String,
 ) -> Result<(), String> {
-    state
-        .hub
-        .approve_dispatch_plan(&room_id, &msg_id)
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || hub.approve_dispatch_plan(&room_id, &msg_id))
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
 }
 
@@ -351,10 +407,13 @@ async fn cmd_resolve_decision(
     choice_id: String,
     custom_note: Option<String>,
 ) -> Result<(), String> {
-    state
-        .hub
-        .resolve_decision_card(&room_id, &msg_id, &choice_id, custom_note)
-        .map_err(|e| e.to_string())
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || {
+        hub.resolve_decision_card(&room_id, &msg_id, &choice_id, custom_note)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -364,9 +423,10 @@ async fn cmd_steer_agent(
     agent_handle: String,
     instruction: String,
 ) -> Result<(), String> {
-    state
-        .hub
-        .steer_agent(&room_id, &agent_handle, &instruction)
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || hub.steer_agent(&room_id, &agent_handle, &instruction))
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
 }
 
@@ -531,16 +591,22 @@ async fn cmd_promote_skill_to_shared(
 }
 
 #[tauri::command]
-fn cmd_save_distilled_skill(
+async fn cmd_save_distilled_skill(
     state: State<'_, AppState>,
     name: String,
     scope: String,
     markdown: String,
 ) -> Result<SkillRecord, String> {
-    let rec = assets::save_distilled_skill(&name, &scope, &markdown).map_err(|e| e.to_string())?;
-    state.hub.db.upsert_skill(&rec).map_err(|e| e.to_string())?;
-    state.hub.mesh.broadcast_local_skills(None);
-    Ok(rec)
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || {
+        let rec = assets::save_distilled_skill(&name, &scope, &markdown)?;
+        hub.db.upsert_skill(&rec)?;
+        hub.mesh.broadcast_local_skills(None);
+        Ok::<_, anyhow::Error>(rec)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -698,18 +764,22 @@ fn cmd_list_remote_diffs(
 }
 
 #[tauri::command]
-fn cmd_apply_remote_patch(
+async fn cmd_apply_remote_patch(
     state: State<'_, AppState>,
     room_id: String,
     patch_bundle: String,
 ) -> Result<String, String> {
-    let room = state
-        .hub
-        .db
-        .get_room(&room_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "room not found".to_string())?;
-    apply_remote_patch(&room.repo_path, &patch_bundle).map_err(|e| e.to_string())
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || {
+        let room = hub
+            .db
+            .get_room(&room_id)?
+            .ok_or_else(|| anyhow::anyhow!("room not found"))?;
+        apply_remote_patch(&room.repo_path, &patch_bundle)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -734,46 +804,60 @@ async fn cmd_list_checkpoints(
 }
 
 #[tauri::command]
-fn cmd_rollback_checkpoint(
+async fn cmd_rollback_checkpoint(
     state: State<'_, AppState>,
     room_id: String,
     worktree_id: String,
     ref_name: String,
 ) -> Result<String, String> {
-    let wt = state
-        .hub
-        .db
-        .list_worktrees(&room_id)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|w| w.id == worktree_id)
-        .ok_or_else(|| "worktree not found".to_string())?;
-    let res = worktree::rollback_checkpoint(&wt.worktree_path, &ref_name)
-        .map_err(|e| e.to_string())?;
-    state.hub.emit(HubEvent::WorktreeUpdated { room_id });
-    Ok(res)
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || {
+        let room = hub.db.get_room(&room_id)?;
+        let wt = hub
+            .db
+            .list_worktrees(&room_id)?
+            .into_iter()
+            .find(|w| w.id == worktree_id)
+            .ok_or_else(|| anyhow::anyhow!("worktree not found"))?;
+        let env_files = room
+            .map(|r| r.worktree_env_files)
+            .unwrap_or_default();
+        let res = worktree::rollback_checkpoint_preserving(
+            &wt.worktree_path,
+            &ref_name,
+            &env_files,
+        )?;
+        hub.emit(HubEvent::WorktreeUpdated { room_id });
+        Ok::<_, anyhow::Error>(res)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn cmd_rollback_file(
+async fn cmd_rollback_file(
     state: State<'_, AppState>,
     room_id: String,
     worktree_id: String,
     ref_name: String,
     rel_path: String,
 ) -> Result<String, String> {
-    let wt = state
-        .hub
-        .db
-        .list_worktrees(&room_id)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|w| w.id == worktree_id)
-        .ok_or_else(|| "worktree not found".to_string())?;
-    let res = worktree::rollback_file_from_checkpoint(&wt.worktree_path, &ref_name, &rel_path)
-        .map_err(|e| e.to_string())?;
-    state.hub.emit(HubEvent::WorktreeUpdated { room_id });
-    Ok(res)
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || {
+        let wt = hub
+            .db
+            .list_worktrees(&room_id)?
+            .into_iter()
+            .find(|w| w.id == worktree_id)
+            .ok_or_else(|| anyhow::anyhow!("worktree not found"))?;
+        let res = worktree::rollback_file_from_checkpoint(&wt.worktree_path, &ref_name, &rel_path)?;
+        hub.emit(HubEvent::WorktreeUpdated { room_id });
+        Ok::<_, anyhow::Error>(res)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -784,18 +868,21 @@ async fn cmd_request_auto_rebase(
     base_branch: String,
     conflicted_files: Vec<String>,
 ) -> Result<Message, String> {
-    let files = if conflicted_files.is_empty() {
-        "相关冲突文件".to_string()
-    } else {
-        conflicted_files.join(", ")
-    };
-    let prompt = format!(
-        "@{agent_handle} 合并预检发现与 {base_branch} 存在冲突（{files}）。请在当前 Worktree 中执行 `git rebase {base_branch}`，谨慎解决冲突并跑通测试后汇报。"
-    );
-    state
-        .hub
-        .post_human_message(&room_id, &prompt, None)
-        .map_err(|e| e.to_string())
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || {
+        let files = if conflicted_files.is_empty() {
+            "相关冲突文件".to_string()
+        } else {
+            conflicted_files.join(", ")
+        };
+        let prompt = format!(
+            "@{agent_handle} 合并预检发现与 {base_branch} 存在冲突（{files}）。请在当前 Worktree 中执行 `git rebase {base_branch}`，谨慎解决冲突并跑通测试后汇报。"
+        );
+        hub.post_human_message(&room_id, &prompt, None)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -849,10 +936,13 @@ async fn cmd_compare_remote_skill(
     skill_name: String,
     room_id: Option<String>,
 ) -> Result<SkillCompareResult, String> {
-    let repo_path = room_id
+    let room_opt = room_id
         .as_deref()
-        .and_then(|rid| state.hub.db.get_room(rid).ok().flatten())
-        .map(|r| r.repo_path);
+        .and_then(|rid| state.hub.db.get_room(rid).ok().flatten());
+    if room_opt.as_ref().map(|r| r.local_only).unwrap_or(false) {
+        return Err("当前工作区已开启「仅本机合规锁」，禁止对比并拉取远端 Skill".to_string());
+    }
+    let repo_path = room_opt.map(|r| r.repo_path);
     let local_content =
         assets::read_local_skill_content(&skill_name, repo_path.as_deref()).unwrap_or_default();
     let (remote_content, _) = state
@@ -893,7 +983,15 @@ async fn cmd_pull_remote_skill(
     node_id: String,
     skill_name: String,
     merged_content: Option<String>,
+    room_id: Option<String>,
 ) -> Result<SkillRecord, String> {
+    if let Some(rid) = room_id.as_deref() {
+        if let Ok(Some(room)) = state.hub.db.get_room(rid) {
+            if room.local_only {
+                return Err("当前工作区已开启「仅本机合规锁」，禁止从远端拉取 Skill".to_string());
+            }
+        }
+    }
     let content = match merged_content {
         Some(c) if !c.trim().is_empty() => c,
         _ => {
@@ -921,10 +1019,13 @@ fn cmd_push_local_skill(
     skill_name: String,
     room_id: Option<String>,
 ) -> Result<String, String> {
-    let repo_path = room_id
+    let room_opt = room_id
         .as_deref()
-        .and_then(|rid| state.hub.db.get_room(rid).ok().flatten())
-        .map(|r| r.repo_path);
+        .and_then(|rid| state.hub.db.get_room(rid).ok().flatten());
+    if room_opt.as_ref().map(|r| r.local_only).unwrap_or(false) {
+        return Err("当前工作区已开启「仅本机合规锁」，禁止跨机推送 Skill".to_string());
+    }
+    let repo_path = room_opt.map(|r| r.repo_path);
     let content = assets::read_local_skill_content(&skill_name, repo_path.as_deref())
         .map_err(|e| e.to_string())?;
     if assets::parse_skill_node_scope(&content).is_some() {
@@ -1046,8 +1147,20 @@ async fn cmd_mcp_proxy_call(
     server_id: String,
     tool_name: String,
     arguments: Value,
+    room_id: Option<String>,
 ) -> Result<Value, String> {
-    if target_node_id == "local" || target_node_id == state.hub.mesh.self_node_info().node_id {
+    let is_local =
+        target_node_id == "local" || target_node_id == state.hub.mesh.self_node_info().node_id;
+    if !is_local {
+        if let Some(rid) = room_id.as_deref() {
+            if let Ok(Some(room)) = state.hub.db.get_room(rid) {
+                if room.local_only {
+                    return Err("当前工作区已开启「仅本机合规锁」，禁止跨机调用远端 MCP".to_string());
+                }
+            }
+        }
+    }
+    if is_local {
         state
             .hub
             .mesh
@@ -1090,87 +1203,85 @@ async fn cmd_detect_gui_ides() -> Vec<DetectedGuiIde> {
 }
 
 #[tauri::command]
-fn cmd_inject_gui_ide(
+async fn cmd_inject_gui_ide(
     state: State<'_, AppState>,
     ide_id: String,
     room_id: Option<String>,
 ) -> Result<String, String> {
-    let exe = std::env::current_exe()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| "agora-desktop.exe".to_string());
-    let msg = assets::inject_gui_ide_mcp(&ide_id, &exe).map_err(|e| e.to_string())?;
-    if let Some(rid) = room_id {
-        if state
-            .hub
-            .db
-            .get_agent_by_handle(&rid, &ide_id)
-            .ok()
-            .flatten()
-            .is_none()
-        {
-            let _ = state.hub.db.upsert_agent(&Agent {
-                id: new_id(),
-                room_id: rid.clone(),
-                handle: ide_id.clone(),
-                display_name: ide_id.to_uppercase(),
-                adapter_type: adapter::MCP_CLIENT.into(),
-                model: None,
-                reasoning: None,
-                write_mode: WriteMode::ReadOnly,
-                system_prompt: String::new(),
-                external_session_id: None,
-                adapter_config: serde_json::json!({ "client": ide_id }),
-                capabilities: serde_json::json!({ "kind": "gui", "mcp_client": true }),
-                status: AgentStatus::Idle,
-                last_seen_seq: 0,
-            });
-            state.hub.emit(HubEvent::RoomUpdated { room_id: rid });
-        }
-    }
-    Ok(msg)
-}
-
-#[tauri::command]
-fn cmd_inject_all_gui_ides(
-    state: State<'_, AppState>,
-    room_id: Option<String>,
-) -> Result<Vec<String>, String> {
-    let exe = std::env::current_exe()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| "agora-desktop.exe".to_string());
-    let detected = assets::detect_gui_ides();
-    let names = assets::inject_all_detected_gui_ides(&exe).map_err(|e| e.to_string())?;
-    if let Some(rid) = room_id {
-        for ide in detected.into_iter().filter(|i| i.detected) {
-            if state
-                .hub
-                .db
-                .get_agent_by_handle(&rid, &ide.id)
-                .ok()
-                .flatten()
-                .is_none()
-            {
-                let _ = state.hub.db.upsert_agent(&Agent {
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || {
+        let exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "agora-desktop.exe".to_string());
+        let msg = assets::inject_gui_ide_mcp(&ide_id, &exe)?;
+        if let Some(rid) = room_id {
+            if hub.db.get_agent_by_handle(&rid, &ide_id)?.is_none() {
+                hub.db.upsert_agent(&Agent {
                     id: new_id(),
                     room_id: rid.clone(),
-                    handle: ide.id.clone(),
-                    display_name: ide.display_name.clone(),
+                    handle: ide_id.clone(),
+                    display_name: ide_id.to_uppercase(),
                     adapter_type: adapter::MCP_CLIENT.into(),
                     model: None,
                     reasoning: None,
                     write_mode: WriteMode::ReadOnly,
                     system_prompt: String::new(),
                     external_session_id: None,
-                    adapter_config: serde_json::json!({ "client": ide.id }),
+                    adapter_config: serde_json::json!({ "client": ide_id }),
                     capabilities: serde_json::json!({ "kind": "gui", "mcp_client": true }),
                     status: AgentStatus::Idle,
                     last_seen_seq: 0,
-                });
+                })?;
+                hub.emit(HubEvent::RoomUpdated { room_id: rid });
             }
         }
-        state.hub.emit(HubEvent::RoomUpdated { room_id: rid });
-    }
-    Ok(names)
+        Ok::<_, anyhow::Error>(msg)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_inject_all_gui_ides(
+    state: State<'_, AppState>,
+    room_id: Option<String>,
+) -> Result<Vec<String>, String> {
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || {
+        let exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "agora-desktop.exe".to_string());
+        let detected = assets::detect_gui_ides();
+        let names = assets::inject_all_detected_gui_ides(&exe)?;
+        if let Some(rid) = room_id {
+            for ide in detected.into_iter().filter(|i| i.detected) {
+                if hub.db.get_agent_by_handle(&rid, &ide.id)?.is_none() {
+                    hub.db.upsert_agent(&Agent {
+                        id: new_id(),
+                        room_id: rid.clone(),
+                        handle: ide.id.clone(),
+                        display_name: ide.display_name.clone(),
+                        adapter_type: adapter::MCP_CLIENT.into(),
+                        model: None,
+                        reasoning: None,
+                        write_mode: WriteMode::ReadOnly,
+                        system_prompt: String::new(),
+                        external_session_id: None,
+                        adapter_config: serde_json::json!({ "client": ide.id }),
+                        capabilities: serde_json::json!({ "kind": "gui", "mcp_client": true }),
+                        status: AgentStatus::Idle,
+                        last_seen_seq: 0,
+                    })?;
+                }
+            }
+            hub.emit(HubEvent::RoomUpdated { room_id: rid });
+        }
+        Ok::<_, anyhow::Error>(names)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1314,22 +1425,42 @@ pub fn run() {
                 });
             }
 
-            // 3. Forward HubEvents to the frontend window
+            // 3. Forward HubEvents to the frontend window (survive Lagged bursts!)
             let app_handle = app.handle().clone();
             let mut rx = hub_for_events.events.subscribe();
             tauri::async_runtime::spawn(async move {
-                while let Ok(ev) = rx.recv().await {
-                    let _ = app_handle.emit("agora://event", &ev);
+                loop {
+                    match rx.recv().await {
+                        Ok(ev) => {
+                            let _ = app_handle.emit("agora://event", &ev);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!("UI event forwarder lagged by {skipped} events; requesting resync");
+                            let _ = app_handle.emit("agora://event", &HubEvent::NodesUpdated);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
                 }
             });
 
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed) {
+                let state = window.state::<AppState>();
+                if let Ok(rooms) = state.hub.db.list_rooms() {
+                    for r in rooms {
+                        let _ = state.hub.stop_room(&r.id);
+                    }
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             cmd_bootstrap,
             cmd_create_room,
             cmd_update_room_repo_path,
             cmd_get_room_snapshot,
+            cmd_list_messages_around,
             cmd_update_room_settings,
             cmd_add_agent,
             cmd_remove_agent,
@@ -1413,7 +1544,9 @@ pub fn run_headless() {
                 let h = Arc::clone(&h_ipc);
                 async move { h.handle_mcp_jsonrpc(msg).await }
             });
-            let _ = ipc::serve_named_pipe(pipe, handler).await;
+            if let Err(e) = ipc::serve_named_pipe(pipe, handler).await {
+                tracing::error!("headless IPC server failed: {e:#}");
+            }
         });
 
         let mesh = Arc::clone(&hub.mesh);
@@ -1427,7 +1560,7 @@ pub fn run_headless() {
             "Agora headless peer started (ws://{}; token={})",
             mesh.bind_addr, mesh.token
         );
-        let _ = mesh
+        if let Err(e) = mesh
             .serve(
                 || {},
                 mcp_handler,
@@ -1435,6 +1568,9 @@ pub fn run_headless() {
                     h_disp.handle_incoming_peer_frame(frame, reply_tx);
                 },
             )
-            .await;
+            .await
+        {
+            tracing::error!("headless mesh server failed: {e:#}");
+        }
     });
 }

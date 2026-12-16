@@ -199,7 +199,19 @@ async fn main() {
                 let hub_tx_ref = Arc::clone(&hub_tx_ref);
                 let pending_ref = Arc::clone(&pending_ref);
                 async move {
-                    let tx = hub_tx_ref.lock().unwrap().clone()?;
+                    let msg_id = msg.get("id").cloned();
+                    let make_err = |text: &str| {
+                        msg_id.clone().map(|id| {
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32000, "message": text }
+                            })
+                        })
+                    };
+                    let Some(tx) = hub_tx_ref.lock().unwrap().clone() else {
+                        return make_err("Agora Hub 未连接，请稍后重试");
+                    };
                     let req_id = uuid::Uuid::new_v4().to_string();
                     let (resp_tx, resp_rx) = oneshot::channel();
                     pending_ref.lock().unwrap().insert(req_id.clone(), resp_tx);
@@ -211,13 +223,20 @@ async fn main() {
                         .is_err()
                     {
                         pending_ref.lock().unwrap().remove(&req_id);
-                        return None;
+                        return make_err("发送 MCP 请求到 Agora Hub 失败");
                     }
                     match tokio::time::timeout(std::time::Duration::from_secs(180), resp_rx).await {
-                        Ok(Ok(reply)) => reply,
+                        Ok(Ok(Some(reply))) => Some(reply),
+                        Ok(Ok(None)) => {
+                            if msg_id.is_some() {
+                                make_err("Agora Hub 未返回响应")
+                            } else {
+                                None
+                            }
+                        }
                         _ => {
                             pending_ref.lock().unwrap().remove(&req_id);
-                            None
+                            make_err("等待 Agora Hub 响应超时 (180s)")
                         }
                     }
                 }
@@ -251,13 +270,13 @@ async fn main() {
             harnesses
         );
 
-        match tokio_tungstenite::connect_async(&hub_url).await {
-            Ok((ws_stream, _)) => {
+        match agora_core::mesh::dial_ws_with_proxy(&hub_url, args.proxy.as_deref()).await {
+            Ok(ws_stream) => {
                 backoff_secs = 2;
                 let (mut ws_write, mut ws_read) = ws_stream.split();
 
-                // Handshake: 6-digit pairing code if no token yet, else persistent token
-                let first_frame = if args.token.is_empty() {
+                // Handshake: explicit `--pair-code` takes precedence over cached token; else persistent token
+                let first_frame = if args.pair_code.is_some() || args.token.is_empty() {
                     MeshFrame::PairRequest {
                         code: args.pair_code.clone().unwrap_or_default(),
                         node_id: node_id.clone(),
@@ -281,42 +300,49 @@ async fn main() {
                     }
                 };
 
+                let mut handshake_ok = false;
                 if let Ok(txt) = serde_json::to_string(&first_frame) {
-                    if ws_write.send(WsMessage::Text(txt.into())).await.is_err() {
-                        continue;
-                    }
-                }
-
-                match ws_read.next().await {
-                    Some(Ok(WsMessage::Text(ack_txt))) => {
-                        match serde_json::from_str::<MeshFrame>(&ack_txt) {
-                            Ok(MeshFrame::AuthAck { ok: true, message, .. }) => {
-                                info!("authenticated: {message}");
-                            }
-                            Ok(MeshFrame::PairAck {
-                                ok: true,
-                                issued_token: Some(tok),
-                                message,
-                                ..
-                            }) => {
-                                info!("paired successfully: {message}");
-                                args.token = tok.clone();
-                                args.pair_code = None;
-                                let cache_path = node_token_cache_path();
-                                if let Some(p) = cache_path.parent() {
-                                    let _ = std::fs::create_dir_all(p);
+                    if ws_write.send(WsMessage::Text(txt.into())).await.is_ok() {
+                        match ws_read.next().await {
+                            Some(Ok(WsMessage::Text(ack_txt))) => {
+                                match serde_json::from_str::<MeshFrame>(&ack_txt) {
+                                    Ok(MeshFrame::AuthAck { ok: true, message, .. }) => {
+                                        info!("authenticated: {message}");
+                                        handshake_ok = true;
+                                    }
+                                    Ok(MeshFrame::PairAck {
+                                        ok: true,
+                                        issued_token: Some(tok),
+                                        message,
+                                        ..
+                                    }) => {
+                                        info!("paired successfully: {message}");
+                                        args.token = tok.clone();
+                                        args.pair_code = None;
+                                        let cache_path = node_token_cache_path();
+                                        if let Some(p) = cache_path.parent() {
+                                            let _ = std::fs::create_dir_all(p);
+                                        }
+                                        let _ = std::fs::write(&cache_path, &tok);
+                                        handshake_ok = true;
+                                    }
+                                    Ok(MeshFrame::AuthAck { ok: false, message, .. })
+                                    | Ok(MeshFrame::PairAck { ok: false, message, .. }) => {
+                                        error!("auth/pairing rejected: {message}");
+                                        std::process::exit(1);
+                                    }
+                                    _ => {}
                                 }
-                                let _ = std::fs::write(&cache_path, &tok);
                             }
-                            Ok(MeshFrame::AuthAck { ok: false, message, .. })
-                            | Ok(MeshFrame::PairAck { ok: false, message, .. }) => {
-                                error!("auth/pairing rejected: {message}");
-                                std::process::exit(1);
-                            }
-                            _ => continue,
+                            _ => {}
                         }
                     }
-                    _ => continue,
+                }
+                if !handshake_ok {
+                    warn!("handshake with {hub_url} incomplete; retrying in {backoff_secs}s...");
+                    tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+                    backoff_secs = (backoff_secs * 2).min(20);
+                    continue;
                 }
 
                 let (out_tx, mut out_rx) = mpsc::unbounded_channel::<MeshFrame>();
@@ -408,8 +434,9 @@ async fn main() {
                                             let _ = tx.send(wrapped);
                                         }
                                         if is_final {
-                                            if let Some((branch, diff)) =
-                                                capture_git_diff(&cwd_for_diff)
+                                            let cwd_clone = cwd_for_diff.clone();
+                                            if let Ok(Some((branch, diff))) =
+                                                tokio::task::spawn_blocking(move || capture_git_diff(&cwd_clone)).await
                                             {
                                                 if let Some(tx) =
                                                     hub_tx_live.lock().unwrap().clone()

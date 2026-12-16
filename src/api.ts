@@ -35,6 +35,18 @@ export const api = {
     invoke<Room>("cmd_update_room_repo_path", { roomId, repoPath }),
   getRoomSnapshot: (roomId: string) =>
     invoke<RoomSnapshot>("cmd_get_room_snapshot", { roomId }),
+  listMessagesAround: (
+    roomId: string,
+    targetMsgId: string,
+    before = 30,
+    after = 30,
+  ) =>
+    invoke<Message[]>("cmd_list_messages_around", {
+      roomId,
+      targetMsgId,
+      before,
+      after,
+    }),
   updateRoomSettings: (args: {
     room_id: string;
     collab_mode: CollabMode;
@@ -171,11 +183,13 @@ export const api = {
     nodeId: string,
     skillName: string,
     mergedContent: string | null = null,
+    roomId: string | null = null,
   ) =>
     invoke<SkillRecord>("cmd_pull_remote_skill", {
       nodeId,
       skillName,
       mergedContent,
+      roomId,
     }),
   pushLocalSkill: (
     nodeId: string,
@@ -207,12 +221,14 @@ export const api = {
     serverId: string,
     toolName: string,
     argumentsObj: Record<string, unknown>,
+    roomId: string | null = null,
   ) =>
     invoke<unknown>("cmd_mcp_proxy_call", {
       targetNodeId,
       serverId,
       toolName,
       arguments: argumentsObj,
+      roomId,
     }),
   mcpImportTemplate: (
     template: StatelessMcpTemplate,
