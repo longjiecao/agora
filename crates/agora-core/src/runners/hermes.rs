@@ -292,240 +292,278 @@ impl AgentRunner for HermesCliRunner {
                 .and_then(|v| v.as_str())
                 .unwrap_or("tool");
 
-            let mut cmd = hidden_tokio_command(&bin);
-            cmd.env("PYTHONIOENCODING", "utf-8")
-                .env("PYTHONUTF8", "1")
-                .arg("chat")
-                .arg("--query-file")
-                .arg(&prompt_path)
-                .arg("-Q")
-                .arg("--oneshot")
-                .arg("--format")
-                .arg("stream-json")
-                .arg("--source")
-                .arg(session_source)
-                .arg("--in")
-                .arg(&req.cwd)
-                .arg("--yolo")
-                .arg("--max-turns")
-                .arg(req.max_turns.to_string());
-
-            if req.agent.write_mode == crate::models::WriteMode::Worktree {
-                cmd.arg("--checkpoints");
-            }
-            if let Some(m) = req.agent.model.as_deref().filter(|s| !s.is_empty()) {
-                cmd.arg("-m").arg(m);
-            }
-            if let Some(r) = req.agent.reasoning.as_deref().filter(|s| !s.is_empty()) {
-                cmd.arg("--reasoning").arg(r);
-            }
-            if let Some(img) = req.image_path.as_deref().filter(|s| !s.is_empty()) {
-                cmd.arg("--image").arg(img);
-            }
-            if let Some(sid) = req
+            let mut resume_sid: Option<String> = req
                 .agent
                 .external_session_id
                 .as_deref()
                 .filter(|s| !s.is_empty())
-            {
-                cmd.arg("--resume").arg(sid);
-            }
-
-            cmd.stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
-
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-                cmd.process_group(0);
-            }
-
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = tokio::fs::remove_file(&prompt_path).await;
-                    let _ = tx.send(AgentEvent::Error {
-                        message: format!("无法启动 Hermes ({bin}): {e}"),
-                    });
-                    return Err(e.into());
-                }
-            };
-
-            // Bind child process to Windows Job Object / Unix Process Group so Stop kills entire tree.
-            #[cfg(windows)]
-            let _job_guard = match crate::runner::WindowsJobGuard::new() {
-                Ok(g) => {
-                    if let Some(pid) = child.id() {
-                        let _ = g.assign_pid(pid);
-                    }
-                    Some(g)
-                }
-                Err(_) => None,
-            };
-            #[cfg(unix)]
-            let _pgid_guard = child.id().map(crate::runner::UnixProcessGroupGuard::new);
+                .map(|s| s.to_string());
 
             let _ = tx.send(AgentEvent::StatusChanged {
                 status: AgentStatus::Working,
                 label: "正在执行任务".to_string(),
             });
 
-            let stdout = child.stdout.take().expect("piped stdout");
-            // Drain stderr concurrently so the OS pipe buffer can never fill and deadlock the child.
-            let stderr_task = child.stderr.take().map(|stderr| {
-                tokio::spawn(async move {
-                    let mut err_lines = BufReader::new(stderr).lines();
-                    let mut buf = String::new();
-                    while let Ok(Some(l)) = err_lines.next_line().await {
-                        if buf.len() < 2048 {
-                            buf.push_str(&l);
-                            buf.push('\n');
-                        }
-                    }
-                    buf
-                })
-            });
-            let mut lines = BufReader::new(stdout).lines();
-
             let mut accumulated = String::new();
             let mut final_text: Option<String> = None;
             let mut exact_usage = false;
-            let mut error_counts: HashMap<String, usize> = HashMap::new();
             let mut loop_tripped = false;
+            let mut exit_status: std::io::Result<std::process::ExitStatus> = Err(
+                std::io::Error::new(std::io::ErrorKind::Other, "not started"),
+            );
+            let mut stderr_tail = String::new();
 
-            let deadline = tokio::time::sleep(std::time::Duration::from_secs(
-                req.run_budget_secs.max(1),
-            ));
-            tokio::pin!(deadline);
+            for attempt in 0..2 {
+                let mut cmd = hidden_tokio_command(&bin);
+                cmd.env("PYTHONIOENCODING", "utf-8")
+                    .env("PYTHONUTF8", "1")
+                    .arg("chat")
+                    .arg("--query-file")
+                    .arg(&prompt_path)
+                    .arg("-Q")
+                    .arg("--oneshot")
+                    .arg("--format")
+                    .arg("stream-json")
+                    .arg("--source")
+                    .arg(session_source)
+                    .arg("--in")
+                    .arg(&req.cwd)
+                    .arg("--yolo")
+                    .arg("--max-turns")
+                    .arg(req.max_turns.to_string());
 
-            loop {
-                tokio::select! {
-                    _ = &mut deadline => {
-                        let _ = child.kill().await;
-                        let _ = tx.send(AgentEvent::Error {
-                            message: format!("任务超过预算时长 ({}s)，已自动熔断", req.run_budget_secs),
-                        });
+                if req.agent.write_mode == crate::models::WriteMode::Worktree {
+                    cmd.arg("--checkpoints");
+                }
+                if let Some(m) = req.agent.model.as_deref().filter(|s| !s.is_empty()) {
+                    cmd.arg("-m").arg(m);
+                }
+                if let Some(r) = req.agent.reasoning.as_deref().filter(|s| !s.is_empty()) {
+                    cmd.arg("--reasoning").arg(r);
+                }
+                if let Some(img) = req.image_path.as_deref().filter(|s| !s.is_empty()) {
+                    cmd.arg("--image").arg(img);
+                }
+                if let Some(ref sid) = resume_sid {
+                    cmd.arg("--resume").arg(sid);
+                }
+
+                cmd.stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    cmd.process_group(0);
+                }
+
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => {
                         let _ = tokio::fs::remove_file(&prompt_path).await;
-                        return Ok(());
+                        let _ = tx.send(AgentEvent::Error {
+                            message: format!("无法启动 Hermes ({bin}): {e}"),
+                        });
+                        return Err(e.into());
                     }
-                    _ = cancel.changed() => {
-                        if *cancel.borrow() {
+                };
+
+                // Bind child process to Windows Job Object / Unix Process Group so Stop kills entire tree.
+                #[cfg(windows)]
+                let _job_guard = match crate::runner::WindowsJobGuard::new() {
+                    Ok(g) => {
+                        if let Some(pid) = child.id() {
+                            let _ = g.assign_pid(pid);
+                        }
+                        Some(g)
+                    }
+                    Err(_) => None,
+                };
+                #[cfg(unix)]
+                let _pgid_guard = child.id().map(crate::runner::UnixProcessGroupGuard::new);
+
+                let stdout = child.stdout.take().expect("piped stdout");
+                // Drain stderr concurrently so the OS pipe buffer can never fill and deadlock the child.
+                let stderr_task = child.stderr.take().map(|stderr| {
+                    tokio::spawn(async move {
+                        let mut err_lines = BufReader::new(stderr).lines();
+                        let mut buf = String::new();
+                        while let Ok(Some(l)) = err_lines.next_line().await {
+                            if buf.len() < 2048 {
+                                buf.push_str(&l);
+                                buf.push('\n');
+                            }
+                        }
+                        buf
+                    })
+                });
+                let mut lines = BufReader::new(stdout).lines();
+
+                accumulated.clear();
+                final_text = None;
+                exact_usage = false;
+                let mut error_counts: HashMap<String, usize> = HashMap::new();
+                loop_tripped = false;
+
+                let deadline = tokio::time::sleep(std::time::Duration::from_secs(
+                    req.run_budget_secs.max(1),
+                ));
+                tokio::pin!(deadline);
+
+                loop {
+                    tokio::select! {
+                        _ = &mut deadline => {
                             let _ = child.kill().await;
                             let _ = tx.send(AgentEvent::Error {
-                                message: "任务已被用户中止".to_string(),
+                                message: format!("任务超过预算时长 ({}s)，已自动熔断", req.run_budget_secs),
                             });
                             let _ = tokio::fs::remove_file(&prompt_path).await;
                             return Ok(());
                         }
-                    }
-                    next = lines.next_line() => {
-                        match next {
-                            Ok(Some(line)) => {
-                                match parse_stream_json_line(&line) {
-                                    StreamLine::SessionId(sid) => {
-                                        let _ = tx.send(AgentEvent::SessionId { session_id: sid });
-                                    }
-                                    StreamLine::ToolUse { tool, summary } => {
-                                        let _ = tx.send(AgentEvent::ToolUse { tool, summary });
-                                    }
-                                    StreamLine::ToolError { key, message } => {
-                                        let count = error_counts.entry(key).or_insert(0);
-                                        *count += 1;
-                                        let _ = tx.send(AgentEvent::ToolUse {
-                                            tool: "error".to_string(),
-                                            summary: message.chars().take(120).collect(),
-                                        });
-                                        if *count >= LOOP_BREAKER_THRESHOLD {
-                                            loop_tripped = true;
-                                            let _ = child.kill().await;
-                                            let _ = tx.send(AgentEvent::DecisionRequested {
-                                                reason: format!(
-                                                    "检测到 @{} 连续 {} 次遇到相同错误，已触发死循环熔断：{}",
-                                                    req.agent.handle,
-                                                    LOOP_BREAKER_THRESHOLD,
-                                                    message.chars().take(120).collect::<String>()
-                                                ),
-                                                options: vec![
-                                                    DecisionOption {
-                                                        id: "ask_agy".to_string(),
-                                                        label: "呼叫 @agy 会诊".to_string(),
-                                                        detail: "将错误上下文交给 @agy 诊断".to_string(),
-                                                        recommended: true,
-                                                    },
-                                                    DecisionOption {
-                                                        id: "retry".to_string(),
-                                                        label: "人工补充提示后重试".to_string(),
-                                                        detail: "在下方输入框给出新约束".to_string(),
-                                                        recommended: false,
-                                                    },
-                                                ],
+                        _ = cancel.changed() => {
+                            if *cancel.borrow() {
+                                let _ = child.kill().await;
+                                let _ = tx.send(AgentEvent::Error {
+                                    message: "任务已被用户中止".to_string(),
+                                });
+                                let _ = tokio::fs::remove_file(&prompt_path).await;
+                                return Ok(());
+                            }
+                        }
+                        next = lines.next_line() => {
+                            match next {
+                                Ok(Some(line)) => {
+                                    match parse_stream_json_line(&line) {
+                                        StreamLine::SessionId(sid) => {
+                                            let _ = tx.send(AgentEvent::SessionId { session_id: sid });
+                                        }
+                                        StreamLine::ToolUse { tool, summary } => {
+                                            let _ = tx.send(AgentEvent::ToolUse { tool, summary });
+                                        }
+                                        StreamLine::ToolError { key, message } => {
+                                            let count = error_counts.entry(key).or_insert(0);
+                                            *count += 1;
+                                            let _ = tx.send(AgentEvent::ToolUse {
+                                                tool: "error".to_string(),
+                                                summary: message.chars().take(120).collect(),
                                             });
-                                            break;
+                                            if *count >= LOOP_BREAKER_THRESHOLD {
+                                                loop_tripped = true;
+                                                let _ = child.kill().await;
+                                                let _ = tx.send(AgentEvent::DecisionRequested {
+                                                    reason: format!(
+                                                        "检测到 @{} 连续 {} 次遇到相同错误，已触发死循环熔断：{}",
+                                                        req.agent.handle,
+                                                        LOOP_BREAKER_THRESHOLD,
+                                                        message.chars().take(120).collect::<String>()
+                                                    ),
+                                                    options: vec![
+                                                        DecisionOption {
+                                                            id: "ask_agy".to_string(),
+                                                            label: "呼叫 @agy 会诊".to_string(),
+                                                            detail: "将错误上下文交给 @agy 诊断".to_string(),
+                                                            recommended: true,
+                                                        },
+                                                        DecisionOption {
+                                                            id: "retry".to_string(),
+                                                            label: "人工补充提示后重试".to_string(),
+                                                            detail: "在下方输入框给出新约束".to_string(),
+                                                            recommended: false,
+                                                        },
+                                                    ],
+                                                });
+                                                break;
+                                            }
                                         }
-                                    }
-                                    StreamLine::TextDelta(t) => {
-                                        if !accumulated.is_empty() {
-                                            accumulated.push('\n');
+                                        StreamLine::TextDelta(t) => {
+                                            if !accumulated.is_empty() {
+                                                accumulated.push('\n');
+                                            }
+                                            accumulated.push_str(&t);
+                                            let _ = tx.send(AgentEvent::TextDelta { text: t });
                                         }
-                                        accumulated.push_str(&t);
-                                        let _ = tx.send(AgentEvent::TextDelta { text: t });
-                                    }
-                                    StreamLine::FinalText(t) => {
-                                        final_text = Some(t);
-                                        // Hermes `type: "result"` carries exact `tokens: { input, output }`
-                                        if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
-                                            if let Some(toks) = v.get("tokens") {
-                                                let inp = toks.get("input").and_then(|n| n.as_i64()).unwrap_or(0);
-                                                let out = toks.get("output").and_then(|n| n.as_i64()).unwrap_or(0);
-                                                if inp > 0 || out > 0 {
-                                                    exact_usage = true;
-                                                    let _ = tx.send(AgentEvent::Usage {
-                                                        input_tokens: inp,
-                                                        output_tokens: out,
-                                                        cost_usd: 0.0,
-                                                        source: "stream_json".to_string(),
+                                        StreamLine::FinalText(t) => {
+                                            final_text = Some(t);
+                                            // Hermes `type: "result"` carries exact `tokens: { input, output }`
+                                            if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+                                                if let Some(toks) = v.get("tokens") {
+                                                    let inp = toks.get("input").and_then(|n| n.as_i64()).unwrap_or(0);
+                                                    let out = toks.get("output").and_then(|n| n.as_i64()).unwrap_or(0);
+                                                    if inp > 0 || out > 0 {
+                                                        exact_usage = true;
+                                                        let _ = tx.send(AgentEvent::Usage {
+                                                            input_tokens: inp,
+                                                            output_tokens: out,
+                                                            cost_usd: 0.0,
+                                                            source: "stream_json".to_string(),
+                                                        });
+                                                    }
+                                                }
+                                                if let Some(sid) = v.get("session_id").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
+                                                    let _ = tx.send(AgentEvent::SessionId {
+                                                        session_id: sid.to_string(),
                                                     });
                                                 }
                                             }
-                                            if let Some(sid) = v.get("session_id").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
-                                                let _ = tx.send(AgentEvent::SessionId {
-                                                    session_id: sid.to_string(),
-                                                });
-                                            }
                                         }
+                                        StreamLine::Usage { input, output, cost_usd } => {
+                                            exact_usage = true;
+                                            let cost = cost_usd.unwrap_or_else(|| {
+                                                ((input + output) as f64 / 1000.0) * FALLBACK_COST_PER_1K
+                                            });
+                                            let _ = tx.send(AgentEvent::Usage {
+                                                input_tokens: input,
+                                                output_tokens: output,
+                                                cost_usd: cost,
+                                                source: "stream_json".to_string(),
+                                            });
+                                        }
+                                        StreamLine::Ignored => {}
                                     }
-                                    StreamLine::Usage { input, output, cost_usd } => {
-                                        exact_usage = true;
-                                        let cost = cost_usd.unwrap_or_else(|| {
-                                            ((input + output) as f64 / 1000.0) * FALLBACK_COST_PER_1K
-                                        });
-                                        let _ = tx.send(AgentEvent::Usage {
-                                            input_tokens: input,
-                                            output_tokens: output,
-                                            cost_usd: cost,
-                                            source: "stream_json".to_string(),
-                                        });
-                                    }
-                                    StreamLine::Ignored => {}
                                 }
-                            }
-                            Ok(None) => break,
-                            Err(e) => {
-                                let _ = tx.send(AgentEvent::Error {
-                                    message: format!("读取输出流失败: {e}"),
-                                });
-                                break;
+                                Ok(None) => break,
+                                Err(e) => {
+                                    let _ = tx.send(AgentEvent::Error {
+                                        message: format!("读取输出流失败: {e}"),
+                                    });
+                                    break;
+                                }
                             }
                         }
                     }
                 }
+
+                exit_status = child.wait().await;
+                stderr_tail = match stderr_task {
+                    Some(h) => h.await.unwrap_or_default(),
+                    None => String::new(),
+                };
+
+                // Self-healing fallback: if resuming an old session failed because `--in` cwd changed
+                // or session policy/ID is invalid, automatically retry ONCE cleanly without `--resume`.
+                let failed_resume = attempt == 0
+                    && resume_sid.is_some()
+                    && final_text.is_none()
+                    && accumulated.trim().is_empty()
+                    && exit_status.as_ref().map(|s| !s.success()).unwrap_or(false)
+                    && {
+                        let low = stderr_tail.to_ascii_lowercase();
+                        low.contains("unsupported on resume")
+                            || low.contains("--in differs")
+                            || low.contains("session not found")
+                            || low.contains("cannot resume")
+                    };
+                if failed_resume {
+                    resume_sid = None;
+                    let _ = tx.send(AgentEvent::ToolUse {
+                        tool: "session".to_string(),
+                        summary: "工作目录变更，自动开启新会话重试".to_string(),
+                    });
+                    continue;
+                }
+                break;
             }
 
-            let status = child.wait().await;
-            let stderr_tail = match stderr_task {
-                Some(h) => h.await.unwrap_or_default(),
-                None => String::new(),
-            };
             let _ = tokio::fs::remove_file(&prompt_path).await;
 
             if loop_tripped {
@@ -546,7 +584,7 @@ impl AgentRunner for HermesCliRunner {
             }
 
             if reply.is_empty() {
-                if let Ok(st) = status {
+                if let Ok(st) = exit_status {
                     if !st.success() {
                         let detail = stderr_tail.trim();
                         let msg = if detail.is_empty() {

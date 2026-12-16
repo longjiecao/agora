@@ -272,6 +272,8 @@ impl AgoraHub {
         };
         self.db
             .update_room_repo_path(room_id, &trimmed, &base_branch)?;
+        // Changing room cwd invalidates existing CLI `--in` sessions; reset cleanly.
+        let _ = self.db.reset_room_agent_sessions(room_id);
         let saved = self
             .db
             .get_room(room_id)?
@@ -519,24 +521,20 @@ impl AgoraHub {
         (sections.join("\n\n"), latest_seq)
     }
 
-    /// Deliver a notification payload to an MCP client (`@agy`): wakes the first
-    /// live `board_listen` waiter immediately, skipping any timed-out/closed waiters,
+    /// Deliver a notification payload to an MCP client (`@agy`): wakes the newest
+    /// live `board_listen` waiter immediately (LIFO), skipping any timed-out/closed waiters,
     /// or queues it in `mcp_inbox` if no live waiter exists.
-    fn notify_mcp_agent(&self, handle: &str, mut payload: Value) {
+    /// Returns `true` if delivered directly to a live waiter, `false` if queued in inbox.
+    fn notify_mcp_agent(&self, handle: &str, mut payload: Value) -> bool {
+        let key = handle.trim().to_ascii_lowercase();
         loop {
             let waiter = {
                 let mut map = self.listen_waiters.lock().unwrap();
-                map.get_mut(handle).and_then(|q| {
-                    if q.is_empty() {
-                        None
-                    } else {
-                        Some(q.remove(0))
-                    }
-                })
+                map.get_mut(&key).and_then(|q| q.pop())
             };
             match waiter {
                 Some(tx) => match tx.send(payload) {
-                    Ok(()) => return,
+                    Ok(()) => return true,
                     Err(returned) => {
                         // Waiter already timed out/dropped; recover payload and try next.
                         payload = returned;
@@ -544,11 +542,22 @@ impl AgoraHub {
                 },
                 None => {
                     let mut inbox = self.mcp_inbox.lock().unwrap();
-                    inbox.entry(handle.to_string()).or_default().push(payload);
-                    return;
+                    inbox.entry(key).or_default().push(payload);
+                    return false;
                 }
             }
         }
+    }
+
+    /// Ensure `chain_id` actually exists in `turn_chains` (preventing SQLite FK 787
+    /// after "Clear chat" or cross-room stale references).
+    fn resolve_valid_chain_id(&self, _room_id: &str, candidate: Option<String>) -> Option<String> {
+        if let Some(cid) = candidate {
+            if let Ok(Some(_)) = self.db.get_chain(&cid) {
+                return Some(cid);
+            }
+        }
+        None
     }
 
     /// User posts a message in the desktop group chat.
@@ -891,22 +900,35 @@ impl AgoraHub {
                     .lock()
                     .unwrap()
                     .insert(format!("{}:{}", room.id, agent.handle), chain_id.to_string());
-                self.notify_mcp_agent(&agent.handle, payload);
+                let _ = self.notify_mcp_agent(&agent.handle, payload);
                 return;
             }
 
-            let _ = self.db.update_agent_status(&agent.id, AgentStatus::Working);
             self.agent_chains
                 .lock()
                 .unwrap()
                 .insert(format!("{}:{}", room.id, agent.handle), chain_id.to_string());
-            self.emit(HubEvent::AgentStatusChanged {
-                room_id: room.id.clone(),
-                agent_handle: agent.handle.clone(),
-                status: AgentStatus::Working,
-                label: "处理任务中".into(),
-            });
-            self.notify_mcp_agent(&agent.handle, payload);
+            let delivered = self.notify_mcp_agent(&agent.handle, payload);
+            if delivered {
+                let _ = self.db.update_agent_status(&agent.id, AgentStatus::Working);
+                self.emit(HubEvent::AgentStatusChanged {
+                    room_id: room.id.clone(),
+                    agent_handle: agent.handle.clone(),
+                    status: AgentStatus::Working,
+                    label: "处理任务中".into(),
+                });
+            } else {
+                // Listener vanished in the same microsecond; payload is safely in mcp_inbox,
+                // keep DB status Idle so it never gets stuck on "Working".
+                let _ = self.db.update_agent_status(&agent.id, AgentStatus::Idle);
+                self.emit(HubEvent::AgentStatusChanged {
+                    room_id: room.id.clone(),
+                    agent_handle: agent.handle.clone(),
+                    status: AgentStatus::Idle,
+                    label: "待唤醒".into(),
+                });
+            }
+            self.emit(HubEvent::NodesUpdated);
             return;
         }
 
@@ -1034,8 +1056,8 @@ impl AgoraHub {
                 cwd: cwd.clone(),
                 prompt: context_prompt,
                 image_path,
-                max_turns: 18,
-                run_budget_secs: 240,
+                max_turns: 24,
+                run_budget_secs: 600,
                 anti_sycophancy: strict_for_agent,
             };
 
@@ -1185,6 +1207,7 @@ impl AgoraHub {
             };
 
             let mut trace_items: Vec<Value> = Vec::new();
+            let mut streamed_text = String::new();
             while let Some(ev) = ev_rx.recv().await {
                 match ev {
                     AgentEvent::StatusChanged { status, label } => {
@@ -1311,7 +1334,34 @@ impl AgoraHub {
                     AgentEvent::Error { message } => {
                         // Suppress noisy `[异常] 任务已被用户中止` when cleanly superseded by mid-task steering!
                         if !my_steered.load(Ordering::SeqCst) {
-                            let _ = hub.record_system_error(&room_clone.id, &chain_id, &message);
+                            let partial = streamed_text.trim();
+                            if !partial.is_empty() {
+                                // Preserve partial streamed output instead of letting it evaporate on timeout/abort!
+                                let partial_msg = Message {
+                                    id: new_id(),
+                                    room_id: room_clone.id.clone(),
+                                    chain_id: hub.resolve_valid_chain_id(&room_clone.id, Some(chain_id.clone())),
+                                    reply_to_id: None,
+                                    sender_handle: agent.handle.clone(),
+                                    msg_type: MsgType::Chat,
+                                    mentions: vec![],
+                                    summary_text: format!("{partial}\n\n---\n*（未完成草稿 · {message}）*"),
+                                    detail: if trace_items.is_empty() {
+                                        None
+                                    } else {
+                                        Some(json!({ "trace": trace_items, "partial": true }))
+                                    },
+                                    is_resolved: false,
+                                    created_at: now_ms(),
+                                };
+                                let _ = hub.db.insert_message(&partial_msg);
+                                hub.emit(HubEvent::MessageAdded {
+                                    room_id: room_clone.id.clone(),
+                                    message: partial_msg,
+                                });
+                            } else {
+                                let _ = hub.record_system_error(&room_clone.id, &chain_id, &message);
+                            }
                         }
                         if let Some(tid) = remote_task_id.take() {
                             hub.mesh.remove_task_sink(&tid);
@@ -1322,6 +1372,10 @@ impl AgoraHub {
                         }
                     }
                     AgentEvent::TextDelta { text } => {
+                        if !streamed_text.is_empty() && !streamed_text.ends_with('\n') && !text.starts_with('\n') {
+                            streamed_text.push('\n');
+                        }
+                        streamed_text.push_str(&text);
                         hub.emit(HubEvent::TextDelta {
                             room_id: room_clone.id.clone(),
                             agent_handle: agent.handle.clone(),
@@ -1738,7 +1792,7 @@ impl AgoraHub {
         Ok(())
     }
 
-    /// Abort all running tasks in a room (triggers Job Object termination).
+    /// Abort all running tasks in a room (triggers Job Object termination + resets stuck GUI/CLI states).
     pub fn stop_room(&self, room_id: &str) -> Result<usize> {
         let prefix = format!("{room_id}:");
         let mut count = 0;
@@ -1751,18 +1805,84 @@ impl AgoraHub {
                 }
             }
         }
+        // Purge queued MCP inbox payloads targeting this room so stale prompts don't fire later.
+        {
+            let mut inbox = self.mcp_inbox.lock().unwrap();
+            for q in inbox.values_mut() {
+                q.retain(|v| v.get("room_id").and_then(|r| r.as_str()) != Some(room_id));
+            }
+        }
+        // Reset any stuck Working/Thinking agents (including external GUI MCP clients) back to Idle.
+        if let Ok(agents) = self.db.list_agents(room_id) {
+            for a in agents {
+                if matches!(a.status, AgentStatus::Working | AgentStatus::Thinking) {
+                    let _ = self.db.update_agent_status(&a.id, AgentStatus::Idle);
+                    self.emit(HubEvent::AgentStatusChanged {
+                        room_id: room_id.to_string(),
+                        agent_handle: a.handle.clone(),
+                        status: AgentStatus::Idle,
+                        label: "空闲".into(),
+                    });
+                }
+            }
+        }
         let _ = self.db.update_room_status(room_id, RoomStatus::Idle);
+        self.emit(HubEvent::NodesUpdated);
         self.emit(HubEvent::RoomUpdated {
             room_id: room_id.to_string(),
         });
         Ok(count)
     }
 
+    /// Clear all messages & chains for a room AND purge in-memory transient state
+    /// (`mcp_inbox`, `active_chains`, `agent_chains`) to prevent stale FK 787 errors.
+    pub fn clear_room_messages(&self, room_id: &str) -> Result<()> {
+        let _ = self.stop_room(room_id);
+        let prefix = format!("{room_id}:");
+        self.active_chains.lock().unwrap().remove(room_id);
+        self.agent_chains
+            .lock()
+            .unwrap()
+            .retain(|k, _| !k.starts_with(&prefix));
+        self.db.clear_room_messages(room_id)?;
+        self.emit(HubEvent::NodesUpdated);
+        self.emit(HubEvent::RoomUpdated {
+            room_id: room_id.to_string(),
+        });
+        Ok(())
+    }
+
+    /// Clean up / dismiss an active worktree record and its local git worktree directory.
+    pub fn cleanup_worktree_record(&self, room_id: &str, worktree_id: &str) -> Result<String> {
+        let room = self
+            .db
+            .get_room(room_id)?
+            .ok_or_else(|| anyhow!("room not found"))?;
+        let wt = self
+            .db
+            .list_worktrees(room_id)?
+            .into_iter()
+            .find(|w| w.id == worktree_id)
+            .ok_or_else(|| anyhow!("worktree not found"))?;
+        let _ = worktree::cleanup_worktree(
+            &room.repo_path,
+            &wt.worktree_path,
+            Some(&wt.branch_name),
+            false,
+        );
+        self.db
+            .update_worktree_status(worktree_id, WorktreeStatus::Cleaned)?;
+        self.emit(HubEvent::WorktreeUpdated {
+            room_id: room_id.to_string(),
+        });
+        Ok(format!("已清理 Worktree {}", wt.branch_name))
+    }
+
     fn record_system_error(&self, room_id: &str, chain_id: &str, err: &str) -> Result<()> {
         let msg = Message {
             id: new_id(),
             room_id: room_id.to_string(),
-            chain_id: Some(chain_id.to_string()),
+            chain_id: self.resolve_valid_chain_id(room_id, Some(chain_id.to_string())),
             reply_to_id: None,
             sender_handle: SENDER_SYSTEM.to_string(),
             msg_type: MsgType::Chat,
@@ -2201,12 +2321,12 @@ impl AgoraHub {
             },
             {
                 "name": "board_listen",
-                "description": "模式 A 持续值班监听：阻塞等待 Agora 群聊中发给当前成员的新消息或协作反馈（等待期间零 Token 消耗，默认等待 600 秒；超时返回后若用户未叫停应立即再次调用以保持值班）。",
+                "description": "模式 A 持续值班监听：阻塞等待 Agora 群聊中发给当前成员的新消息或协作反馈（等待期间零 Token 消耗，默认等待 150 秒以适配 IDE MCP 180 秒调用上限；超时返回后若用户未叫停应立即再次调用以保持值班）。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "handle": { "type": "string", "default": "agy" },
-                        "timeout_sec": { "type": "integer", "default": 600 }
+                        "timeout_sec": { "type": "integer", "default": 150 }
                     }
                 }
             },
@@ -2440,11 +2560,13 @@ impl AgoraHub {
                     .unwrap_or("agy")
                     .trim()
                     .to_ascii_lowercase();
+                // Default 150s stays safely under typical IDE MCP 180s client call timeouts
+                // so timed-out zombie waiters never linger on the server.
                 let timeout_sec = args
                     .get("timeout_sec")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(600)
-                    .clamp(10, 1800);
+                    .unwrap_or(150)
+                    .clamp(10, 600);
 
                 self.touch_mcp_presence(&handle);
 
@@ -2462,13 +2584,31 @@ impl AgoraHub {
                     return Ok(queued);
                 }
 
+                // Client is actively waiting with an empty inbox -> clear any stale DB `Working`
+                // status for this handle so left sidebar and chat Working state stay 100% in sync.
+                if let Ok(rooms) = self.db.list_rooms() {
+                    for r in rooms {
+                        if let Ok(Some(a)) = self.db.get_agent_by_handle(&r.id, &handle) {
+                            if matches!(a.status, AgentStatus::Working | AgentStatus::Thinking) {
+                                let _ = self.db.update_agent_status(&a.id, AgentStatus::Idle);
+                                self.emit(HubEvent::AgentStatusChanged {
+                                    room_id: r.id.clone(),
+                                    agent_handle: handle.clone(),
+                                    status: AgentStatus::Idle,
+                                    label: "值班监听中".into(),
+                                });
+                            }
+                        }
+                    }
+                }
+
+                // Last-Writer-Wins: replace any older/zombie waiters for this handle so a
+                // timed-out MCP call can NEVER steal messages from the newest active listener.
                 let (tx, mut rx) = oneshot::channel();
                 self.listen_waiters
                     .lock()
                     .unwrap()
-                    .entry(handle.clone())
-                    .or_default()
-                    .push(tx);
+                    .insert(handle.clone(), vec![tx]);
                 self.emit(HubEvent::NodesUpdated);
 
                 let deadline = tokio::time::sleep(std::time::Duration::from_secs(timeout_sec));
@@ -2482,9 +2622,9 @@ impl AgoraHub {
                             match recv {
                                 Ok(payload) => break Ok(payload),
                                 Err(_) => break Ok(json!({
-                                    "event": "timeout",
+                                    "event": "superseded",
                                     "handle": handle,
-                                    "instruction": format!("当前处于 Agora 群聊持续值班模式，若无新消息请立即再次调用 board_listen(handle=\"{}\") 继续等待，不要停下来询问用户，直到用户明确叫停。", handle)
+                                    "instruction": "已有更新的 board_listen 接管监听，当前旧监听已退出。"
                                 })),
                             }
                         }
@@ -2527,7 +2667,7 @@ impl AgoraHub {
                     .get("sender")
                     .and_then(|v| v.as_str())
                     .unwrap_or("agy");
-                let chain_id = args
+                let candidate_chain = args
                     .get("chain_id")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string())
@@ -2535,13 +2675,13 @@ impl AgoraHub {
                         let ak = format!("{room_id}:{sender}");
                         self.agent_chains.lock().unwrap().get(&ak).cloned()
                     })
-                    .or_else(|| self.active_chains.lock().unwrap().get(room_id).cloned())
-                    .unwrap_or_else(new_id);
+                    .or_else(|| self.active_chains.lock().unwrap().get(room_id).cloned());
+                let valid_chain_id = self.resolve_valid_chain_id(room_id, candidate_chain);
                 let mentions = parse_mentions(content);
                 let msg = Message {
                     id: new_id(),
                     room_id: room_id.to_string(),
-                    chain_id: Some(chain_id.clone()),
+                    chain_id: valid_chain_id.clone(),
                     reply_to_id: None,
                     sender_handle: sender.to_string(),
                     msg_type: MsgType::Chat,
@@ -2581,7 +2721,27 @@ impl AgoraHub {
                         room_id: room_id.to_string(),
                     });
                 } else {
-                    self.maybe_auto_handoff(room_id, &chain_id, sender, content, &handoff_mentions);
+                    let handoff_cid = match valid_chain_id {
+                        Some(cid) => cid,
+                        None => {
+                            let cid = new_id();
+                            let _ = self.db.create_chain(&TurnChain {
+                                id: cid.clone(),
+                                room_id: room_id.to_string(),
+                                root_message_id: msg.id.clone(),
+                                auto_hops: 0,
+                                status: ChainStatus::Active,
+                                pending_plan: None,
+                                created_at: now_ms(),
+                            });
+                            self.active_chains
+                                .lock()
+                                .unwrap()
+                                .insert(room_id.to_string(), cid.clone());
+                            cid
+                        }
+                    };
+                    self.maybe_auto_handoff(room_id, &handoff_cid, sender, content, &handoff_mentions);
                 }
                 Ok(json!({ "ok": true, "message_id": msg.id, "mentions": mentions }))
             }
@@ -3075,5 +3235,155 @@ mod tests {
         let _ = hub.post_human_message(&room.id, "hello without mention", None);
         assert!(!*rx1.borrow(), "must not auto-steer when 2 runs are active");
         assert!(!*rx2.borrow(), "must not auto-steer when 2 runs are active");
+    }
+
+    #[tokio::test]
+    async fn board_listen_replaces_zombie_waiter_and_resets_stuck_working_status() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let hub = AgoraHub::new(db);
+        let room = hub.create_room_with_defaults("listen-lww-test", "").unwrap();
+        let agy = Agent {
+            id: new_id(),
+            room_id: room.id.clone(),
+            handle: "agy".into(),
+            display_name: "AGY".into(),
+            adapter_type: adapter::MCP_CLIENT.into(),
+            model: None,
+            reasoning: None,
+            write_mode: WriteMode::ReadOnly,
+            system_prompt: String::new(),
+            external_session_id: None,
+            adapter_config: json!({}),
+            capabilities: json!({}),
+            status: AgentStatus::Working,
+            last_seen_seq: 0,
+        };
+        hub.db.upsert_agent(&agy).unwrap();
+        hub.db
+            .update_agent_status(&agy.id, AgentStatus::Working)
+            .unwrap();
+
+        // Simulate a stale/zombie waiter sitting in listen_waiters
+        let (zombie_tx, mut zombie_rx) = oneshot::channel();
+        hub.listen_waiters
+            .lock()
+            .unwrap()
+            .insert("agy".into(), vec![zombie_tx]);
+
+        // Start a fresh board_listen -> must supersede zombie & reset DB Working -> Idle
+        let hub_clone = Arc::clone(&hub);
+        let listen_task = tokio::spawn(async move {
+            hub_clone
+                .dispatch_mcp_tool("board_listen", json!({ "handle": "agy", "timeout_sec": 15 }))
+                .await
+                .unwrap()
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        // Zombie must have been dropped (superseded)
+        assert!(zombie_rx.try_recv().is_err());
+        // DB status must now be Idle (not stuck Working!)
+        let cur = hub.db.get_agent_by_handle(&room.id, "agy").unwrap().unwrap();
+        assert_eq!(cur.status, AgentStatus::Idle);
+
+        // Sending a notification must wake the FRESH listener, not the zombie
+        assert!(hub.notify_mcp_agent("agy", json!({ "event": "mention", "prompt": "hi fresh" })));
+        let received = listen_task.await.unwrap();
+        assert_eq!(received["prompt"], "hi fresh");
+    }
+
+    #[tokio::test]
+    async fn clear_room_purges_inbox_and_board_post_survives_deleted_chain() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let hub = AgoraHub::new(db);
+        let room = hub.create_room_with_defaults("clear-fk-test", "").unwrap();
+        let agy = Agent {
+            id: new_id(),
+            room_id: room.id.clone(),
+            handle: "agy".into(),
+            display_name: "AGY".into(),
+            adapter_type: adapter::MCP_CLIENT.into(),
+            model: None,
+            reasoning: None,
+            write_mode: WriteMode::ReadOnly,
+            system_prompt: String::new(),
+            external_session_id: None,
+            adapter_config: json!({}),
+            capabilities: json!({}),
+            status: AgentStatus::Working,
+            last_seen_seq: 0,
+        };
+        hub.db.upsert_agent(&agy).unwrap();
+        hub.db
+            .update_agent_status(&agy.id, AgentStatus::Working)
+            .unwrap();
+
+        let msg = hub.post_human_message(&room.id, "@agy check this", None).unwrap();
+        let deleted_chain_id = msg.chain_id.unwrap();
+        assert!(!hub.mcp_inbox.lock().unwrap().get("agy").unwrap().is_empty());
+
+        hub.clear_room_messages(&room.id).unwrap();
+        // Inbox for this room must be purged & stuck Working reset to Idle
+        assert!(hub
+            .mcp_inbox
+            .lock()
+            .unwrap()
+            .get("agy")
+            .map(|q| q.is_empty())
+            .unwrap_or(true));
+        let cur = hub.db.get_agent_by_handle(&room.id, "agy").unwrap().unwrap();
+        assert_eq!(cur.status, AgentStatus::Idle);
+
+        // Calling board_post with the now-deleted chain_id must NOT fail with SQLite FK 787!
+        let posted = hub
+            .dispatch_mcp_tool(
+                "board_post",
+                json!({
+                    "room_id": room.id,
+                    "chain_id": deleted_chain_id,
+                    "sender": "agy",
+                    "content": "post after clear works"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(posted["ok"], true);
+    }
+
+    #[test]
+    fn switching_write_mode_clears_external_session_and_seen_seq() {
+        let db = Db::open_in_memory().unwrap();
+        let hub = AgoraHub::new(Arc::new(db));
+        let room = hub.create_room_with_defaults("mode-reset-test", "").unwrap();
+        let hermes = Agent {
+            id: new_id(),
+            room_id: room.id.clone(),
+            handle: "test-cli".into(),
+            display_name: "Test CLI".into(),
+            adapter_type: adapter::CLI_HERMES.into(),
+            model: None,
+            reasoning: None,
+            write_mode: WriteMode::Worktree,
+            system_prompt: String::new(),
+            external_session_id: Some("old-wt-session".into()),
+            adapter_config: json!({}),
+            capabilities: json!({}),
+            status: AgentStatus::Idle,
+            last_seen_seq: 0,
+        };
+        hub.db.upsert_agent(&hermes).unwrap();
+        hub.db.advance_agent_seen_seq(&hermes.id, 42).unwrap();
+
+        hub.db
+            .update_agent_write_mode(&hermes.id, WriteMode::Direct)
+            .unwrap();
+        let updated = hub
+            .db
+            .get_agent_by_handle(&room.id, "test-cli")
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.write_mode, WriteMode::Direct);
+        assert_eq!(updated.external_session_id, None);
+        assert_eq!(updated.last_seen_seq, 0);
     }
 }

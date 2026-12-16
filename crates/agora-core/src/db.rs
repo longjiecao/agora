@@ -670,9 +670,20 @@ impl Db {
 
     pub fn update_agent_write_mode(&self, agent_id: &str, mode: WriteMode) -> Result<()> {
         let conn = self.conn()?;
+        // Switching write_mode changes CLI `--in` cwd (main repo <-> worktree), so clear
+        // `external_session_id` and `last_seen_seq` to prevent resume cwd-mismatch errors.
         conn.execute(
-            "UPDATE agents SET write_mode = ?2 WHERE id = ?1",
+            "UPDATE agents SET write_mode = ?2, external_session_id = NULL, last_seen_seq = 0 WHERE id = ?1",
             params![agent_id, mode.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn reset_room_agent_sessions(&self, room_id: &str) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE agents SET external_session_id = NULL, last_seen_seq = 0 WHERE room_id = ?1",
+            params![room_id],
         )?;
         Ok(())
     }

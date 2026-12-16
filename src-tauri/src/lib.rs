@@ -295,14 +295,10 @@ fn cmd_delete_room(state: State<'_, AppState>, room_id: String) -> Result<(), St
 
 #[tauri::command]
 fn cmd_clear_room_messages(state: State<'_, AppState>, room_id: String) -> Result<(), String> {
-    let _ = state.hub.stop_room(&room_id);
     state
         .hub
-        .db
         .clear_room_messages(&room_id)
-        .map_err(|e| e.to_string())?;
-    state.hub.emit(HubEvent::RoomUpdated { room_id });
-    Ok(())
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -431,6 +427,19 @@ async fn cmd_sync_worktree_from_main(
 ) -> Result<String, String> {
     let hub = Arc::clone(&state.hub);
     tokio::task::spawn_blocking(move || hub.sync_worktree_from_main(&room_id, &worktree_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_cleanup_worktree(
+    state: State<'_, AppState>,
+    room_id: String,
+    worktree_id: String,
+) -> Result<String, String> {
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || hub.cleanup_worktree_record(&room_id, &worktree_id))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
@@ -1171,6 +1180,57 @@ fn cmd_save_pasted_image(bytes: Vec<u8>) -> Result<String, String> {
     Ok(path.to_string_lossy().to_string())
 }
 
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[tauri::command]
+async fn cmd_read_image_data_url(path: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let p = std::path::Path::new(&path);
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let mime = match ext.as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            _ => return Err("unsupported image extension".to_string()),
+        };
+        let meta = std::fs::metadata(p).map_err(|e| e.to_string())?;
+        if meta.len() > 8 * 1024 * 1024 {
+            return Err("image exceeds 8MB preview limit".to_string());
+        }
+        let bytes = std::fs::read(p).map_err(|e| e.to_string())?;
+        Ok(format!("data:{mime};base64,{}", encode_base64(&bytes)))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let db_path = default_db_path();
@@ -1324,6 +1384,8 @@ pub fn run() {
             cmd_inject_gui_ide,
             cmd_inject_all_gui_ides,
             cmd_save_pasted_image,
+            cmd_read_image_data_url,
+            cmd_cleanup_worktree,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Agora");

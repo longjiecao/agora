@@ -14,6 +14,7 @@ import {
   Share2,
   ShieldCheck,
   Sparkles,
+  Trash2,
 } from "lucide-react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { api } from "../api";
@@ -105,7 +106,8 @@ export const InspectorPane = memo(function InspectorPane({
   const [agentFilter, setAgentFilter] = useState<string>("all");
   const [assetQuery, setAssetQuery] = useState("");
   const [meshExpanded, setMeshExpanded] = useState(false);
-  const [selectedWtId, setSelectedWtId] = useState<string | null>(null);
+  // "main" = main repository direct diff/checkpoints; otherwise a specific Worktree ID
+  const [selectedWtId, setSelectedWtId] = useState<string>("main");
   const [diff, setDiff] = useState<WorktreeDiff | null>(null);
   const [mainDiff, setMainDiff] = useState<WorktreeDiff | null>(null);
   const [mainCheckpoints, setMainCheckpoints] = useState<CheckpointInfo[]>([]);
@@ -177,10 +179,10 @@ export const InspectorPane = memo(function InspectorPane({
     [worktrees],
   );
 
-  const selectedWt = useMemo(
-    () => activeWorktrees.find((w) => w.id === selectedWtId) ?? activeWorktrees[0] ?? null,
-    [activeWorktrees, selectedWtId],
-  );
+  const selectedWt = useMemo(() => {
+    if (selectedWtId === "main") return null;
+    return activeWorktrees.find((w) => w.id === selectedWtId) ?? null;
+  }, [activeWorktrees, selectedWtId]);
   const selectedWtIdVal = selectedWt?.id ?? null;
 
   const selectedAgent = useMemo(
@@ -492,6 +494,35 @@ export const InspectorPane = memo(function InspectorPane({
                 </div>
               )}
 
+              {/* Always-accessible switcher: Main Repo vs Active Worktrees */}
+              {room && room.repo_path && room.base_branch && activeWorktrees.length > 0 && (
+                <div className="flex gap-1 overflow-x-auto pb-0.5 scrollbar-none">
+                  <button
+                    onClick={() => setSelectedWtId("main")}
+                    className={`px-2 py-1 rounded border text-xs font-medium shrink-0 transition ${
+                      !selectedWt
+                        ? "border-[var(--primary)] bg-[var(--card)] text-[var(--primary)]"
+                        : "border-[var(--border)] text-[var(--muted)] hover:text-[var(--fg)]"
+                    }`}
+                  >
+                    主目录 ({room.base_branch})
+                  </button>
+                  {activeWorktrees.map((w) => (
+                    <button
+                      key={w.id}
+                      onClick={() => setSelectedWtId(w.id)}
+                      className={`px-2 py-1 rounded border text-xs font-mono shrink-0 transition ${
+                        w.id === selectedWt?.id
+                          ? "border-[var(--primary)] bg-[var(--card)] text-[var(--primary)]"
+                          : "border-[var(--border)] text-[var(--muted)] hover:text-[var(--fg)]"
+                      }`}
+                    >
+                      {w.branch_name.split("/").pop()}
+                    </button>
+                  ))}
+                </div>
+              )}
+
               {!selectedWt ? (
                 room && room.repo_path && !room.base_branch ? (
                   <div className="p-4 rounded-xl border border-dashed border-[var(--border)] text-[var(--muted)] text-center leading-relaxed">
@@ -634,24 +665,6 @@ export const InspectorPane = memo(function InspectorPane({
                 )
               ) : (
                 <>
-              {activeWorktrees.length > 1 && (
-                <div className="flex gap-1 overflow-x-auto pb-1">
-                  {activeWorktrees.map((w) => (
-                    <button
-                      key={w.id}
-                      onClick={() => setSelectedWtId(w.id)}
-                      className={`px-2 py-1 rounded border text-xs font-mono shrink-0 ${
-                        w.id === selectedWt.id
-                          ? "border-[var(--primary)] bg-[var(--card)] text-[var(--fg)]"
-                          : "border-[var(--border)] text-[var(--muted)]"
-                      }`}
-                    >
-                      {w.branch_name.split("/").pop()}
-                    </button>
-                  ))}
-                </div>
-              )}
-
               {/* Worktree Summary Card */}
               <div className="p-3 rounded-xl border border-[var(--border)] bg-[var(--card)] space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
@@ -728,6 +741,27 @@ export const InspectorPane = memo(function InspectorPane({
                     className="px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 text-[var(--muted)] hover:text-[var(--fg)]"
                   >
                     <ExternalLink className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    disabled={busy}
+                    onClick={async () => {
+                      if (!room) return;
+                      setBusy(true);
+                      try {
+                        const msg = await api.cleanupWorktree(room.id, selectedWt.id);
+                        setStatusMsg(msg);
+                        setSelectedWtId("main");
+                        onRefreshRoom();
+                      } catch (e) {
+                        setStatusMsg(String(e));
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                    title="清理并移除此 Worktree 分支视图"
+                    className="px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[#ef4444]/50 text-[var(--muted)] hover:text-[#ef4444]"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
                   </button>
                 </div>
 

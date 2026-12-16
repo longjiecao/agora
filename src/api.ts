@@ -82,6 +82,8 @@ export const api = {
     invoke<string>("cmd_rollback_main_checkpoint", { roomId, refName }),
   syncWorktreeFromMain: (roomId: string, worktreeId: string) =>
     invoke<string>("cmd_sync_worktree_from_main", { roomId, worktreeId }),
+  cleanupWorktree: (roomId: string, worktreeId: string) =>
+    invoke<string>("cmd_cleanup_worktree", { roomId, worktreeId }),
   precheckMerge: (roomId: string, worktreeId: string) =>
     invoke<MergePrecheck>("cmd_precheck_merge", { roomId, worktreeId }),
   mergeWorktree: (
@@ -223,6 +225,8 @@ export const api = {
     invoke<string[]>("cmd_inject_all_gui_ides", { roomId }),
   savePastedImage: (bytes: number[]) =>
     invoke<string>("cmd_save_pasted_image", { bytes }),
+  readImageDataUrl: (path: string) =>
+    invoke<string>("cmd_read_image_data_url", { path }),
   subscribeEvents: (cb: (ev: HubEvent) => void): Promise<UnlistenFn> =>
     listen<HubEvent>("agora://event", (e) => cb(e.payload)),
 };

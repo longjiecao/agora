@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowDown,
   ChevronDown,
   Copy,
   CornerUpLeft,
@@ -69,6 +70,14 @@ function initials(handle: string): string {
   return clean.slice(0, 2).toUpperCase();
 }
 
+/** Single source of truth for whether an agent is actively working (aligns left sidebar, top bar, chat Working & steer). */
+function isAgentBusy(a: Agent, mcpStates: Record<string, string>): boolean {
+  if (a.adapter_type === "mcp_client") {
+    return mcpStates[a.handle] === "working";
+  }
+  return a.status === "working" || a.status === "thinking";
+}
+
 export default function App() {
   const [boot, setBoot] = useState<BootstrapPayload | null>(null);
   const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
@@ -85,6 +94,9 @@ export default function App() {
   const [input, setInput] = useState("");
   const [replyTarget, setReplyTarget] = useState<Message | null>(null);
   const [pastedImage, setPastedImage] = useState<string | null>(null);
+  const [pastedPreview, setPastedPreview] = useState<string | null>(null);
+  const [confirmKey, setConfirmKey] = useState<string | null>(null);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [liveTraces, setLiveTraces] = useState<Record<string, { tool: string; summary: string }[]>>({});
   const [liveStreams, setLiveStreams] = useState<Record<string, string>>({});
   const [mentionPickerOpen, setMentionPickerOpen] = useState(false);
@@ -105,6 +117,7 @@ export default function App() {
     return Number.isFinite(n) && n >= 280 && n <= 760 ? n : 360;
   });
   const [newRoomOpen, setNewRoomOpen] = useState(false);
+  const [addAgentOpen, setAddAgentOpen] = useState(false);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -119,14 +132,16 @@ export default function App() {
     localStorage.setItem("agora-right-w", String(rightWidth));
   }, [rightWidth]);
 
-  // Global click-outside & Esc dismissal for all floating popovers
+  // Global click-outside & Esc dismissal for all floating popovers and modals
   useEffect(() => {
     const anyOpen =
       mentionPickerOpen ||
       leadMenuOpen ||
       reviewMenuOpen ||
       themeMenuOpen ||
-      scanHelpOpen;
+      scanHelpOpen ||
+      newRoomOpen ||
+      addAgentOpen;
     if (!anyOpen) return;
     const onMouseDown = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
@@ -144,6 +159,8 @@ export default function App() {
         setReviewMenuOpen(false);
         setThemeMenuOpen(false);
         setScanHelpOpen(false);
+        setNewRoomOpen(false);
+        setAddAgentOpen(false);
       }
     };
     window.addEventListener("mousedown", onMouseDown);
@@ -152,7 +169,28 @@ export default function App() {
       window.removeEventListener("mousedown", onMouseDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [mentionPickerOpen, leadMenuOpen, reviewMenuOpen, themeMenuOpen, scanHelpOpen]);
+  }, [mentionPickerOpen, leadMenuOpen, reviewMenuOpen, themeMenuOpen, scanHelpOpen, newRoomOpen, addAgentOpen]);
+
+  useEffect(() => {
+    if (!confirmKey) return;
+    const t = window.setTimeout(() => setConfirmKey(null), 3500);
+    return () => window.clearTimeout(t);
+  }, [confirmKey]);
+
+  useEffect(() => {
+    if (!pastedImage) {
+      setPastedPreview(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .readImageDataUrl(pastedImage)
+      .then((url) => !cancelled && setPastedPreview(url))
+      .catch(() => !cancelled && setPastedPreview(null));
+    return () => {
+      cancelled = true;
+    };
+  }, [pastedImage]);
 
   function startResize(side: "left" | "right", startX: number) {
     const startVal = side === "left" ? leftWidth : rightWidth;
@@ -180,16 +218,15 @@ export default function App() {
   }
 
   const copyIdeWakeupPrompt = useCallback((handle?: string) => {
-    const h = handle || "agy";
+    const h = typeof handle === "string" && handle.trim() ? handle.trim() : "agy";
     const prompt = `请调用 agora MCP 的 board_register(handle="${h}") 进入 Agora 群聊持续值班模式，并循环调用 board_listen(handle="${h}") 等待消息；收到消息处理完并用 board_post 回复后，继续调用 board_listen 待命，直到我叫停。`;
     navigator.clipboard.writeText(prompt).then(() => {
-      setScanHint("已复制持续值班指令，粘贴到对应 IDE 对话框即可上线");
+      setScanHint(`已复制 @${h} 持续值班指令，粘贴到对应 IDE 对话框即可上线`);
       setTimeout(() => setScanHint(null), 3000);
     });
   }, []);
   const [newRoomName, setNewRoomName] = useState("");
   const [newRoomPath, setNewRoomPath] = useState("");
-  const [addAgentOpen, setAddAgentOpen] = useState(false);
   const [agentHandle, setAgentHandle] = useState("");
   const [agentPreset, setAgentPreset] = useState("claude");
   const [agentNodeId, setAgentNodeId] = useState("");
@@ -217,9 +254,26 @@ export default function App() {
   }
 
   const endRef = useRef<HTMLDivElement>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const isNearBottomRef = useRef(true);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const activeRoomIdRef = useRef<string | null>(activeRoomId);
   activeRoomIdRef.current = activeRoomId;
+
+  const handleChatScroll = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const near = dist < 96;
+    isNearBottomRef.current = near;
+    setShowScrollBottom(!near && el.scrollHeight > el.clientHeight + 120);
+  }, []);
+
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = "smooth") => {
+    isNearBottomRef.current = true;
+    setShowScrollBottom(false);
+    endRef.current?.scrollIntoView({ behavior, block: "end" });
+  }, []);
 
   const loadBootstrap = useCallback(async () => {
     const b = await api.bootstrap();
@@ -272,6 +326,15 @@ export default function App() {
   }, [loadBootstrap, syncAssets, loadMesh, detectLocalTools]);
 
   useEffect(() => {
+    // Switching workspaces clears transient room-scoped UI state so nothing leaks across rooms.
+    setLiveTraces({});
+    setLiveStreams({});
+    setReplyTarget(null);
+    setPastedImage(null);
+    setErrorBanner(null);
+    setConfirmKey(null);
+    isNearBottomRef.current = true;
+    setShowScrollBottom(false);
     if (activeRoomId) {
       loadSnapshot(activeRoomId);
     }
@@ -371,14 +434,16 @@ export default function App() {
     void el.offsetWidth;
     el.classList.add("quote-flash");
   }, []);
+  const mcpStates = snapshot?.mcp_states ?? {};
   const leadAgent = useMemo(
     () => agents.find((a) => a.id === room?.lead_agent_id) ?? agents[0] ?? null,
     [agents, room],
   );
-  const workingAgent = useMemo(
-    () => agents.find((a) => a.status === "working" || a.status === "thinking") ?? null,
-    [agents],
+  const workingAgents = useMemo(
+    () => agents.filter((a) => isAgentBusy(a, mcpStates)),
+    [agents, mcpStates],
   );
+  const primaryWorkingAgent = workingAgents[0] ?? null;
 
   // Determine the effective message recipient (mirrors backend hub.rs routing)
   const effectiveTarget = useMemo(() => {
@@ -393,18 +458,12 @@ export default function App() {
         mode: "explicit" as const,
       };
     }
-    if (workingAgent && !replyTarget) {
-      const activeCount = agents.filter(
-        (a) => a.status === "working" || a.status === "thinking",
-      ).length;
-      if (activeCount === 1) {
-        return { label: `@${workingAgent.handle}`, mode: "steer" as const };
-      }
+    if (workingAgents.length === 1 && workingAgents[0].adapter_type !== "mcp_client" && !replyTarget) {
+      return { label: `@${workingAgents[0].handle}`, mode: "steer" as const };
     }
     if (room.collab_mode === "lead" && leadAgent) {
       return { label: `@${leadAgent.handle}`, mode: "lead" as const };
     }
-    const mcpStates = snapshot?.mcp_states ?? {};
     const isRunnable = (a: Agent) =>
       a.adapter_type !== "mcp_client" ||
       mcpStates[a.handle] === "listening" ||
@@ -419,16 +478,22 @@ export default function App() {
     }
     const fallback = agents.find(isRunnable) ?? agents[0];
     return fallback ? { label: `@${fallback.handle}`, mode: "auto" as const } : null;
-  }, [room, agents, input, workingAgent, replyTarget, leadAgent, messages, snapshot?.mcp_states]);
+  }, [room, agents, input, workingAgents, replyTarget, leadAgent, messages, mcpStates]);
 
-  const activeStreamText = workingAgent ? (liveStreams[workingAgent.handle] ?? "") : "";
+  const activeStreamsFingerprint = useMemo(
+    () => workingAgents.map((a) => `${a.handle}:${(liveStreams[a.handle] ?? "").length}`).join("|"),
+    [workingAgents, liveStreams],
+  );
 
+  // Smart auto-scroll: follow new messages/streams ONLY while user is near the bottom.
+  // Never yank the scroll position away while the user is reading earlier messages!
   useEffect(() => {
+    if (!isNearBottomRef.current) return;
     const id = requestAnimationFrame(() => {
       endRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
     });
     return () => cancelAnimationFrame(id);
-  }, [messages.length, workingAgent?.handle, activeStreamText]);
+  }, [messages.length, activeStreamsFingerprint]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -570,17 +635,25 @@ export default function App() {
   }
 
   async function handleSend() {
-    if (!room || !input.trim()) return;
-    const text = input.trim();
+    if (!room || (!input.trim() && !pastedImage)) return;
+    const rawInput = input;
+    const text = input.trim() || "请看附带截图";
     const img = pastedImage;
-    const replyId = replyTarget?.id ?? null;
+    const reply = replyTarget;
+    const replyId = reply?.id ?? null;
     setInput("");
     setPastedImage(null);
     setReplyTarget(null);
     setErrorBanner(null);
+    isNearBottomRef.current = true;
+    setShowScrollBottom(false);
     try {
       await api.postMessage(room.id, text, img, replyId);
     } catch (e) {
+      // Restore unsent draft & attachment on failure so user never loses typed content.
+      setInput(rawInput);
+      setPastedImage(img);
+      setReplyTarget(reply);
       setErrorBanner(String(e));
     }
   }
@@ -976,6 +1049,12 @@ export default function App() {
                       <button
                         onClick={async (e) => {
                           e.stopPropagation();
+                          const ck = `del-room:${r.id}`;
+                          if (confirmKey !== ck) {
+                            setConfirmKey(ck);
+                            return;
+                          }
+                          setConfirmKey(null);
                           await api.deleteRoom(r.id);
                           if (activeRoomId === r.id) {
                             setActiveRoomId(null);
@@ -983,10 +1062,14 @@ export default function App() {
                           }
                           await loadBootstrap();
                         }}
-                        title="删除工作区"
-                        className="hidden group-hover:inline-flex p-0.5 rounded hover:bg-[var(--bg)] text-[var(--muted)] hover:text-[#ef4444]"
+                        title={confirmKey === `del-room:${r.id}` ? "再次点击确认删除工作区" : "删除工作区"}
+                        className={
+                          confirmKey === `del-room:${r.id}`
+                            ? "inline-flex items-center px-1.5 py-0.5 rounded bg-[#ef4444]/15 text-[#ef4444] text-[10px] font-medium"
+                            : "hidden group-hover:inline-flex p-0.5 rounded hover:bg-[var(--bg)] text-[var(--muted)] hover:text-[#ef4444]"
+                        }
                       >
-                        <X className="w-3 h-3" />
+                        {confirmKey === `del-room:${r.id}` ? "确认?" : <X className="w-3 h-3" />}
                       </button>
                     </span>
                   </div>
@@ -1186,13 +1269,23 @@ export default function App() {
                               <button
                                 onClick={async (e) => {
                                   e.stopPropagation();
+                                  const ck = `del-agent:${a.id}`;
+                                  if (confirmKey !== ck) {
+                                    setConfirmKey(ck);
+                                    return;
+                                  }
+                                  setConfirmKey(null);
                                   await api.removeAgent(room.id, a.id);
                                   await loadSnapshot(room.id);
                                 }}
-                                title="移出房间"
-                                className="p-0.5 rounded hover:bg-[var(--bg)] text-[var(--muted)] hover:text-[#ef4444]"
+                                title={confirmKey === `del-agent:${a.id}` ? "再次点击确认移出房间" : "移出房间"}
+                                className={
+                                  confirmKey === `del-agent:${a.id}`
+                                    ? "px-1.5 py-0.5 rounded bg-[#ef4444]/15 text-[#ef4444] text-[10px] font-medium"
+                                    : "p-0.5 rounded hover:bg-[var(--bg)] text-[var(--muted)] hover:text-[#ef4444]"
+                                }
                               >
-                                <X className="w-3 h-3" />
+                                {confirmKey === `del-agent:${a.id}` ? "确认?" : <X className="w-3 h-3" />}
                               </button>
                             </div>
                             <span
@@ -1384,7 +1477,7 @@ export default function App() {
                   {idx > 0 && <span className="text-[var(--border)]">/</span>}
                   <span
                     className={
-                      a.status === "working" || a.status === "thinking"
+                      isAgentBusy(a, mcpStates)
                         ? "px-1.5 py-0.5 rounded bg-[#eab308]/15 text-[#eab308] font-medium"
                         : ""
                     }
@@ -1397,15 +1490,31 @@ export default function App() {
             {room && messages.length > 0 && (
               <button
                 onClick={async () => {
+                  const ck = `clear-room:${room.id}`;
+                  if (confirmKey !== ck) {
+                    setConfirmKey(ck);
+                    return;
+                  }
+                  setConfirmKey(null);
                   await api.clearRoomMessages(room.id);
                   setLiveTraces({});
                   setLiveStreams({});
+                  setReplyTarget(null);
                   await loadSnapshot(room.id);
                 }}
-                title="清空当前房间会话记录与上下文记忆"
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[var(--muted)] hover:text-[#ef4444] hover:bg-[#ef4444]/10 shrink-0 transition"
+                title={
+                  confirmKey === `clear-room:${room.id}`
+                    ? "再次点击确认清空全部消息与上下文记忆"
+                    : "清空当前房间会话记录与上下文记忆"
+                }
+                className={
+                  confirmKey === `clear-room:${room.id}`
+                    ? "inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#ef4444]/15 text-[#ef4444] font-medium shrink-0 transition"
+                    : "inline-flex items-center gap-1 px-2 py-0.5 rounded text-[var(--muted)] hover:text-[#ef4444] hover:bg-[#ef4444]/10 shrink-0 transition"
+                }
               >
-                <Trash2 className="w-3 h-3" /> 清空会话
+                <Trash2 className="w-3 h-3" />{" "}
+                {confirmKey === `clear-room:${room.id}` ? "确认清空?" : "清空会话"}
               </button>
             )}
           </div>
@@ -1419,15 +1528,19 @@ export default function App() {
 
           {/* Messages + Hermes-style Dynamic Dot Minimap */}
           <div className="relative flex-1 min-h-0 flex">
-            <div className="flex-1 min-h-0 p-3.5 pr-6 space-y-3 overflow-y-auto scrollbar-none select-text">
+            <div
+              ref={scrollContainerRef}
+              onScroll={handleChatScroll}
+              className="flex-1 min-h-0 p-3.5 pr-6 space-y-3 overflow-y-auto scrollbar-none select-text"
+            >
               {!room ? (
                 <div className="h-full flex flex-col items-center justify-center text-center gap-3 text-xs text-[var(--muted)]">
-                  <p>选择一个本地 Git 仓库创建 Agora 协作房间</p>
+                  <p>新建一个工作区开始多 Agent 协作（支持纯聊天或绑定本地目录）</p>
                   <button
                     onClick={() => setNewRoomOpen(true)}
                     className="px-3.5 py-2 rounded-lg bg-[var(--primary)] text-white font-medium"
                   >
-                    新建项目工作区
+                    新建工作区
                   </button>
                 </div>
               ) : (
@@ -1447,40 +1560,69 @@ export default function App() {
                     </div>
                   ))}
 
-                  {/* Borderless Antigravity-style Working shimmer + live streaming preview */}
-                  {workingAgent && (() => {
-                    const traces = liveTraces[workingAgent.handle] ?? [];
-                    const latest = traces[traces.length - 1];
-                    const streamText = liveStreams[workingAgent.handle] ?? "";
-                    return (
-                      <div className="pl-1 py-1 space-y-2">
-                        <div className="flex items-center gap-2.5 text-xs">
-                          <span className="shimmer-text font-medium tracking-tight">
-                            @{workingAgent.handle} · Working
-                          </span>
-                          {latest && (
-                            <span className="text-[11px] text-[var(--muted)]/80 truncate max-w-[60%]">
-                              [{latest.tool}] {latest.summary}
+                  {/* Concurrent Multi-Agent Working Indicators + Unified Live Streaming Preview */}
+                  {workingAgents.length > 0 && (
+                    <div className="space-y-2.5 pt-0.5">
+                      {workingAgents.map((agent) => {
+                        const traces = liveTraces[agent.handle] ?? [];
+                        const latest = traces[traces.length - 1];
+                        const streamText = liveStreams[agent.handle] ?? "";
+                        const hasStream = streamText.trim().length > 0;
+                        if (hasStream) {
+                          return (
+                            <div key={agent.id} className="flex gap-2.5 items-start">
+                              <div className="w-6 h-6 rounded-md bg-[var(--bg)] border border-[var(--primary)]/40 flex items-center justify-center text-[11px] font-semibold tracking-tight shrink-0 mt-0.5">
+                                {initials(agent.handle)}
+                              </div>
+                              <div className="flex-1 min-w-0 rounded-xl border border-dashed border-[var(--primary)]/45 bg-[var(--card)]/80 p-3 text-xs space-y-2">
+                                <div className="flex items-center justify-between gap-2 text-[11px]">
+                                  <span className="inline-flex items-center gap-2 min-w-0">
+                                    <span className="shimmer-text font-semibold tracking-tight shrink-0">
+                                      @{agent.handle} · Working
+                                    </span>
+                                    {latest && (
+                                      <span className="text-[var(--muted)]/85 truncate">
+                                        [{latest.tool}] {latest.summary}
+                                      </span>
+                                    )}
+                                  </span>
+                                  <span className="px-1.5 py-0.5 rounded bg-[var(--primary)]/12 text-[var(--primary)] text-[10px] font-medium shrink-0">
+                                    生成中 · 实时预览
+                                  </span>
+                                </div>
+                                <MarkdownBody text={streamText} />
+                              </div>
+                            </div>
+                          );
+                        }
+                        return (
+                          <div key={agent.id} className="pl-1 py-0.5 flex items-center gap-2.5 text-xs">
+                            <span className="shimmer-text font-medium tracking-tight shrink-0">
+                              @{agent.handle} · Working
                             </span>
-                          )}
-                        </div>
-                        {streamText.trim().length > 0 && (
-                          <div className="flex gap-2.5 items-start">
-                            <div className="w-6 h-6 rounded-md bg-[var(--bg)] border border-[var(--border)] flex items-center justify-center text-[11px] font-semibold tracking-tight shrink-0 mt-0.5">
-                              {initials(workingAgent.handle)}
-                            </div>
-                            <div className="flex-1 min-w-0 rounded-xl border border-[var(--border)]/70 bg-[var(--card)]/75 p-3 text-xs">
-                              <MarkdownBody text={streamText} />
-                            </div>
+                            {latest && (
+                              <span className="text-[11px] text-[var(--muted)]/80 truncate max-w-[65%]">
+                                [{latest.tool}] {latest.summary}
+                              </span>
+                            )}
                           </div>
-                        )}
-                      </div>
-                    );
-                  })()}
+                        );
+                      })}
+                    </div>
+                  )}
                   <div ref={endRef} />
                 </>
               )}
             </div>
+
+            {showScrollBottom && (
+              <button
+                onClick={() => scrollToBottom("smooth")}
+                className="absolute right-6 bottom-3 z-20 inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-[var(--border)] bg-[var(--card)]/95 shadow-md text-[11px] text-[var(--fg)] hover:border-[var(--primary)] hover:text-[var(--primary)] transition"
+              >
+                <ArrowDown className="w-3 h-3" /> 回到最新
+              </button>
+            )}
 
             {/* Dynamic conversation-length dot minimap (scales with messages.length, max 24 dots) */}
             {room && messages.length > 0 && (
@@ -1581,9 +1723,26 @@ export default function App() {
               </div>
             )}
             {pastedImage && (
-              <div className="mb-2 px-2 py-1 rounded bg-[var(--bg)] border border-[var(--border)] text-xs flex items-center justify-between text-[var(--muted)]">
-                <span className="truncate">已附带截图: {pastedImage}</span>
-                <button onClick={() => setPastedImage(null)}>移除</button>
+              <div className="mb-2 px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] text-xs flex items-center justify-between gap-2 text-[var(--muted)]">
+                <div className="flex items-center gap-2 min-w-0">
+                  {pastedPreview && (
+                    <img
+                      src={pastedPreview}
+                      alt="附带截图预览"
+                      className="w-10 h-10 rounded object-cover border border-[var(--border)] shrink-0"
+                    />
+                  )}
+                  <span className="truncate font-mono text-[11px]">
+                    {pastedImage.split(/[\\/]/).pop()}
+                  </span>
+                </div>
+                <button
+                  onClick={() => setPastedImage(null)}
+                  title="移除图片"
+                  className="p-0.5 rounded hover:bg-[var(--card)] hover:text-[var(--fg)] shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
               </div>
             )}
             <div className="rounded-lg border border-[var(--border)] bg-[var(--bg)] p-2 focus-within:border-[var(--primary)] transition">
@@ -1594,6 +1753,8 @@ export default function App() {
                 onChange={(e) => setInput(e.target.value)}
                 onPaste={handlePaste}
                 onKeyDown={(e) => {
+                  // Guard Chinese/CJK IME composition so pressing Enter to confirm pinyin never misfires Send.
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
                     handleSend();
@@ -1601,9 +1762,11 @@ export default function App() {
                 }}
                 disabled={!room}
                 placeholder={
-                  workingAgent
-                    ? `直接发消息纠偏 @${workingAgent.handle}，或 @ 指定其他成员...`
-                    : "发消息，Shift+Enter 换行，支持粘贴代码或截图..."
+                  workingAgents.length === 1 && primaryWorkingAgent?.adapter_type !== "mcp_client"
+                    ? `直接发消息纠偏 @${primaryWorkingAgent?.handle}，或 @ 指定其他成员...`
+                    : workingAgents.length > 0
+                      ? `${workingAgents.map((a) => `@${a.handle}`).join(" ")} 正在执行中，输入消息或 @ 指定成员...`
+                      : "发消息，Shift+Enter 换行，支持粘贴代码或截图..."
                 }
                 className="w-full bg-transparent text-xs leading-relaxed px-1 pb-1.5 resize-none max-h-[132px] overflow-y-auto scroll-thin focus:outline-none disabled:opacity-50"
               />
@@ -1674,18 +1837,24 @@ export default function App() {
                   </button>
                 </div>
                 <div className="flex items-center gap-1.5">
-                  {workingAgent && (
+                  {workingAgents.length > 0 && (
                     <button
                       disabled={!room}
-                      onClick={() => room && api.stopRoom(room.id)}
-                      title="立即中止正在运行的 Agent 任务"
+                      onClick={async () => {
+                        if (!room) return;
+                        await api.stopRoom(room.id);
+                        setLiveStreams({});
+                        setLiveTraces({});
+                        await loadSnapshot(room.id);
+                      }}
+                      title="立即中止所有正在运行的任务并复位状态"
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#ef4444]/40 text-[#ef4444] hover:bg-[#ef4444]/10 font-medium"
                     >
                       <Square className="w-3 h-3" /> 中止
                     </button>
                   )}
                   <button
-                    disabled={!room || !input.trim()}
+                    disabled={!room || (!input.trim() && !pastedImage)}
                     onClick={handleSend}
                     className="inline-flex items-center gap-1 px-3 py-1 rounded-md bg-[var(--primary)] text-white font-medium hover:opacity-90 disabled:opacity-40"
                   >
@@ -1726,8 +1895,14 @@ export default function App() {
 
       {/* Add Universal Harness / Remote Node Agent Modal */}
       {addAgentOpen && (
-        <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50">
-          <div className="w-[430px] rounded-xl border border-[var(--border)] bg-[var(--card)] p-4 space-y-3 text-xs shadow-2xl">
+        <div
+          onClick={() => setAddAgentOpen(false)}
+          className="fixed inset-0 bg-black/60 flex items-center justify-center z-50"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-[430px] rounded-xl border border-[var(--border)] bg-[var(--card)] p-4 space-y-3 text-xs shadow-2xl"
+          >
             <div className="font-semibold text-sm">添加协作成员（全 Harness / 跨机节点）</div>
             <div className="space-y-1">
               <label className="text-[var(--muted)]">成员 Handle（无需 @）</label>

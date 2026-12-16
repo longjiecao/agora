@@ -1,10 +1,63 @@
-import React, { useState } from "react";
-import { Check, ChevronDown, Copy, CornerUpLeft } from "lucide-react";
+import React, { useEffect, useState } from "react";
+import { Check, ChevronDown, Copy, CornerUpLeft, Image as ImageIcon } from "lucide-react";
+import { openPath } from "@tauri-apps/plugin-opener";
+import { api } from "../api";
 import type { DecisionOption, DispatchPlan, Message } from "../types";
 
 function initials(handle: string): string {
   const clean = handle.replace(/^hermes-/, "");
   return clean.slice(0, 2).toUpperCase();
+}
+
+function formatMsgTime(ts: number): string {
+  if (!ts) return "";
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+function AttachedImagePreview({ path }: { path: string }) {
+  const [src, setSrc] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .readImageDataUrl(path)
+      .then((url) => !cancelled && setSrc(url))
+      .catch(() => !cancelled && setSrc(null));
+    return () => {
+      cancelled = true;
+    };
+  }, [path]);
+
+  const fileName = path.split(/[\\/]/).pop() ?? path;
+  if (src) {
+    return (
+      <button
+        type="button"
+        onClick={() => openPath(path).catch(() => {})}
+        title={`点击查看大图: ${fileName}`}
+        className="mt-1.5 block rounded-lg overflow-hidden border border-white/25 hover:opacity-95 transition text-left"
+      >
+        <img
+          src={src}
+          alt={fileName}
+          className="max-h-44 max-w-full object-contain bg-black/15"
+        />
+      </button>
+    );
+  }
+  return (
+    <button
+      type="button"
+      onClick={() => openPath(path).catch(() => {})}
+      title={path}
+      className="mt-1.5 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-black/15 text-[11px] opacity-90 hover:opacity-100"
+    >
+      <ImageIcon className="w-3 h-3 shrink-0" />
+      <span className="truncate max-w-[240px]">{fileName}</span>
+    </button>
+  );
 }
 
 /** Lightweight inline formatter: **bold** and `inline code`. */
@@ -112,7 +165,7 @@ interface MessageItemProps {
   quotedMessage?: Message | null;
   onApprovePlan: (roomId: string, msgId: string) => void;
   onResolveDecision: (roomId: string, msgId: string, choiceId: string) => void;
-  onCopyWakeup: () => void;
+  onCopyWakeup: (handle?: string) => void;
   onQuote: (message: Message) => void;
   onJumpToMessage: (msgId: string) => void;
 }
@@ -129,17 +182,28 @@ export const MessageItem = React.memo(function MessageItem({
 }: MessageItemProps) {
   // Local expanded state so clicking "执行日志" re-renders ONLY this single card (< 0.5ms)
   const [traceOpen, setTraceOpen] = useState(false);
+  const [msgCopied, setMsgCopied] = useState(false);
+
+  const imagePath =
+    typeof m.detail?.image_path === "string" && m.detail.image_path.trim()
+      ? m.detail.image_path
+      : null;
 
   if (m.sender_handle === "human") {
     return (
       <div className="group flex justify-end items-start gap-1.5">
-        <button
-          onClick={() => onQuote(m)}
-          title="引用此消息"
-          className="hidden group-hover:inline-flex items-center gap-0.5 mt-1.5 px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] text-[10px] text-[var(--muted)] hover:text-[var(--fg)] hover:border-[var(--primary)] shrink-0"
-        >
-          <CornerUpLeft className="w-3 h-3" /> 引用
-        </button>
+        <div className="hidden group-hover:flex items-center gap-1 mt-1.5 shrink-0">
+          <span className="text-[10px] text-[var(--muted)] tabular-nums">
+            {formatMsgTime(m.created_at)}
+          </span>
+          <button
+            onClick={() => onQuote(m)}
+            title="引用此消息"
+            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] text-[10px] text-[var(--muted)] hover:text-[var(--fg)] hover:border-[var(--primary)]"
+          >
+            <CornerUpLeft className="w-3 h-3" /> 引用
+          </button>
+        </div>
         <div className="max-w-[82%] space-y-1">
           {m.reply_to_id && (
             <button
@@ -157,6 +221,7 @@ export const MessageItem = React.memo(function MessageItem({
           )}
           <div className="rounded-xl rounded-tr-sm px-3.5 py-2 bg-[var(--primary)] text-white text-xs leading-relaxed whitespace-pre-wrap break-words">
             {m.summary_text}
+            {imagePath && <AttachedImagePreview path={imagePath} />}
           </div>
         </div>
       </div>
@@ -256,16 +321,40 @@ export const MessageItem = React.memo(function MessageItem({
       </div>
       <div className="flex-1 min-w-0 rounded-xl border border-[var(--border)] bg-[var(--card)] p-3 text-xs space-y-2">
         <div className="flex items-center justify-between gap-2">
-          <span className="font-semibold">@{m.sender_handle}</span>
+          <div className="inline-flex items-center gap-2 min-w-0">
+            <span className="font-semibold">@{m.sender_handle}</span>
+            <span className="text-[10px] text-[var(--muted)]/75 tabular-nums">
+              {formatMsgTime(m.created_at)}
+            </span>
+          </div>
           <div className="flex items-center gap-1.5 shrink-0">
             {m.msg_type !== "status_capsule" && (
-              <button
-                onClick={() => onQuote(m)}
-                title="引用此消息并附带上下文交给其他成员"
-                className="hidden group-hover:inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[10px] text-[var(--muted)] hover:text-[var(--fg)] hover:border-[var(--primary)]"
-              >
-                <CornerUpLeft className="w-3 h-3" /> 引用
-              </button>
+              <>
+                <button
+                  onClick={() => {
+                    navigator.clipboard.writeText(m.summary_text).then(() => {
+                      setMsgCopied(true);
+                      setTimeout(() => setMsgCopied(false), 1600);
+                    });
+                  }}
+                  title="复制整条消息"
+                  className="hidden group-hover:inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[10px] text-[var(--muted)] hover:text-[var(--fg)] hover:border-[var(--primary)]"
+                >
+                  {msgCopied ? (
+                    <Check className="w-3 h-3 text-[#22c55e]" />
+                  ) : (
+                    <Copy className="w-3 h-3" />
+                  )}
+                  <span>{msgCopied ? "已复制" : "复制"}</span>
+                </button>
+                <button
+                  onClick={() => onQuote(m)}
+                  title="引用此消息并附带上下文交给其他成员"
+                  className="hidden group-hover:inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[10px] text-[var(--muted)] hover:text-[var(--fg)] hover:border-[var(--primary)]"
+                >
+                  <CornerUpLeft className="w-3 h-3" /> 引用
+                </button>
+              </>
             )}
             {trace.length > 0 && (
               <button
@@ -297,7 +386,10 @@ export const MessageItem = React.memo(function MessageItem({
         {m.sender_handle === "system" && m.summary_text.includes("未连接 MCP") && (
           <div className="pt-1">
             <button
-              onClick={onCopyWakeup}
+              onClick={() => {
+                const targetHandle = m.summary_text.match(/@([a-zA-Z0-9_-]+)/)?.[1];
+                onCopyWakeup(targetHandle);
+              }}
               className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--primary)] text-[11px] font-medium"
             >
               <Copy className="w-3 h-3" /> 复制指令
