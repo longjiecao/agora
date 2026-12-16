@@ -268,9 +268,7 @@ impl AgentRunner for GenericCliRunner {
                 );
             }
             full_prompt.push_str(&req.prompt);
-            full_prompt.push_str(
-                "\n\n【协作规范】若遇到根本性需求歧义、权限受限或无法独立解决的阻塞，请在回复中明确 @human 说明卡点与可选方案。最终回复控制在 500 字以内。",
-            );
+            full_prompt.push_str(crate::runner::GROUP_CHAT_MENTION_RULES);
 
             let _ = tx.send(AgentEvent::StatusChanged {
                 status: AgentStatus::Thinking,

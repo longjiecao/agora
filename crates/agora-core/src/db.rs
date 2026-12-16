@@ -49,7 +49,8 @@ const ROOM_COLS: &str = "id, name, repo_path, base_branch, collab_mode, lead_age
      max_auto_hops, anti_sycophancy, rolling_summary, worktree_env_files, local_only, status, \
      created_at";
 const AGENT_COLS: &str = "id, room_id, handle, display_name, adapter_type, model, reasoning, \
-     write_mode, system_prompt, external_session_id, adapter_config_json, capabilities_json, status";
+     write_mode, system_prompt, external_session_id, adapter_config_json, capabilities_json, status, \
+     last_seen_seq";
 const WORKTREE_COLS: &str = "id, room_id, agent_id, branch_name, worktree_path, base_commit, \
      verify_status, verify_summary_json, status, created_at";
 const CHAIN_COLS: &str = "id, room_id, root_message_id, auto_hops, status, pending_plan_json, \
@@ -113,6 +114,7 @@ fn agent_from_row(row: &rusqlite::Row) -> rusqlite::Result<Agent> {
         adapter_config: json_or_default(&cfg),
         capabilities: json_or_default(&caps),
         status: AgentStatus::parse(&row.get::<_, String>("status")?),
+        last_seen_seq: row.get::<_, i64>("last_seen_seq").unwrap_or(0),
     })
 }
 
@@ -331,6 +333,14 @@ impl Db {
             "ALTER TABLE rooms ADD COLUMN local_only INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE agents ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE agents ADD COLUMN last_seen_seq INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(())
     }
 
@@ -432,6 +442,20 @@ impl Db {
         Ok(())
     }
 
+    pub fn update_room_repo_path(
+        &self,
+        room_id: &str,
+        repo_path: &str,
+        base_branch: &str,
+    ) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE rooms SET repo_path = ?2, base_branch = ?3 WHERE id = ?1",
+            params![room_id, repo_path, base_branch],
+        )?;
+        Ok(())
+    }
+
     pub fn update_room_status(&self, room_id: &str, status: RoomStatus) -> Result<()> {
         let conn = self.conn()?;
         conn.execute(
@@ -453,6 +477,27 @@ impl Db {
     pub fn delete_room(&self, room_id: &str) -> Result<()> {
         let conn = self.conn()?;
         conn.execute("DELETE FROM rooms WHERE id = ?1", params![room_id])?;
+        Ok(())
+    }
+
+    pub fn delete_agent(&self, agent_id: &str) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute("DELETE FROM agents WHERE id = ?1", params![agent_id])?;
+        Ok(())
+    }
+
+    pub fn clear_room_messages(&self, room_id: &str) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute("DELETE FROM messages WHERE room_id = ?1", params![room_id])?;
+        conn.execute("DELETE FROM turn_chains WHERE room_id = ?1", params![room_id])?;
+        conn.execute(
+            "UPDATE rooms SET rolling_summary = '', status = 'idle' WHERE id = ?1",
+            params![room_id],
+        )?;
+        conn.execute(
+            "UPDATE agents SET external_session_id = NULL, status = 'idle', last_seen_seq = 0 WHERE room_id = ?1",
+            params![room_id],
+        )?;
         Ok(())
     }
 
@@ -480,6 +525,7 @@ impl Db {
             adapter_config: serde_json::json!({}),
             capabilities: serde_json::json!({}),
             status: AgentStatus::Idle,
+            last_seen_seq: 0,
         };
 
         // `@agy` is the lead agent (referenced by rooms.lead_agent_id).
@@ -573,12 +619,23 @@ impl Db {
     pub fn list_agents(&self, room_id: &str) -> Result<Vec<Agent>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(&format!(
-            "SELECT {AGENT_COLS} FROM agents WHERE room_id = ?1 ORDER BY handle ASC"
+            "SELECT {AGENT_COLS} FROM agents WHERE room_id = ?1 ORDER BY sort_order ASC, rowid ASC"
         ))?;
         let rows = stmt
             .query_map(params![room_id], agent_from_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    pub fn reorder_agents(&self, room_id: &str, agent_ids: &[String]) -> Result<()> {
+        let conn = self.conn()?;
+        for (idx, aid) in agent_ids.iter().enumerate() {
+            conn.execute(
+                "UPDATE agents SET sort_order = ?1 WHERE id = ?2 AND room_id = ?3",
+                params![idx as i64, aid, room_id],
+            )?;
+        }
+        Ok(())
     }
 
     pub fn get_agent_by_handle(&self, room_id: &str, handle: &str) -> Result<Option<Agent>> {
@@ -607,6 +664,26 @@ impl Db {
         conn.execute(
             "UPDATE agents SET external_session_id = ?2 WHERE id = ?1",
             params![agent_id, session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_agent_write_mode(&self, agent_id: &str, mode: WriteMode) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE agents SET write_mode = ?2 WHERE id = ?1",
+            params![agent_id, mode.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Monotonically advance an agent's read watermark (`MAX(last_seen_seq, seq)`).
+    /// Concurrent or older exiting runs can never regress the cursor.
+    pub fn advance_agent_seen_seq(&self, agent_id: &str, seq: i64) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE agents SET last_seen_seq = MAX(last_seen_seq, ?2) WHERE id = ?1",
+            params![agent_id, seq],
         )?;
         Ok(())
     }
@@ -836,6 +913,132 @@ impl Db {
         }
         rows.reverse();
         Ok(rows)
+    }
+
+    /// Latest SQLite `rowid` sequence number for messages in a room (0 if empty).
+    pub fn latest_room_message_seq(&self, room_id: &str) -> Result<i64> {
+        let conn = self.conn()?;
+        let seq: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(rowid), 0) FROM messages WHERE room_id = ?1",
+            params![room_id],
+            |row| row.get(0),
+        )?;
+        Ok(seq)
+    }
+
+    pub fn get_message_seq(&self, msg_id: &str) -> Result<Option<i64>> {
+        let conn = self.conn()?;
+        let seq = conn
+            .query_row(
+                "SELECT rowid FROM messages WHERE id = ?1",
+                params![msg_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(seq)
+    }
+
+    /// Strictly ordered unread delta messages (`rowid > after_seq`), filtering out
+    /// transient UI `status_capsule` noise. Returns `(rowid, Message)` in ascending order.
+    pub fn list_messages_after_seq(
+        &self,
+        room_id: &str,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, Message)>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT rowid AS _seq, {MESSAGE_COLS} FROM messages
+             WHERE room_id = ?1 AND rowid > ?2 AND msg_type != 'status_capsule'
+             ORDER BY rowid ASC LIMIT ?3"
+        ))?;
+        let rows = stmt
+            .query_map(params![room_id, after_seq, limit], |row| {
+                Ok((row.get::<_, i64>("_seq")?, message_from_row(row)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Recent substantive messages (excluding `status_capsule`) in chronological order,
+    /// used for cold-start or stateless API agents.
+    pub fn list_recent_substantive_messages(
+        &self,
+        room_id: &str,
+        limit: usize,
+    ) -> Result<Vec<(i64, Message)>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT rowid AS _seq, {MESSAGE_COLS} FROM messages
+             WHERE room_id = ?1 AND msg_type != 'status_capsule'
+             ORDER BY rowid DESC LIMIT ?2"
+        ))?;
+        let mut rows = stmt
+            .query_map(params![room_id, limit], |row| {
+                Ok((row.get::<_, i64>("_seq")?, message_from_row(row)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    /// Anchor neighborhood window around a quoted message (`before_n` prior substantive messages
+    /// + the anchor message itself + `after_n` subsequent substantive messages), strictly ordered.
+    pub fn list_messages_around_id(
+        &self,
+        room_id: &str,
+        target_msg_id: &str,
+        before_n: usize,
+        after_n: usize,
+    ) -> Result<Vec<(i64, Message)>> {
+        let conn = self.conn()?;
+        let anchor_seq: Option<i64> = conn
+            .query_row(
+                "SELECT rowid FROM messages WHERE room_id = ?1 AND id = ?2",
+                params![room_id, target_msg_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(seq) = anchor_seq else {
+            return Ok(Vec::new());
+        };
+
+        let mut before_stmt = conn.prepare(&format!(
+            "SELECT rowid AS _seq, {MESSAGE_COLS} FROM messages
+             WHERE room_id = ?1 AND rowid < ?2 AND msg_type != 'status_capsule'
+             ORDER BY rowid DESC LIMIT ?3"
+        ))?;
+        let mut before = before_stmt
+            .query_map(params![room_id, seq, before_n], |row| {
+                Ok((row.get::<_, i64>("_seq")?, message_from_row(row)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        before.reverse();
+
+        let anchor = conn.query_row(
+            &format!(
+                "SELECT rowid AS _seq, {MESSAGE_COLS} FROM messages WHERE room_id = ?1 AND rowid = ?2"
+            ),
+            params![room_id, seq],
+            |row| Ok((row.get::<_, i64>("_seq")?, message_from_row(row)?)),
+        )?;
+
+        let mut after_stmt = conn.prepare(&format!(
+            "SELECT rowid AS _seq, {MESSAGE_COLS} FROM messages
+             WHERE room_id = ?1 AND rowid > ?2 AND msg_type != 'status_capsule'
+             ORDER BY rowid ASC LIMIT ?3"
+        ))?;
+        let after = after_stmt
+            .query_map(params![room_id, seq, after_n], |row| {
+                Ok((row.get::<_, i64>("_seq")?, message_from_row(row)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut out = Vec::with_capacity(before.len() + 1 + after.len());
+        out.extend(before);
+        out.push(anchor);
+        out.extend(after);
+        Ok(out)
     }
 
     /// Unresolved `dispatch_plan` / `decision_card` messages, optionally

@@ -15,7 +15,7 @@ use agora_core::mesh::{apply_remote_patch, PairingCodeInfo, RemoteDiffRecord, Re
 use agora_core::models::*;
 use agora_core::runners::generic_cli::{detect_installed_harnesses, DetectedHarness};
 use agora_core::worktree::{
-    self, CheckpointInfo, MergeOutcome, MergePrecheck, WorktreeDiff,
+    self, CheckpointInfo, MergeOutcome, MergePrecheck, MergeStrategy, WorktreeDiff,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -36,6 +36,8 @@ struct RoomSnapshot {
     messages: Vec<Message>,
     worktrees: Vec<WorktreeRecord>,
     pending_decisions: Vec<Message>,
+    online_mcp_handles: Vec<String>,
+    mcp_states: std::collections::HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -90,14 +92,28 @@ fn cmd_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayload, String>
 }
 
 #[tauri::command]
-fn cmd_create_room(
+async fn cmd_create_room(
     state: State<'_, AppState>,
     name: String,
     repo_path: String,
 ) -> Result<Room, String> {
-    state
-        .hub
-        .create_room_with_defaults(&name, &repo_path)
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || hub.create_room_with_defaults(&name, &repo_path))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_update_room_repo_path(
+    state: State<'_, AppState>,
+    room_id: String,
+    repo_path: String,
+) -> Result<Room, String> {
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || hub.update_room_repo_path(&room_id, &repo_path))
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
 }
 
@@ -132,12 +148,15 @@ fn cmd_get_room_snapshot(
         .db
         .list_pending_decisions(Some(&room_id))
         .map_err(|e| e.to_string())?;
+    let mcp_states = state.hub.mcp_presence_states(&agents);
     Ok(RoomSnapshot {
         room,
         agents,
         messages,
         worktrees,
         pending_decisions,
+        online_mcp_handles: state.hub.list_online_mcp_handles(),
+        mcp_states,
     })
 }
 
@@ -181,15 +200,109 @@ fn cmd_update_room_settings(
 
 #[tauri::command]
 fn cmd_add_agent(state: State<'_, AppState>, agent: Agent) -> Result<Agent, String> {
+    let is_remote = agent
+        .adapter_config
+        .get("node_id")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
     state
         .hub
         .db
         .upsert_agent(&agent)
         .map_err(|e| e.to_string())?;
+    // Adding a remote agent naturally unlocks cross-machine mode for that room
+    if is_remote {
+        let _ = state.hub.db.set_room_local_only(&agent.room_id, false);
+    }
     state.hub.emit(agora_core::hub::HubEvent::RoomUpdated {
         room_id: agent.room_id.clone(),
     });
     Ok(agent)
+}
+
+#[tauri::command]
+fn cmd_remove_agent(
+    state: State<'_, AppState>,
+    room_id: String,
+    agent_id: String,
+) -> Result<(), String> {
+    state
+        .hub
+        .db
+        .delete_agent(&agent_id)
+        .map_err(|e| e.to_string())?;
+    state.hub.emit(HubEvent::RoomUpdated { room_id });
+    Ok(())
+}
+
+#[tauri::command]
+fn cmd_reorder_agents(
+    state: State<'_, AppState>,
+    room_id: String,
+    agent_ids: Vec<String>,
+) -> Result<(), String> {
+    state
+        .hub
+        .db
+        .reorder_agents(&room_id, &agent_ids)
+        .map_err(|e| e.to_string())?;
+    state.hub.emit(HubEvent::RoomUpdated { room_id });
+    Ok(())
+}
+
+#[tauri::command]
+fn cmd_set_agent_strict_review(
+    state: State<'_, AppState>,
+    room_id: String,
+    agent_id: String,
+    strict: bool,
+) -> Result<(), String> {
+    let agents = state
+        .hub
+        .db
+        .list_agents(&room_id)
+        .map_err(|e| e.to_string())?;
+    let mut target = agents
+        .into_iter()
+        .find(|a| a.id == agent_id)
+        .ok_or_else(|| "agent not found".to_string())?;
+    if let Some(obj) = target.adapter_config.as_object_mut() {
+        obj.insert("strict_review".to_string(), serde_json::json!(strict));
+    } else {
+        target.adapter_config = serde_json::json!({ "strict_review": strict });
+    }
+    state
+        .hub
+        .db
+        .upsert_agent(&target)
+        .map_err(|e| e.to_string())?;
+    state.hub.emit(HubEvent::RoomUpdated { room_id });
+    Ok(())
+}
+
+#[tauri::command]
+fn cmd_delete_room(state: State<'_, AppState>, room_id: String) -> Result<(), String> {
+    let _ = state.hub.stop_room(&room_id);
+    state
+        .hub
+        .db
+        .delete_room(&room_id)
+        .map_err(|e| e.to_string())?;
+    state.hub.emit(HubEvent::RoomUpdated { room_id });
+    Ok(())
+}
+
+#[tauri::command]
+fn cmd_clear_room_messages(state: State<'_, AppState>, room_id: String) -> Result<(), String> {
+    let _ = state.hub.stop_room(&room_id);
+    state
+        .hub
+        .db
+        .clear_room_messages(&room_id)
+        .map_err(|e| e.to_string())?;
+    state.hub.emit(HubEvent::RoomUpdated { room_id });
+    Ok(())
 }
 
 #[tauri::command]
@@ -198,11 +311,28 @@ async fn cmd_post_message(
     room_id: String,
     text: String,
     image_path: Option<String>,
+    reply_to_id: Option<String>,
 ) -> Result<Message, String> {
     state
         .hub
-        .post_human_message(&room_id, &text, image_path)
+        .post_human_message_with_reply(&room_id, &text, image_path, reply_to_id)
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cmd_set_agent_write_mode(
+    state: State<'_, AppState>,
+    room_id: String,
+    agent_id: String,
+    write_mode: WriteMode,
+) -> Result<(), String> {
+    state
+        .hub
+        .db
+        .update_agent_write_mode(&agent_id, write_mode)
+        .map_err(|e| e.to_string())?;
+    state.hub.emit(HubEvent::RoomUpdated { room_id });
+    Ok(())
 }
 
 #[tauri::command]
@@ -250,39 +380,96 @@ fn cmd_stop_room(state: State<'_, AppState>, room_id: String) -> Result<usize, S
 }
 
 #[tauri::command]
-fn cmd_inspect_worktree(
+async fn cmd_inspect_worktree(
     state: State<'_, AppState>,
     room_id: String,
     worktree_id: String,
 ) -> Result<WorktreeDiff, String> {
-    state
-        .hub
-        .inspect_worktree(&room_id, &worktree_id)
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || hub.inspect_worktree(&room_id, &worktree_id))
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn cmd_precheck_merge(
+async fn cmd_precheck_merge(
     state: State<'_, AppState>,
     room_id: String,
     worktree_id: String,
 ) -> Result<MergePrecheck, String> {
-    state
-        .hub
-        .precheck_worktree_merge(&room_id, &worktree_id)
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || hub.precheck_worktree_merge(&room_id, &worktree_id))
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn cmd_merge_worktree(
+async fn cmd_merge_worktree(
     state: State<'_, AppState>,
     room_id: String,
     worktree_id: String,
     cleanup_after: bool,
+    strategy: Option<String>,
 ) -> Result<MergeOutcome, String> {
-    state
-        .hub
-        .merge_worktree(&room_id, &worktree_id, cleanup_after)
+    let hub = Arc::clone(&state.hub);
+    let strat = MergeStrategy::parse(strategy.as_deref());
+    tokio::task::spawn_blocking(move || {
+        hub.merge_worktree_with_strategy(&room_id, &worktree_id, cleanup_after, strat)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_sync_worktree_from_main(
+    state: State<'_, AppState>,
+    room_id: String,
+    worktree_id: String,
+) -> Result<String, String> {
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || hub.sync_worktree_from_main(&room_id, &worktree_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_inspect_main_repo(
+    state: State<'_, AppState>,
+    room_id: String,
+) -> Result<WorktreeDiff, String> {
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || hub.inspect_main_repo(&room_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_list_main_checkpoints(
+    state: State<'_, AppState>,
+    room_id: String,
+) -> Result<Vec<CheckpointInfo>, String> {
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || hub.list_main_checkpoints(&room_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_rollback_main_checkpoint(
+    state: State<'_, AppState>,
+    room_id: String,
+    ref_name: String,
+) -> Result<String, String> {
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || hub.rollback_main_checkpoint(&room_id, &ref_name))
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
 }
 
@@ -301,10 +488,37 @@ async fn cmd_verify_worktree(
 }
 
 #[tauri::command]
-fn cmd_sync_assets(
+async fn cmd_sync_assets(
     state: State<'_, AppState>,
 ) -> Result<(Vec<SkillRecord>, Vec<McpServerRecord>), String> {
-    state.hub.sync_local_assets().map_err(|e| e.to_string())
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || hub.sync_local_assets())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_promote_skill_to_shared(
+    state: State<'_, AppState>,
+    skill_name: String,
+    room_id: Option<String>,
+) -> Result<SkillRecord, String> {
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || {
+        let repo_path = room_id
+            .as_deref()
+            .and_then(|rid| hub.db.get_room(rid).ok().flatten())
+            .map(|r| r.repo_path);
+        let rec = assets::promote_skill_to_shared(&skill_name, repo_path.as_deref())?;
+        hub.db.upsert_skill(&rec)?;
+        hub.mesh.broadcast_local_skills(repo_path.as_deref());
+        hub.emit(HubEvent::NodesUpdated);
+        Ok::<_, anyhow::Error>(rec)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -376,8 +590,10 @@ async fn cmd_connect_peer(
 }
 
 #[tauri::command]
-fn cmd_detect_harnesses() -> Vec<DetectedHarness> {
-    detect_installed_harnesses()
+async fn cmd_detect_harnesses() -> Vec<DetectedHarness> {
+    tokio::task::spawn_blocking(detect_installed_harnesses)
+        .await
+        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -488,20 +704,24 @@ fn cmd_apply_remote_patch(
 }
 
 #[tauri::command]
-fn cmd_list_checkpoints(
+async fn cmd_list_checkpoints(
     state: State<'_, AppState>,
     room_id: String,
     worktree_id: String,
 ) -> Result<Vec<CheckpointInfo>, String> {
-    let wt = state
-        .hub
-        .db
-        .list_worktrees(&room_id)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|w| w.id == worktree_id)
-        .ok_or_else(|| "worktree not found".to_string())?;
-    worktree::list_checkpoints(&wt.worktree_path, &wt.id).map_err(|e| e.to_string())
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || {
+        let wt = hub
+            .db
+            .list_worktrees(&room_id)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|w| w.id == worktree_id)
+            .ok_or_else(|| "worktree not found".to_string())?;
+        worktree::list_checkpoints(&wt.worktree_path, &wt.id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -581,27 +801,36 @@ fn cmd_distill_room_skill(
 }
 
 #[tauri::command]
-fn cmd_list_cross_machine_skill_diffs(
+async fn cmd_list_cross_machine_skill_diffs(
     state: State<'_, AppState>,
     room_id: Option<String>,
 ) -> Result<Vec<SkillDiffItem>, String> {
-    let repo_path = room_id
-        .as_deref()
-        .and_then(|rid| state.hub.db.get_room(rid).ok().flatten())
-        .map(|r| r.repo_path);
-    let self_info = state.hub.mesh.self_node_info();
-    let local_manifest =
-        assets::build_local_skill_manifest(repo_path.as_deref(), &self_info.node_name);
-    let mut all_diffs = Vec::new();
-    for (remote_id, remote_name, remote_skills) in state.hub.mesh.list_remote_skills() {
-        all_diffs.extend(assets::compute_skill_diff(
-            &local_manifest,
-            &remote_id,
-            &remote_name,
-            &remote_skills,
-        ));
-    }
-    Ok(all_diffs)
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || {
+        let remote_skills = hub.mesh.list_remote_skills();
+        if remote_skills.is_empty() {
+            return Ok(Vec::new());
+        }
+        let repo_path = room_id
+            .as_deref()
+            .and_then(|rid| hub.db.get_room(rid).ok().flatten())
+            .map(|r| r.repo_path);
+        let self_info = hub.mesh.self_node_info();
+        let local_manifest =
+            assets::build_local_skill_manifest(repo_path.as_deref(), &self_info.node_name);
+        let mut all_diffs = Vec::new();
+        for (remote_id, remote_name, rskills) in remote_skills {
+            all_diffs.extend(assets::compute_skill_diff(
+                &local_manifest,
+                &remote_id,
+                &remote_name,
+                &rskills,
+            ));
+        }
+        Ok(all_diffs)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -743,25 +972,29 @@ struct McpGatewaySnapshot {
 }
 
 #[tauri::command]
-fn cmd_mcp_gateway_snapshot(state: State<'_, AppState>) -> McpGatewaySnapshot {
-    state.hub.mesh.mcp_gateway.reload_local_servers();
-    let local_servers = state.hub.mesh.mcp_gateway.list_local_status();
-    let remote_nodes = state
-        .hub
-        .mesh
-        .list_remote_mcp_catalogs()
-        .into_iter()
-        .map(|(node_id, node_name, entries, templates)| RemoteNodeMcpCatalog {
-            node_id,
-            node_name,
-            entries,
-            templates,
-        })
-        .collect();
-    McpGatewaySnapshot {
-        local_servers,
-        remote_nodes,
-    }
+async fn cmd_mcp_gateway_snapshot(state: State<'_, AppState>) -> Result<McpGatewaySnapshot, String> {
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || {
+        hub.mesh.mcp_gateway.reload_local_servers();
+        let local_servers = hub.mesh.mcp_gateway.list_local_status();
+        let remote_nodes = hub
+            .mesh
+            .list_remote_mcp_catalogs()
+            .into_iter()
+            .map(|(node_id, node_name, entries, templates)| RemoteNodeMcpCatalog {
+                node_id,
+                node_name,
+                entries,
+                templates,
+            })
+            .collect();
+        McpGatewaySnapshot {
+            local_servers,
+            remote_nodes,
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -841,8 +1074,10 @@ fn cmd_mcp_import_template(
 }
 
 #[tauri::command]
-fn cmd_detect_gui_ides() -> Vec<DetectedGuiIde> {
-    assets::detect_gui_ides()
+async fn cmd_detect_gui_ides() -> Vec<DetectedGuiIde> {
+    tokio::task::spawn_blocking(assets::detect_gui_ides)
+        .await
+        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -878,6 +1113,7 @@ fn cmd_inject_gui_ide(
                 adapter_config: serde_json::json!({ "client": ide_id }),
                 capabilities: serde_json::json!({ "kind": "gui", "mcp_client": true }),
                 status: AgentStatus::Idle,
+                last_seen_seq: 0,
             });
             state.hub.emit(HubEvent::RoomUpdated { room_id: rid });
         }
@@ -919,6 +1155,7 @@ fn cmd_inject_all_gui_ides(
                     adapter_config: serde_json::json!({ "client": ide.id }),
                     capabilities: serde_json::json!({ "kind": "gui", "mcp_client": true }),
                     status: AgentStatus::Idle,
+                    last_seen_seq: 0,
                 });
             }
         }
@@ -936,11 +1173,25 @@ fn cmd_save_pasted_image(bytes: Vec<u8>) -> Result<String, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let db_path = default_db_path();
+    if let Some(log_dir) = db_path.parent() {
+        let _ = std::fs::create_dir_all(log_dir);
+        let log_path = log_dir.join("agora.log");
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+        {
+            let _ = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_env_filter("info,agora_core=debug")
+                .with_writer(std::sync::Mutex::new(file))
+                .try_init();
+        }
+    }
     let _ = tracing_subscriber::fmt()
         .with_env_filter("info,agora_core=debug")
         .try_init();
-
-    let db_path = default_db_path();
     let db = Arc::new(Db::open(&db_path).expect("failed to open Agora SQLite DB"));
     let hub = AgoraHub::new(db);
     let pipe = ipc::pipe_name();
@@ -1017,19 +1268,31 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             cmd_bootstrap,
             cmd_create_room,
+            cmd_update_room_repo_path,
             cmd_get_room_snapshot,
             cmd_update_room_settings,
             cmd_add_agent,
+            cmd_remove_agent,
+            cmd_reorder_agents,
+            cmd_set_agent_strict_review,
+            cmd_set_agent_write_mode,
+            cmd_delete_room,
+            cmd_clear_room_messages,
             cmd_post_message,
             cmd_approve_plan,
             cmd_resolve_decision,
             cmd_steer_agent,
             cmd_stop_room,
             cmd_inspect_worktree,
+            cmd_inspect_main_repo,
+            cmd_list_main_checkpoints,
+            cmd_rollback_main_checkpoint,
+            cmd_sync_worktree_from_main,
             cmd_precheck_merge,
             cmd_merge_worktree,
             cmd_verify_worktree,
             cmd_sync_assets,
+            cmd_promote_skill_to_shared,
             cmd_save_distilled_skill,
             cmd_mesh_info,
             cmd_connect_peer,

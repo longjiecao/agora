@@ -5,7 +5,7 @@ export type RoomStatus =
   | "waiting_approval"
   | "waiting_human"
   | "interrupted";
-export type WriteMode = "read_only" | "worktree";
+export type WriteMode = "read_only" | "direct" | "worktree";
 export type AgentStatus = "offline" | "idle" | "thinking" | "working" | "waiting";
 export type VerifyStatus = "none" | "running" | "passed" | "failed";
 export type WorktreeStatus = "active" | "merged" | "conflicted" | "cleaned";
@@ -47,6 +47,7 @@ export interface Agent {
   adapter_config: Record<string, unknown>;
   capabilities: Record<string, unknown>;
   status: AgentStatus;
+  last_seen_seq?: number;
 }
 
 export interface WorktreeRecord {
@@ -116,6 +117,8 @@ export interface RoomSnapshot {
   messages: Message[];
   worktrees: WorktreeRecord[];
   pending_decisions: Message[];
+  online_mcp_handles?: string[];
+  mcp_states?: Record<string, "listening" | "working" | "offline" | string>;
 }
 
 export interface CheckpointInfo {
@@ -150,6 +153,7 @@ export interface MergeOutcome {
   merge_commit: string | null;
   conflicted_files: string[];
   message: string;
+  main_dirty?: boolean;
 }
 
 export interface SkillRecord {
@@ -266,6 +270,7 @@ export interface LocalMcpServerStatus {
   exposed: boolean;
   tools: McpToolSchema[];
   last_error: string | null;
+  owners?: string[];
 }
 
 export interface RemoteMcpCatalogEntry {
@@ -314,6 +319,12 @@ export type HubEvent =
       agent_handle: string;
       tool: string;
       summary: string;
+    }
+  | {
+      type: "text_delta";
+      room_id: string;
+      agent_handle: string;
+      text: string;
     }
   | { type: "worktree_updated"; room_id: string }
   | { type: "usage_updated"; summary: UsageSummary }

@@ -1,14 +1,17 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import {
   Check,
-  Copy,
+  ChevronDown,
   ExternalLink,
+  FolderOpen,
   GitBranch,
   GitMerge,
   Laptop,
   Plug,
   RefreshCw,
   RotateCcw,
+  Search,
+  Share2,
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
@@ -17,7 +20,6 @@ import { api } from "../api";
 import type {
   Agent,
   CheckpointInfo,
-  DetectedGuiIde,
   McpGatewaySnapshot,
   McpServerRecord,
   MergePrecheck,
@@ -40,9 +42,12 @@ interface InspectorPaneProps {
   skills: SkillRecord[];
   mcpServers: McpServerRecord[];
   meshInfo: MeshInfoPayload | null;
+  width: number;
   onRefreshRoom: () => void;
   onSyncAssets: () => void;
   onSendInlineComment: (agentHandle: string, file: string, line: number, note: string) => void;
+  onUseSkill: (skillName: string) => void;
+  onBindRoomDirectory: () => void;
 }
 
 interface ParsedDiffLine {
@@ -82,20 +87,30 @@ function parseUnifiedDiff(raw: string): { file: string; lines: ParsedDiffLine[] 
   return sections;
 }
 
-export function InspectorPane({
+export const InspectorPane = memo(function InspectorPane({
   room,
   agents,
   worktrees,
   skills,
   mcpServers,
   meshInfo,
+  width,
   onRefreshRoom,
   onSyncAssets,
   onSendInlineComment,
+  onUseSkill,
+  onBindRoomDirectory,
 }: InspectorPaneProps) {
   const [tab, setTab] = useState<"diff" | "assets">("diff");
+  const [agentFilter, setAgentFilter] = useState<string>("all");
+  const [assetQuery, setAssetQuery] = useState("");
+  const [meshExpanded, setMeshExpanded] = useState(false);
   const [selectedWtId, setSelectedWtId] = useState<string | null>(null);
   const [diff, setDiff] = useState<WorktreeDiff | null>(null);
+  const [mainDiff, setMainDiff] = useState<WorktreeDiff | null>(null);
+  const [mainCheckpoints, setMainCheckpoints] = useState<CheckpointInfo[]>([]);
+  const [showMainCheckpoints, setShowMainCheckpoints] = useState(false);
+  const [mainDirtyMerge, setMainDirtyMerge] = useState(false);
   const [precheck, setPrecheck] = useState<MergePrecheck | null>(null);
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -104,13 +119,12 @@ export function InspectorPane({
   const [skillModal, setSkillModal] = useState(false);
   const [skillName, setSkillName] = useState("");
   const [skillBody, setSkillBody] = useState("");
-  const [guiIdes, setGuiIdes] = useState<DetectedGuiIde[]>([]);
   const [copiedHint, setCopiedHint] = useState<string | null>(null);
   const [pairing, setPairing] = useState<PairingCodeInfo | null>(null);
   const [nodeProfiles, setNodeProfiles] = useState<RemoteNodeProfile[]>([]);
   const [nodeEditorOpen, setNodeEditorOpen] = useState(false);
   const [profName, setProfName] = useState("");
-  const [profEndpoints, setProfEndpoints] = useState("ws://192.168.1.10:19420,ws://100.64.0.10:19420");
+  const [profEndpoints, setProfEndpoints] = useState("");
   const [profProxy, setProfProxy] = useState("direct");
   const [connectPairCode, setConnectPairCode] = useState("");
   const [remoteDiffs, setRemoteDiffs] = useState<RemoteDiffRecord[]>([]);
@@ -124,23 +138,39 @@ export function InspectorPane({
   const [mcpHint, setMcpHint] = useState<string | null>(null);
   const [mcpCallOutput, setMcpCallOutput] = useState<string | null>(null);
 
+  // Option B: auto-switch to "MCP 与技能" for free-discussion workspaces (no bound directory)
   useEffect(() => {
-    api.listRemoteNodeProfiles().then(setNodeProfiles).catch(() => {});
-    api
-      .listCrossMachineSkillDiffs(room?.id ?? null)
-      .then(setSkillDiffs)
-      .catch(() => setSkillDiffs([]));
-    api.mcpGatewaySnapshot().then(setMcpGw).catch(() => {});
-    api.detectGuiIdes().then(setGuiIdes).catch(() => {});
-  }, [meshInfo, room, skills, mcpServers]);
+    if (!room) return;
+    if (!room.repo_path) {
+      setTab("assets");
+    }
+    setAgentFilter("all");
+  }, [room?.id, room?.repo_path]);
 
   useEffect(() => {
-    if (!room) {
+    // Only scan disk for MCP/Skill/Node assets when the user is actually viewing Tab 2
+    if (tab !== "assets") return;
+    api.listRemoteNodeProfiles().then(setNodeProfiles).catch(() => {});
+    if ((meshInfo?.nodes.length ?? 0) > 0) {
+      api
+        .listCrossMachineSkillDiffs(room?.id ?? null)
+        .then(setSkillDiffs)
+        .catch(() => setSkillDiffs([]));
+    } else {
+      setSkillDiffs([]);
+    }
+    api.mcpGatewaySnapshot().then(setMcpGw).catch(() => {});
+  }, [tab, meshInfo, room?.id, skills, mcpServers]);
+
+  const roomId = room?.id ?? null;
+
+  useEffect(() => {
+    if (!roomId) {
       setRemoteDiffs([]);
       return;
     }
-    api.listRemoteDiffs(room.id).then(setRemoteDiffs).catch(() => setRemoteDiffs([]));
-  }, [room, meshInfo]);
+    api.listRemoteDiffs(roomId).then(setRemoteDiffs).catch(() => setRemoteDiffs([]));
+  }, [roomId, meshInfo]);
 
   const activeWorktrees = useMemo(
     () => worktrees.filter((w) => w.status !== "cleaned"),
@@ -151,6 +181,7 @@ export function InspectorPane({
     () => activeWorktrees.find((w) => w.id === selectedWtId) ?? activeWorktrees[0] ?? null,
     [activeWorktrees, selectedWtId],
   );
+  const selectedWtIdVal = selectedWt?.id ?? null;
 
   const selectedAgent = useMemo(
     () => agents.find((a) => a.id === selectedWt?.agent_id) ?? null,
@@ -158,48 +189,168 @@ export function InspectorPane({
   );
 
   useEffect(() => {
-    if (!room || !selectedWt) {
+    if (!roomId || !selectedWtIdVal) {
       setCheckpoints([]);
       return;
     }
     api
-      .listCheckpoints(room.id, selectedWt.id)
+      .listCheckpoints(roomId, selectedWtIdVal)
       .then(setCheckpoints)
       .catch(() => setCheckpoints([]));
-  }, [room, selectedWt, diff]);
+  }, [roomId, selectedWtIdVal, diff]);
 
   useEffect(() => {
-    if (!room || !selectedWt) {
+    if (!roomId || !selectedWtIdVal) {
       setDiff(null);
       setPrecheck(null);
       return;
     }
     let cancelled = false;
     api
-      .inspectWorktree(room.id, selectedWt.id)
+      .inspectWorktree(roomId, selectedWtIdVal)
       .then((d) => !cancelled && setDiff(d))
       .catch(() => !cancelled && setDiff(null));
     api
-      .precheckMerge(room.id, selectedWt.id)
+      .precheckMerge(roomId, selectedWtIdVal)
       .then((p) => !cancelled && setPrecheck(p))
       .catch(() => !cancelled && setPrecheck(null));
     return () => {
       cancelled = true;
     };
-  }, [room, selectedWt]);
+  }, [roomId, selectedWtIdVal]);
+
+  useEffect(() => {
+    if (!roomId || selectedWtIdVal || !room?.repo_path || !room?.base_branch) {
+      setMainDiff(null);
+      setMainCheckpoints([]);
+      return;
+    }
+    let cancelled = false;
+    api
+      .inspectMainRepo(roomId)
+      .then((d) => !cancelled && setMainDiff(d))
+      .catch(() => !cancelled && setMainDiff(null));
+    api
+      .listMainCheckpoints(roomId)
+      .then((cps) => !cancelled && setMainCheckpoints(cps))
+      .catch(() => !cancelled && setMainCheckpoints([]));
+    return () => {
+      cancelled = true;
+    };
+  }, [roomId, room?.repo_path, room?.base_branch, selectedWtIdVal, tab]);
 
   const parsedSections = useMemo(
     () => (diff ? parseUnifiedDiff(diff.unified_diff) : []),
     [diff],
   );
+  const parsedMainSections = useMemo(
+    () => (mainDiff ? parseUnifiedDiff(mainDiff.unified_diff) : []),
+    [mainDiff],
+  );
 
-  async function handleMerge() {
+  // Deduplicate skills by name (prefer shared over agent-only when promoted)
+  const dedupedSkills = useMemo(() => {
+    const map = new Map<string, SkillRecord>();
+    for (const s of skills) {
+      const existing = map.get(s.name);
+      if (!existing || (s.scope === "shared" && existing.scope !== "shared")) {
+        map.set(s.name, s);
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
+  }, [skills]);
+
+  const localMcps = useMemo(() => {
+    if (mcpGw?.local_servers) return mcpGw.local_servers;
+    return mcpServers
+      .filter((s) => s.id.toLowerCase() !== "agora")
+      .map((s) => ({
+        id: s.id,
+        transport: s.transport,
+        exposed: false,
+        tools: [],
+        last_error: null,
+        owners: s.allowed_agents,
+      }));
+  }, [mcpGw, mcpServers]);
+
+  const filteredMcps = useMemo(() => {
+    const q = assetQuery.trim().toLowerCase();
+    return localMcps.filter((m) => {
+      const owners = (m.owners ?? []).map((o) => o.toLowerCase());
+      if (agentFilter === "shared") {
+        if (!(owners.length > 1 || owners.includes("*"))) return false;
+      } else if (agentFilter !== "all") {
+        if (!owners.includes(agentFilter) && !owners.includes("*")) return false;
+      }
+      if (!q) return true;
+      return (
+        m.id.toLowerCase().includes(q) ||
+        owners.some((o) => o.includes(q)) ||
+        m.tools.some((t) => t.name.toLowerCase().includes(q))
+      );
+    });
+  }, [localMcps, agentFilter, assetQuery]);
+
+  const filteredSkills = useMemo(() => {
+    const q = assetQuery.trim().toLowerCase();
+    return dedupedSkills.filter((s) => {
+      const sc = s.scope.toLowerCase();
+      if (agentFilter === "shared") {
+        if (sc !== "shared") return false;
+      } else if (agentFilter !== "all") {
+        if (sc !== "shared" && sc !== `${agentFilter}-only`) return false;
+      }
+      if (!q) return true;
+      return (
+        s.name.toLowerCase().includes(q) ||
+        (s.description || "").toLowerCase().includes(q)
+      );
+    });
+  }, [dedupedSkills, agentFilter, assetQuery]);
+
+  const onlinePeerCount = meshInfo?.nodes.length ?? 0;
+  const showCrossMachineFull = onlinePeerCount > 0 || meshExpanded;
+
+  function humanScopeLabel(scope: string): { text: string; shared: boolean } {
+    if (scope === "shared") return { text: "全员共享", shared: true };
+    if (scope === "node_only") return { text: "仅本机", shared: false };
+    if (scope.endsWith("-only")) {
+      return { text: `仅 @${scope.replace(/-only$/, "")}`, shared: false };
+    }
+    return { text: scope, shared: false };
+  }
+
+  async function handleMerge(
+    strategy: "clean_only" | "auto_stash" | "apply_patch" = "clean_only",
+  ) {
+    if (!room || !selectedWt) return;
+    setBusy(true);
+    setStatusMsg(null);
+    setMainDirtyMerge(false);
+    try {
+      const res = await api.mergeWorktree(room.id, selectedWt.id, true, strategy);
+      setStatusMsg(res.message);
+      if (!res.merged && res.main_dirty) {
+        setMainDirtyMerge(true);
+      }
+      onRefreshRoom();
+    } catch (e) {
+      setStatusMsg(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSyncFromMain() {
     if (!room || !selectedWt) return;
     setBusy(true);
     setStatusMsg(null);
     try {
-      const res = await api.mergeWorktree(room.id, selectedWt.id, true);
-      setStatusMsg(res.message);
+      const msg = await api.syncWorktreeFromMain(room.id, selectedWt.id);
+      setStatusMsg(msg);
+      const d = await api.inspectWorktree(room.id, selectedWt.id);
+      setDiff(d);
       onRefreshRoom();
     } catch (e) {
       setStatusMsg(String(e));
@@ -233,7 +384,10 @@ export function InspectorPane({
   }
 
   return (
-    <aside className="w-[310px] shrink-0 border-l border-[var(--border)] bg-[var(--sidebar)] flex flex-col min-h-0">
+    <aside
+      style={{ width }}
+      className="shrink-0 bg-[var(--sidebar)] flex flex-col min-h-0"
+    >
       {/* Segmented Tabs */}
       <div className="h-[38px] shrink-0 px-2.5 border-b border-[var(--border)] flex items-center gap-1 text-xs">
         <button
@@ -302,12 +456,184 @@ export function InspectorPane({
             </div>
           )}
 
-          {!selectedWt ? (
-            <div className="p-4 rounded-xl border border-dashed border-[var(--border)] text-[var(--muted)] text-center leading-relaxed">
-              当前房间暂无活跃 Worktree。当写入型 Agent 开始编码时，隔离分支与 Diff 将自动出现在此处。
+          {/* Workspace Directory Bar (Bind / Change directory anytime) */}
+          {room && !room.repo_path ? (
+            <div className="p-4 rounded-xl border border-dashed border-[var(--border)] bg-[var(--card)]/60 text-center space-y-2.5">
+              <div className="text-[var(--fg)] font-medium">当前为自由讨论工作区</div>
+              <p className="text-[var(--muted)] leading-relaxed">
+                暂未绑定本地目录，可直接群聊、查资料、讨论方案；需要开始写代码时随时绑定目录即可升级，历史会话完整保留。
+              </p>
+              <button
+                onClick={onBindRoomDirectory}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[var(--primary)] text-white font-medium hover:opacity-90"
+              >
+                <FolderOpen className="w-3.5 h-3.5" /> 绑定本地目录
+              </button>
             </div>
           ) : (
             <>
+              {room && room.repo_path && (
+                <div className="px-2.5 py-2 rounded-lg border border-[var(--border)] bg-[var(--card)] flex items-center justify-between gap-2">
+                  <span
+                    title={room.repo_path}
+                    className="inline-flex items-center gap-1.5 min-w-0 text-[var(--muted)]"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5 text-[var(--primary)] shrink-0" />
+                    <span className="truncate font-mono text-[11px] text-[var(--fg)]/85">
+                      {room.repo_path}
+                    </span>
+                  </span>
+                  <button
+                    onClick={onBindRoomDirectory}
+                    className="shrink-0 text-[11px] text-[var(--primary)] hover:underline font-medium"
+                  >
+                    更换目录
+                  </button>
+                </div>
+              )}
+
+              {!selectedWt ? (
+                room && room.repo_path && !room.base_branch ? (
+                  <div className="p-4 rounded-xl border border-dashed border-[var(--border)] text-[var(--muted)] text-center leading-relaxed">
+                    当前目录不是 Git 仓库，Agent 将直接读写该目录中的文件（不启用 Worktree 分支隔离）。
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    <div className="p-3 rounded-xl border border-[var(--border)] bg-[var(--card)] space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-[var(--fg)] inline-flex items-center gap-1.5">
+                          <GitBranch className="w-3.5 h-3.5 text-[var(--primary)]" />
+                          主目录实时变更 · {room?.base_branch}
+                        </span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            onClick={() => setShowMainCheckpoints((v) => !v)}
+                            title={`主目录安全快照 (${mainCheckpoints.length})`}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--primary)] text-[11px] text-[var(--muted)] hover:text-[var(--fg)]"
+                          >
+                            <RotateCcw className="w-3 h-3" /> 快照 ({mainCheckpoints.length})
+                          </button>
+                          <button
+                            onClick={() => {
+                              if (!room) return;
+                              api.inspectMainRepo(room.id).then(setMainDiff).catch(() => {});
+                              api.listMainCheckpoints(room.id).then(setMainCheckpoints).catch(() => {});
+                            }}
+                            title="刷新主目录变更"
+                            className="p-1 rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--muted)] hover:text-[var(--fg)]"
+                          >
+                            <RefreshCw className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
+                      <div className="text-[11px] text-[var(--muted)] leading-relaxed">
+                        当前为「主目录直连协同」模式，所有成员实时共享最新代码；每次 CLI 动手前均会自动保存隐藏快照。
+                      </div>
+                      {statusMsg && <div className="text-[11px] text-[var(--primary)]">{statusMsg}</div>}
+                      {showMainCheckpoints && (
+                        <div className="p-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] space-y-1.5">
+                          <div className="text-[11px] font-medium text-[var(--fg)]">
+                            主目录时间旅行快照（一键回滚）
+                          </div>
+                          {mainCheckpoints.length === 0 ? (
+                            <div className="text-[11px] text-[var(--muted)]">暂无主目录快照</div>
+                          ) : (
+                            <div className="space-y-1 max-h-36 overflow-y-auto scroll-thin">
+                              {mainCheckpoints.slice(0, 12).map((cp) => (
+                                <div
+                                  key={cp.ref_name}
+                                  className="flex items-center justify-between gap-2 text-[11px]"
+                                >
+                                  <span className="truncate text-[var(--muted)]">{cp.label}</span>
+                                  <button
+                                    disabled={busy}
+                                    onClick={async () => {
+                                      if (!room) return;
+                                      setBusy(true);
+                                      try {
+                                        const msg = await api.rollbackMainCheckpoint(room.id, cp.ref_name);
+                                        setStatusMsg(msg);
+                                        setMainDiff(await api.inspectMainRepo(room.id));
+                                      } catch (e) {
+                                        setStatusMsg(String(e));
+                                      } finally {
+                                        setBusy(false);
+                                      }
+                                    }}
+                                    className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] text-[10px] shrink-0"
+                                  >
+                                    回滚到此
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] overflow-hidden">
+                      <div className="px-3 py-2 border-b border-[var(--border)] flex items-center justify-between text-[var(--muted)]">
+                        <span className="font-medium text-[var(--fg)]">
+                          主目录变更 ({mainDiff?.files.length ?? 0})
+                        </span>
+                        <span className="text-[11px]">含未提交修改</span>
+                      </div>
+                      {!mainDiff || mainDiff.files.length === 0 ? (
+                        <div className="p-4 text-center text-[var(--muted)]">
+                          主目录工作区干净，暂无未提交改动
+                        </div>
+                      ) : (
+                        <div className="p-2 space-y-2">
+                          <div className="space-y-1">
+                            {mainDiff.files.map((f) => (
+                              <div
+                                key={f.path}
+                                className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-[var(--bg)] font-mono text-[11px]"
+                              >
+                                <span className="truncate">{f.path}</span>
+                                <span className="shrink-0 tabular-nums">
+                                  <span className="text-[#22c55e]">+{f.additions}</span>{" "}
+                                  <span className="text-[#ef4444]">-{f.deletions}</span>
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                          {parsedMainSections.slice(0, 6).map((sec) => (
+                            <div
+                              key={sec.file}
+                              className="rounded-lg border border-[var(--border)] bg-[var(--bg)] overflow-hidden"
+                            >
+                              <div className="px-2 py-1 border-b border-[var(--border)] font-mono text-[11px] text-[var(--muted)] truncate">
+                                {sec.file}
+                              </div>
+                              <div className="font-mono text-[11px] max-h-48 overflow-auto scroll-thin">
+                                {sec.lines.slice(0, 120).map((ln, idx) => (
+                                  <div
+                                    key={idx}
+                                    className={`px-2 py-0.5 whitespace-pre ${
+                                      ln.kind === "add"
+                                        ? "bg-[#22c55e]/12 text-[#22c55e]"
+                                        : ln.kind === "del"
+                                          ? "bg-[#ef4444]/12 text-[#f87171]"
+                                          : ln.kind === "meta"
+                                            ? "text-[var(--primary)]/80 bg-[var(--card)]/50"
+                                            : "text-[var(--muted)]"
+                                    }`}
+                                  >
+                                    {ln.text}
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )
+              ) : (
+                <>
               {activeWorktrees.length > 1 && (
                 <div className="flex gap-1 overflow-x-auto pb-1">
                   {activeWorktrees.map((w) => (
@@ -366,17 +692,25 @@ export function InspectorPane({
                 <div className="flex gap-1.5">
                   <button
                     disabled={busy || selectedWt.status === "merged"}
-                    onClick={handleMerge}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 rounded-md bg-[var(--primary)] text-white font-medium hover:opacity-90 disabled:opacity-45 transition"
+                    onClick={() => handleMerge("clean_only")}
+                    className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 rounded-md bg-[var(--primary)] text-white font-medium hover:opacity-90 disabled:opacity-45"
                   >
                     <GitMerge className="w-3.5 h-3.5" />
                     <span>{selectedWt.status === "merged" ? "已合并" : `合并至 ${room?.base_branch}`}</span>
                   </button>
                   <button
                     disabled={busy}
+                    onClick={handleSyncFromMain}
+                    title="将主目录最新提交与未提交改动热同步到此 Worktree"
+                    className="px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--primary)] text-[var(--muted)] hover:text-[var(--fg)]"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    disabled={busy}
                     onClick={() => setShowCheckpoints((v) => !v)}
                     title={`本机时间旅行快照 (${checkpoints.length})`}
-                    className="px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 text-[var(--muted)] hover:text-[var(--fg)] transition"
+                    className="px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 text-[var(--muted)] hover:text-[var(--fg)]"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
                   </button>
@@ -384,18 +718,42 @@ export function InspectorPane({
                     disabled={busy}
                     onClick={handleVerify}
                     title="运行 hermes verify"
-                    className="px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 text-[var(--muted)] hover:text-[var(--fg)] transition"
+                    className="px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 text-[var(--muted)] hover:text-[var(--fg)]"
                   >
                     <ShieldCheck className="w-3.5 h-3.5" />
                   </button>
                   <button
                     onClick={() => openPath(selectedWt.worktree_path)}
                     title="在外部资源管理器打开 Worktree"
-                    className="px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 text-[var(--muted)] hover:text-[var(--fg)] transition"
+                    className="px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 text-[var(--muted)] hover:text-[var(--fg)]"
                   >
                     <ExternalLink className="w-3.5 h-3.5" />
                   </button>
                 </div>
+
+                {mainDirtyMerge && (
+                  <div className="p-2 rounded-lg border border-[#eab308]/50 bg-[#eab308]/10 space-y-1.5">
+                    <div className="text-[11px] text-[#eab308] font-medium">
+                      主目录存在未提交改动，请选择闭环合并方式：
+                    </div>
+                    <div className="flex gap-1.5">
+                      <button
+                        disabled={busy}
+                        onClick={() => handleMerge("auto_stash")}
+                        className="flex-1 py-1 rounded bg-[var(--primary)] text-white text-[11px] font-medium hover:opacity-90"
+                      >
+                        暂存主目录并合并
+                      </button>
+                      <button
+                        disabled={busy}
+                        onClick={() => handleMerge("apply_patch")}
+                        className="flex-1 py-1 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] text-[11px] font-medium"
+                      >
+                        补丁合入主目录
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {precheck && !precheck.can_merge && room && (
                   <div className="p-2 rounded-lg border border-[#ef4444]/40 bg-[#ef4444]/10 space-y-1.5">
@@ -406,7 +764,7 @@ export function InspectorPane({
                       onClick={async () => {
                         await api.requestAutoRebase(
                           room.id,
-                          selectedAgent?.handle ?? "hermes-coder",
+                          selectedAgent?.handle ?? agents[0]?.handle ?? "agent",
                           room.base_branch,
                           precheck.conflicted_files,
                         );
@@ -414,7 +772,7 @@ export function InspectorPane({
                       }}
                       className="w-full py-1 rounded bg-[#ef4444] text-white font-medium hover:opacity-90"
                     >
-                      派 @{selectedAgent?.handle ?? "hermes-coder"} 自动 Rebase 解冲突
+                      派 @{selectedAgent?.handle ?? agents[0]?.handle ?? "agent"} 自动 Rebase 解冲突
                     </button>
                   </div>
                 )}
@@ -526,7 +884,7 @@ export function InspectorPane({
                     <div className="p-2.5 rounded-lg border border-[var(--primary)] bg-[var(--bg)] font-sans space-y-1.5">
                       <div className="font-medium">
                         {commentTarget.file}:{commentTarget.line} 批注 → @
-                        {selectedAgent?.handle ?? "hermes-coder"}
+                        {selectedAgent?.handle ?? agents[0]?.handle ?? "agent"}
                       </div>
                       <input
                         value={commentText}
@@ -545,7 +903,7 @@ export function InspectorPane({
                           onClick={() => {
                             if (commentText.trim()) {
                               onSendInlineComment(
-                                selectedAgent?.handle ?? "hermes-coder",
+                                selectedAgent?.handle ?? agents[0]?.handle ?? "agent",
                                 commentTarget.file,
                                 commentTarget.line,
                                 commentText.trim(),
@@ -563,290 +921,72 @@ export function InspectorPane({
                   )}
                 </div>
               </div>
+                </>
+              )}
             </>
           )}
         </div>
       ) : (
-        /* Tab 2: Multi-IDE MCP, Remote Nodes & Shared Skills */
+        /* Tab 2: Agent Capability Panel (Per-Agent Filter + Search + MCP Tools + Skills + Collapsible Cross-Machine) */
         <div className="flex-1 min-h-0 p-2.5 space-y-2.5 overflow-y-auto scroll-thin text-xs">
-          {/* Multi-IDE MCP Auto-Detection & One-Click Injection */}
-          <div className="p-3 rounded-xl border border-[var(--border)] bg-[var(--card)] space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold inline-flex items-center gap-1.5">
-                <Plug className="w-3.5 h-3.5 text-[var(--primary)]" />
-                外部 GUI IDE 一键检测与注入
-              </span>
+          {/* Per-Agent Filter Pills + Live Search */}
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap gap-1">
               <button
-                onClick={async () => {
-                  const list = await api.detectGuiIdes();
-                  setGuiIdes(list);
-                  const count = list.filter((i) => i.detected).length;
-                  setCopiedHint(`已检测本机 GUI IDE：发现 ${count} 个`);
-                }}
-                className="text-[var(--primary)] hover:underline inline-flex items-center gap-1"
+                onClick={() => setAgentFilter("all")}
+                className={`px-2 py-0.5 rounded-md border text-[11px] font-medium ${
+                  agentFilter === "all"
+                    ? "border-[var(--primary)]/50 bg-[var(--primary)]/12 text-[var(--primary)]"
+                    : "border-[var(--border)] bg-[var(--card)] text-[var(--muted)] hover:text-[var(--fg)]"
+                }`}
               >
-                <RefreshCw className="w-3 h-3" /> 一键检测
+                全部
               </button>
-            </div>
-
-            <div className="space-y-1.5">
-              {guiIdes.map((ide) => (
-                <div
-                  key={ide.id}
-                  className="p-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] flex items-center justify-between gap-2"
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
-                      <span className="font-medium text-[var(--fg)] truncate">
-                        {ide.display_name}
-                      </span>
-                      <span className="px-1 rounded border text-[9px] font-mono bg-[#8b5cf6]/15 text-[#a78bfa] border-[#8b5cf6]/35">
-                        GUI
-                      </span>
-                    </div>
-                    <div className="text-[10px] text-[var(--muted)] truncate">
-                      {ide.already_injected
-                        ? "已注入 Agora MCP"
-                        : ide.detected
-                          ? "已检测到本机配置"
-                          : "未检测到目录（仍可强制注入）"}
-                    </div>
-                  </div>
+              {agents.map((a) => {
+                const key = a.handle.toLowerCase();
+                const active = agentFilter === key;
+                return (
                   <button
-                    onClick={async () => {
-                      try {
-                        const msg = await api.injectGuiIde(ide.id, room?.id ?? null);
-                        setCopiedHint(msg);
-                        setGuiIdes(await api.detectGuiIdes());
-                        onRefreshRoom();
-                      } catch (e) {
-                        setCopiedHint(`注入失败: ${String(e)}`);
-                      }
-                    }}
-                    className={`px-2 py-1 rounded text-[11px] shrink-0 font-medium ${
-                      ide.already_injected
-                        ? "border border-[#22c55e]/50 bg-[#22c55e]/15 text-[#22c55e]"
-                        : "bg-[var(--primary)] text-white hover:opacity-90"
+                    key={a.id}
+                    onClick={() => setAgentFilter(active ? "all" : key)}
+                    className={`px-2 py-0.5 rounded-md border text-[11px] font-medium ${
+                      active
+                        ? "border-[var(--primary)]/50 bg-[var(--primary)]/12 text-[var(--primary)]"
+                        : "border-[var(--border)] bg-[var(--card)] text-[var(--muted)] hover:text-[var(--fg)]"
                     }`}
                   >
-                    {ide.already_injected ? "重新注入" : "注入"}
+                    @{a.handle}
                   </button>
-                </div>
-              ))}
-            </div>
-
-            <div className="flex items-center gap-1.5">
+                );
+              })}
               <button
-                onClick={async () => {
-                  try {
-                    const injected = await api.injectAllGuiIdes(room?.id ?? null);
-                    setCopiedHint(
-                      injected.length > 0
-                        ? `已一键注入：${injected.join("、")}`
-                        : "未检测到已安装的 GUI IDE，可点击上方单独注入",
-                    );
-                    setGuiIdes(await api.detectGuiIdes());
-                    onRefreshRoom();
-                  } catch (e) {
-                    setCopiedHint(`一键注入失败: ${String(e)}`);
-                  }
-                }}
-                className="flex-1 py-1.5 rounded-md bg-[var(--primary)] text-white hover:opacity-90 font-medium"
+                onClick={() => setAgentFilter(agentFilter === "shared" ? "all" : "shared")}
+                className={`px-2 py-0.5 rounded-md border text-[11px] font-medium ${
+                  agentFilter === "shared"
+                    ? "border-[var(--primary)]/50 bg-[var(--primary)]/12 text-[var(--primary)]"
+                    : "border-[var(--border)] bg-[var(--card)] text-[var(--muted)] hover:text-[var(--fg)]"
+                }`}
               >
-                一键全部注入
-              </button>
-              <button
-                onClick={async () => {
-                  const snippet = await api.generateIdeMcpConfig("agy");
-                  await navigator.clipboard.writeText(snippet);
-                  setCopiedHint("已复制 Antigravity MCP 配置 JSON");
-                }}
-                className="px-2.5 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 inline-flex items-center gap-1"
-                title="复制手动配置 JSON"
-              >
-                <Copy className="w-3 h-3" /> 复制 JSON
+                全员共享
               </button>
             </div>
-            {copiedHint && <div className="text-[#22c55e]">{copiedHint}</div>}
-          </div>
-
-          {/* Multi-Machine Remote Node Pairing & Per-Node Proxy */}
-          <div className="p-3 rounded-xl border border-[var(--border)] bg-[var(--card)] space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold inline-flex items-center gap-1.5">
-                <Laptop className="w-3.5 h-3.5 text-[var(--primary)]" />
-                跨机节点 ({meshInfo?.nodes.length ?? 0} 在线)
-              </span>
-              <button
-                onClick={() => setNodeEditorOpen((v) => !v)}
-                className="text-[var(--primary)] hover:underline"
-              >
-                + 节点代理
-              </button>
-            </div>
-
-            {nodeEditorOpen && (
-              <div className="p-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] space-y-1.5">
-                <input
-                  value={profName}
-                  onChange={(e) => setProfName(e.target.value)}
-                  placeholder="节点名 (如 company-pc / macbook)"
-                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] text-xs focus:outline-none"
-                />
-                <input
-                  value={profEndpoints}
-                  onChange={(e) => setProfEndpoints(e.target.value)}
-                  placeholder="多链路地址 (逗号分隔: ws://局域网,ws://Tailscale,wss://中转)"
-                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] font-mono text-xs focus:outline-none"
-                />
-                <input
-                  value={profProxy}
-                  onChange={(e) => setProfProxy(e.target.value)}
-                  placeholder="单节点代理 (direct / system / http://127.0.0.1:7890 / socks5://127.0.0.1:1080)"
-                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] font-mono text-xs focus:outline-none"
-                />
-                <button
-                  onClick={async () => {
-                    if (!profName.trim()) return;
-                    const id = profName.trim().toLowerCase().replace(/\s+/g, "-");
-                    await api.upsertRemoteNodeProfile({
-                      node_id: id,
-                      node_name: profName.trim(),
-                      endpoints: profEndpoints
-                        .split(",")
-                        .map((s) => s.trim())
-                        .filter(Boolean),
-                      proxy_url: profProxy.trim() || null,
-                      transport_mode: "auto",
-                      enabled: true,
-                      updated_at: Date.now(),
-                    });
-                    setNodeProfiles(await api.listRemoteNodeProfiles());
-                    setNodeEditorOpen(false);
-                    setProfName("");
-                  }}
-                  className="w-full py-1 rounded bg-[var(--primary)] text-white font-medium"
-                >
-                  保存节点配置
-                </button>
-              </div>
-            )}
-
-            {nodeProfiles.map((p) => (
-              <div
-                key={p.node_id}
-                className="p-2 rounded-lg bg-[var(--bg)] border border-[var(--border)] space-y-1"
-              >
-                <div className="flex items-center justify-between">
-                  <span className="font-medium text-[var(--fg)]">{p.node_name}</span>
-                  <span className="font-mono text-[var(--muted)]">
-                    代理: {p.proxy_url || "system"}
-                  </span>
-                </div>
-                <div className="flex gap-1">
-                  <button
-                    onClick={async () => {
-                      try {
-                        await api.connectPeer(
-                          p.node_id,
-                          connectPairCode.trim() || null,
-                          null,
-                        );
-                        setCopiedHint(`正在通过 ${p.proxy_url || "system"} 代理连接 ${p.node_name}...`);
-                        setTimeout(() => setCopiedHint(null), 3000);
-                      } catch (e) {
-                        setCopiedHint(String(e));
-                      }
-                    }}
-                    className="flex-1 py-1 rounded bg-[var(--primary)] text-white font-medium"
-                  >
-                    直接连接
-                  </button>
-                  <button
-                    onClick={async () => {
-                      const codeInfo = pairing ?? (await api.createPairingCode());
-                      setPairing(codeInfo);
-                      const eps = p.endpoints.join(",");
-                      const px = p.proxy_url ? ` --proxy "${p.proxy_url}"` : "";
-                      const cmd = `agora-node --endpoints "${eps}"${px} --pair-code ${codeInfo.code} --name ${p.node_name}`;
-                      await navigator.clipboard.writeText(cmd);
-                      setCopiedHint(`已复制 ${p.node_name} 无头命令`);
-                      setTimeout(() => setCopiedHint(null), 2500);
-                    }}
-                    className="px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)]"
-                  >
-                    复制命令
-                  </button>
-                  <button
-                    onClick={async () => {
-                      await api.deleteRemoteNodeProfile(p.node_id);
-                      setNodeProfiles(await api.listRemoteNodeProfiles());
-                    }}
-                    className="px-2 py-1 rounded border border-[var(--border)] text-[#ef4444]"
-                  >
-                    删
-                  </button>
-                </div>
-              </div>
-            ))}
-
-            {nodeProfiles.length > 0 && (
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-[var(--muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
-                value={connectPairCode}
-                onChange={(e) => setConnectPairCode(e.target.value)}
-                placeholder="输入对方 6 位配对码后点「直接连接」（已配对可留空）"
-                className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg)] font-mono text-xs focus:outline-none"
+                value={assetQuery}
+                onChange={(e) => setAssetQuery(e.target.value)}
+                placeholder="搜索 Skill 技能或 MCP 工具..."
+                className="w-full pl-8 pr-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] text-xs focus:outline-none focus:border-[var(--primary)]"
               />
-            )}
-
-            {meshInfo?.self_node && (
-              <div className="p-2 rounded-lg bg-[var(--bg)] border border-[var(--border)] space-y-0.5 text-[var(--muted)]">
-                <div className="flex justify-between">
-                  <span className="text-[var(--fg)] font-medium">本机: {meshInfo.self_node.node_name}</span>
-                  <span>{meshInfo.self_node.os}/{meshInfo.self_node.arch}</span>
-                </div>
-                <div className="truncate">
-                  工具链: {meshInfo.self_node.toolchains.join(" · ") || "无"}
-                </div>
-              </div>
-            )}
-
-            {(meshInfo?.nodes ?? []).map((n) => (
-              <div
-                key={n.node_id}
-                className="p-2 rounded-lg bg-[var(--bg)] border border-[#22c55e]/35 space-y-0.5"
-              >
-                <div className="flex items-center justify-between">
-                  <span className="font-medium text-[var(--fg)]">{n.node_name}</span>
-                  <span className="text-[#22c55e]">{n.os}/{n.arch}</span>
-                </div>
-                <div className="text-[var(--muted)] truncate">
-                  工具链: {(n.toolchains ?? []).join(" · ") || "未知"}
-                </div>
-                <div className="text-[var(--muted)] truncate">
-                  Harness: {n.harnesses.join(", ") || "无"}
-                </div>
-              </div>
-            ))}
-
-            <div className="flex gap-1.5">
-              <button
-                onClick={async () => {
-                  const info = await api.createPairingCode();
-                  setPairing(info);
-                }}
-                className="flex-1 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 font-medium"
-              >
-                {pairing ? `配对码: ${pairing.code}` : "生成 6 位配对码"}
-              </button>
             </div>
           </div>
 
+          {/* Section 1: Local MCP Tools (with real client owner tags) */}
           <div className="p-3 rounded-xl border border-[var(--border)] bg-[var(--card)] space-y-2">
             <div className="flex items-center justify-between">
               <span className="font-semibold inline-flex items-center gap-1.5">
                 <Plug className="w-3.5 h-3.5 text-[var(--primary)]" />
-                分布式 MCP 复用网关 ({mcpGw?.local_servers.length ?? mcpServers.length})
+                MCP 工具 ({filteredMcps.length})
               </span>
               <button
                 onClick={async () => {
@@ -860,63 +1000,87 @@ export function InspectorPane({
               </button>
             </div>
 
-            {mcpHint && <div className="text-[#22c55e]">{mcpHint}</div>}
+            {mcpHint && <div className="text-[#22c55e] text-[11px]">{mcpHint}</div>}
 
             <div className="space-y-1.5 text-[var(--muted)]">
-              {(mcpGw?.local_servers.length ?? 0) === 0 ? (
-                <div>点击“同步”加载本机 mcp_config.json（一次托管，全 Agent 复用）</div>
+              {filteredMcps.length === 0 ? (
+                <div className="text-[11px] leading-relaxed">
+                  {agentFilter === "all"
+                    ? "未在各客户端配置文件中检测到第三方 MCP 服务，可点击「同步」重新扫描。"
+                    : `当前筛选（@${agentFilter}）下暂无外部 MCP 配置。`}
+                </div>
               ) : (
-                mcpGw!.local_servers.map((m) => (
+                filteredMcps.map((m) => (
                   <div
                     key={m.id}
-                    className="p-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] space-y-1"
+                    className="p-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] space-y-1.5"
                   >
                     <div className="flex items-center justify-between gap-1.5">
-                      <span className="truncate font-mono text-[var(--fg)]">{m.id}</span>
-                      <span className="text-[10px] text-[var(--muted)] shrink-0">
-                        {m.transport} · {m.tools.length} 工具
+                      <span className="truncate font-mono text-[var(--fg)] font-medium">
+                        {m.id}
                       </span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {(m.owners ?? []).map((owner) => (
+                          <span
+                            key={owner}
+                            className="px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--border)] text-[10px] text-[var(--fg)]/80"
+                          >
+                            {owner === "*" ? "通用" : `@${owner}`}
+                          </span>
+                        ))}
+                      </div>
                     </div>
                     {m.last_error && (
                       <div className="text-[10px] text-[#f87171] truncate">{m.last_error}</div>
                     )}
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <button
-                        onClick={async () => {
-                          try {
-                            setMcpHint(`正在探测 ${m.id} 工具列表...`);
-                            const tools = await api.mcpProbeServer(m.id);
-                            setMcpHint(`${m.id} 探测成功：发现 ${tools.length} 个工具`);
-                            setMcpGw(await api.mcpGatewaySnapshot());
-                          } catch (e) {
-                            setMcpHint(`探测失败: ${String(e)}`);
-                          }
-                        }}
-                        className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--fg)]/30 text-[10px]"
-                      >
-                        探测工具
-                      </button>
-                      <button
-                        onClick={async () => {
-                          const msg = await api.mcpToggleExpose(m.id, !m.exposed);
-                          setMcpHint(msg);
-                          setMcpGw(await api.mcpGatewaySnapshot());
-                        }}
-                        className={`px-2 py-0.5 rounded text-[10px] border ${
-                          m.exposed
-                            ? "border-[#22c55e]/50 bg-[#22c55e]/15 text-[#22c55e]"
-                            : "border-[var(--border)] bg-[var(--card)] text-[var(--muted)]"
-                        }`}
-                      >
-                        {m.exposed ? "已允许跨机代理" : "仅本机复用"}
-                      </button>
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="text-[10px] text-[var(--muted)] tabular-nums">
+                        {m.transport} · {m.tools.length} 个工具
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          onClick={async () => {
+                            try {
+                              setMcpHint(`正在探测 ${m.id} 工具列表...`);
+                              const tools = await api.mcpProbeServer(m.id);
+                              setMcpHint(`${m.id} 探测成功：发现 ${tools.length} 个工具`);
+                              setMcpGw(await api.mcpGatewaySnapshot());
+                            } catch (e) {
+                              setMcpHint(`探测失败: ${String(e)}`);
+                            }
+                          }}
+                          className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--fg)]/30 text-[10px]"
+                        >
+                          探测
+                        </button>
+                        {onlinePeerCount > 0 && (
+                          <button
+                            onClick={async () => {
+                              const msg = await api.mcpToggleExpose(m.id, !m.exposed);
+                              setMcpHint(msg);
+                              setMcpGw(await api.mcpGatewaySnapshot());
+                            }}
+                            className={`px-2 py-0.5 rounded text-[10px] border ${
+                              m.exposed
+                                ? "border-[#22c55e]/50 bg-[#22c55e]/15 text-[#22c55e]"
+                                : "border-[var(--border)] bg-[var(--card)] text-[var(--muted)]"
+                            }`}
+                          >
+                            {m.exposed ? "允许跨机" : "仅本机"}
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
                 ))
               )}
             </div>
 
-            {/* P2: Cross-machine Remote MCP Catalog (Run-in-place + Proxy Call) */}
+            <div className="text-[10px] text-[var(--muted)]/80">
+              仅展示配置文件中已注册的外部 MCP（IDE 内置工具不在此列）
+            </div>
+
+            {/* Remote MCP Catalog (shown only when remote nodes expose MCP servers) */}
             {(mcpGw?.remote_nodes.length ?? 0) > 0 && (
               <div className="pt-2 border-t border-[var(--border)] space-y-1.5">
                 <div className="font-medium text-[var(--fg)]">
@@ -1003,11 +1167,12 @@ export function InspectorPane({
             )}
           </div>
 
+          {/* Section 2: Skill Library (Readable cards + 1-click Use + 1-click Share) */}
           <div className="p-3 rounded-xl border border-[var(--border)] bg-[var(--card)] space-y-2">
             <div className="flex items-center justify-between">
               <span className="font-semibold inline-flex items-center gap-1.5">
                 <Sparkles className="w-3.5 h-3.5 text-[var(--primary)]" />
-                共享 Skill 仓库 ({skills.length})
+                Skill 技能库 ({filteredSkills.length})
               </span>
               <button
                 onClick={async () => {
@@ -1023,11 +1188,13 @@ export function InspectorPane({
                     }
                   }
                 }}
-                className="text-[var(--primary)] hover:underline"
+                className="text-[var(--primary)] hover:underline font-medium"
               >
                 + 从群聊提炼
               </button>
             </div>
+
+            {skillSyncHint && <div className="text-[#22c55e] text-[11px]">{skillSyncHint}</div>}
 
             {skillModal && (
               <div className="p-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] space-y-1.5">
@@ -1041,120 +1208,354 @@ export function InspectorPane({
                   rows={3}
                   value={skillBody}
                   onChange={(e) => setSkillBody(e.target.value)}
-                  placeholder="输入 SKILL.md 内容（将自动写入 shared-skills 并联接至 agy）..."
+                  placeholder="输入 SKILL.md 内容（将自动写入本机共享技能库并挂载至已接入 Agent）..."
                   className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] text-xs focus:outline-none"
                 />
                 <button
                   onClick={handleSaveSkill}
                   className="w-full py-1 rounded bg-[var(--primary)] text-white inline-flex items-center justify-center gap-1"
                 >
-                  <Check className="w-3.5 h-3.5" /> 写入双端共享库
+                  <Check className="w-3.5 h-3.5" /> 写入共享技能库
                 </button>
               </div>
             )}
 
-            <div className="space-y-1.5 max-h-[220px] overflow-y-auto scroll-thin text-[var(--muted)]">
-              {skills.map((s) => (
-                <div key={s.name} className="flex items-center justify-between gap-1.5">
-                  <span className="truncate text-[var(--fg)]">{s.name}</span>
-                  <div className="flex items-center gap-1 shrink-0">
+            <div className="space-y-1.5 max-h-[320px] overflow-y-auto scroll-thin">
+              {filteredSkills.length === 0 ? (
+                <div className="text-[11px] text-[var(--muted)] py-2 text-center">
+                  没有匹配的 Skill 技能
+                </div>
+              ) : (
+                filteredSkills.map((s) => {
+                  const badge = humanScopeLabel(s.scope);
+                  return (
+                    <div
+                      key={s.name}
+                      className="group p-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] space-y-1 hover:border-[var(--fg)]/25"
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="truncate font-medium text-[var(--fg)]">{s.name}</span>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            onClick={() => onUseSkill(s.name)}
+                            title="填入底部输入框，立即在群聊中调用此技能"
+                            className="hidden group-hover:inline-flex px-1.5 py-0.5 rounded bg-[var(--primary)] text-white text-[10px] font-medium"
+                          >
+                            使用
+                          </button>
+                          {!badge.shared && s.scope !== "node_only" && (
+                            <button
+                              onClick={async () => {
+                                try {
+                                  await api.promoteSkillToShared(s.name, room?.id ?? null);
+                                  setSkillSyncHint(`已将「${s.name}」设为全员共享技能`);
+                                  setTimeout(() => setSkillSyncHint(null), 3000);
+                                  onSyncAssets();
+                                } catch (e) {
+                                  setSkillSyncHint(`共享失败: ${String(e)}`);
+                                }
+                              }}
+                              title="复制到本机共享技能库，供所有 Agent 共同使用"
+                              className="hidden group-hover:inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] text-[10px] text-[var(--muted)] hover:text-[var(--fg)]"
+                            >
+                              <Share2 className="w-2.5 h-2.5" /> 共享
+                            </button>
+                          )}
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] border ${
+                              badge.shared
+                                ? "border-[#22c55e]/35 bg-[#22c55e]/12 text-[#22c55e]"
+                                : "border-[var(--border)] bg-[var(--card)] text-[var(--muted)]"
+                            }`}
+                          >
+                            {badge.text}
+                          </span>
+                        </div>
+                      </div>
+                      {s.description && (
+                        <div className="text-[11px] text-[var(--muted)] line-clamp-2 leading-snug">
+                          {s.description}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+
+          {/* Section 3: Cross-Machine Collaboration (Compact single-row entry when solo, full panel when expanded or connected) */}
+          {!showCrossMachineFull ? (
+            <button
+              onClick={() => setMeshExpanded(true)}
+              className="w-full px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--card)] hover:border-[var(--fg)]/25 flex items-center justify-between text-[11px] text-[var(--muted)]"
+            >
+              <span className="inline-flex items-center gap-1.5 truncate">
+                <Laptop className="w-3.5 h-3.5 text-[var(--primary)] shrink-0" />
+                <span className="text-[var(--fg)] font-medium">跨机协作</span>
+                <span>· 单机 ({meshInfo?.self_node.node_name ?? "本机"})</span>
+              </span>
+              <span className="inline-flex items-center gap-0.5 text-[var(--primary)] shrink-0 font-medium">
+                配对 / 节点 <ChevronDown className="w-3 h-3" />
+              </span>
+            </button>
+          ) : (
+            <div className="p-3 rounded-xl border border-[var(--border)] bg-[var(--card)] space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold inline-flex items-center gap-1.5">
+                  <Laptop className="w-3.5 h-3.5 text-[var(--primary)]" />
+                  跨机节点 ({onlinePeerCount} 在线)
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => setNodeEditorOpen((v) => !v)}
+                    className="text-[var(--primary)] hover:underline"
+                  >
+                    + 节点代理
+                  </button>
+                  {onlinePeerCount === 0 && (
+                    <button
+                      onClick={() => setMeshExpanded(false)}
+                      className="text-[var(--muted)] hover:text-[var(--fg)]"
+                    >
+                      收起
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {nodeEditorOpen && (
+                <div className="p-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] space-y-1.5">
+                  <input
+                    value={profName}
+                    onChange={(e) => setProfName(e.target.value)}
+                    placeholder="节点名 (如 company-pc / macbook)"
+                    className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] text-xs focus:outline-none"
+                  />
+                  <input
+                    value={profEndpoints}
+                    onChange={(e) => setProfEndpoints(e.target.value)}
+                    placeholder="多链路地址 (逗号分隔: ws://局域网,ws://Tailscale,wss://中转)"
+                    className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] font-mono text-xs focus:outline-none"
+                  />
+                  <input
+                    value={profProxy}
+                    onChange={(e) => setProfProxy(e.target.value)}
+                    placeholder="单节点代理 (direct / system / http://127.0.0.1:7890 / socks5://127.0.0.1:1080)"
+                    className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] font-mono text-xs focus:outline-none"
+                  />
+                  <button
+                    onClick={async () => {
+                      if (!profName.trim()) return;
+                      const id = profName.trim().toLowerCase().replace(/\s+/g, "-");
+                      await api.upsertRemoteNodeProfile({
+                        node_id: id,
+                        node_name: profName.trim(),
+                        endpoints: profEndpoints
+                          .split(",")
+                          .map((s) => s.trim())
+                          .filter(Boolean),
+                        proxy_url: profProxy.trim() || null,
+                        transport_mode: "auto",
+                        enabled: true,
+                        updated_at: Date.now(),
+                      });
+                      setNodeProfiles(await api.listRemoteNodeProfiles());
+                      setNodeEditorOpen(false);
+                      setProfName("");
+                    }}
+                    className="w-full py-1 rounded bg-[var(--primary)] text-white font-medium"
+                  >
+                    保存节点配置
+                  </button>
+                </div>
+              )}
+
+              {nodeProfiles.map((p) => (
+                <div
+                  key={p.node_id}
+                  className="p-2 rounded-lg bg-[var(--bg)] border border-[var(--border)] space-y-1"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium text-[var(--fg)]">{p.node_name}</span>
+                    <span className="font-mono text-[var(--muted)]">
+                      代理: {p.proxy_url || "system"}
+                    </span>
+                  </div>
+                  <div className="flex gap-1">
                     <button
                       onClick={async () => {
-                        const makeExclusive = s.scope !== "node_only";
-                        const msg = await api.setSkillNodeScope(
-                          s.name,
-                          room?.id ?? null,
-                          makeExclusive,
-                        );
-                        setSkillSyncHint(msg);
-                        onSyncAssets();
+                        try {
+                          await api.connectPeer(
+                            p.node_id,
+                            connectPairCode.trim() || null,
+                            null,
+                          );
+                          setCopiedHint(`正在通过 ${p.proxy_url || "system"} 代理连接 ${p.node_name}...`);
+                          setTimeout(() => setCopiedHint(null), 3000);
+                        } catch (e) {
+                          setCopiedHint(String(e));
+                        }
                       }}
-                      title="切换本机专属(node_scope) / 跨机共享"
-                      className="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--border)] hover:border-[var(--primary)] text-[10px]"
+                      className="flex-1 py-1 rounded bg-[var(--primary)] text-white font-medium"
                     >
-                      {s.scope === "node_only" ? "本机专属" : s.scope}
+                      直接连接
+                    </button>
+                    <button
+                      onClick={async () => {
+                        const codeInfo = pairing ?? (await api.createPairingCode());
+                        setPairing(codeInfo);
+                        const eps = p.endpoints.join(",");
+                        const px = p.proxy_url ? ` --proxy "${p.proxy_url}"` : "";
+                        const cmd = `agora-node --endpoints "${eps}"${px} --pair-code ${codeInfo.code} --name ${p.node_name}`;
+                        await navigator.clipboard.writeText(cmd);
+                        setCopiedHint(`已复制 ${p.node_name} 无头命令`);
+                        setTimeout(() => setCopiedHint(null), 2500);
+                      }}
+                      className="px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)]"
+                    >
+                      复制命令
+                    </button>
+                    <button
+                      onClick={async () => {
+                        await api.deleteRemoteNodeProfile(p.node_id);
+                        setNodeProfiles(await api.listRemoteNodeProfiles());
+                      }}
+                      className="px-2 py-1 rounded border border-[var(--border)] text-[#ef4444]"
+                    >
+                      删
                     </button>
                   </div>
                 </div>
               ))}
-            </div>
 
-            {/* P1-3: Cross-machine Skill Diff, Merge & Hash Delta Sync */}
-            <div className="pt-2 border-t border-[var(--border)] space-y-1.5">
-              <div className="flex items-center justify-between">
-                <span className="font-medium text-[var(--fg)]">
-                  跨机 Skill 对比与同步 ({skillDiffs.length})
-                </span>
-                <button
-                  onClick={() =>
-                    api
-                      .listCrossMachineSkillDiffs(room?.id ?? null)
-                      .then(setSkillDiffs)
-                      .catch(() => {})
-                  }
-                  className="text-[var(--muted)] hover:text-[var(--fg)] inline-flex items-center gap-1"
+              {nodeProfiles.length > 0 && (
+                <input
+                  value={connectPairCode}
+                  onChange={(e) => setConnectPairCode(e.target.value)}
+                  placeholder="输入对方 6 位配对码后点「直接连接」（已配对可留空）"
+                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg)] font-mono text-xs focus:outline-none"
+                />
+              )}
+
+              {meshInfo?.self_node && (
+                <div className="p-2 rounded-lg bg-[var(--bg)] border border-[var(--border)] space-y-0.5 text-[var(--muted)]">
+                  <div className="flex justify-between">
+                    <span className="text-[var(--fg)] font-medium">本机: {meshInfo.self_node.node_name}</span>
+                    <span>{meshInfo.self_node.os}/{meshInfo.self_node.arch}</span>
+                  </div>
+                  <div className="truncate">
+                    工具链: {meshInfo.self_node.toolchains.join(" · ") || "无"}
+                  </div>
+                </div>
+              )}
+
+              {(meshInfo?.nodes ?? []).map((n) => (
+                <div
+                  key={n.node_id}
+                  className="p-2 rounded-lg bg-[var(--bg)] border border-[#22c55e]/35 space-y-0.5"
                 >
-                  <RefreshCw className="w-3 h-3" /> 刷新
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium text-[var(--fg)]">{n.node_name}</span>
+                    <span className="text-[#22c55e]">{n.os}/{n.arch}</span>
+                  </div>
+                  <div className="text-[var(--muted)] truncate">
+                    工具链: {(n.toolchains ?? []).join(" · ") || "未知"}
+                  </div>
+                  <div className="text-[var(--muted)] truncate">
+                    Harness: {n.harnesses.join(", ") || "无"}
+                  </div>
+                </div>
+              ))}
+
+              <div className="flex gap-1.5">
+                <button
+                  onClick={async () => {
+                    const info = await api.createPairingCode();
+                    setPairing(info);
+                  }}
+                  className="flex-1 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 font-medium"
+                >
+                  {pairing ? `配对码: ${pairing.code}` : "生成 6 位配对码"}
                 </button>
               </div>
-              {skillSyncHint && <div className="text-[#22c55e]">{skillSyncHint}</div>}
-              {skillDiffs.length === 0 ? (
-                <div className="text-[var(--muted)]">
-                  连接其他机器的 Agora 后自动上报 Skill 清单并按 hash 对比差量
+              {copiedHint && <div className="text-[#22c55e]">{copiedHint}</div>}
+
+              {/* Cross-machine Skill Diff & Sync */}
+              <div className="pt-2 border-t border-[var(--border)] space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-medium text-[var(--fg)]">
+                    跨机 Skill 对比与同步 ({skillDiffs.length})
+                  </span>
+                  <button
+                    onClick={() =>
+                      api
+                        .listCrossMachineSkillDiffs(room?.id ?? null)
+                        .then(setSkillDiffs)
+                        .catch(() => {})
+                    }
+                    className="text-[var(--muted)] hover:text-[var(--fg)] inline-flex items-center gap-1"
+                  >
+                    <RefreshCw className="w-3 h-3" /> 刷新
+                  </button>
                 </div>
-              ) : (
-                <div className="space-y-1.5 max-h-[200px] overflow-y-auto scroll-thin">
-                  {skillDiffs.map((d) => (
-                    <div
-                      key={`${d.remote_node_id}:${d.name}`}
-                      className="p-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] space-y-1"
-                    >
-                      <div className="flex items-center justify-between gap-1.5">
-                        <span className="font-mono text-[var(--fg)] truncate">
-                          {d.name}
-                        </span>
-                        <span
-                          className={`px-1.5 py-0.5 rounded text-[10px] shrink-0 ${
-                            d.status === "conflict"
-                              ? "bg-[#f59e0b]/15 text-[#f59e0b]"
-                              : d.status === "remote_only"
-                                ? "bg-[var(--primary)]/15 text-[var(--primary)]"
-                                : d.status === "local_only"
-                                  ? "bg-[#3b82f6]/15 text-[#60a5fa]"
-                                  : d.status === "node_exclusive"
-                                    ? "bg-[var(--card)] text-[var(--muted)]"
-                                    : "bg-[#22c55e]/15 text-[#22c55e]"
-                          }`}
-                        >
-                          {d.status === "conflict"
-                            ? "同名冲突"
-                            : d.status === "remote_only"
-                              ? `仅 ${d.remote_node_name}`
-                              : d.status === "local_only"
-                                ? "仅本机"
-                                : d.status === "node_exclusive"
-                                  ? "机器专属(隔离)"
-                                  : "已同步"}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        {d.status === "remote_only" && (
-                          <button
-                            onClick={async () => {
-                              await api.pullRemoteSkill(d.remote_node_id, d.name, null);
-                              setSkillSyncHint(`已从 ${d.remote_node_name} 拉取并挂载 ${d.name}`);
-                              onSyncAssets();
-                            }}
-                            className="px-2 py-0.5 rounded bg-[var(--primary)] text-white text-[11px]"
+                {skillDiffs.length === 0 ? (
+                  <div className="text-[var(--muted)]">
+                    连接其他机器的 Agora 后自动上报 Skill 清单并按 hash 对比差量
+                  </div>
+                ) : (
+                  <div className="space-y-1.5 max-h-[200px] overflow-y-auto scroll-thin">
+                    {skillDiffs.map((d) => (
+                      <div
+                        key={`${d.remote_node_id}:${d.name}`}
+                        className="p-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="font-mono text-[var(--fg)] truncate">
+                            {d.name}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] shrink-0 ${
+                              d.status === "conflict"
+                                ? "bg-[#f59e0b]/15 text-[#f59e0b]"
+                                : d.status === "remote_only"
+                                  ? "bg-[var(--primary)]/15 text-[var(--primary)]"
+                                  : d.status === "local_only"
+                                    ? "bg-[#3b82f6]/15 text-[#60a5fa]"
+                                    : d.status === "node_exclusive"
+                                      ? "bg-[var(--card)] text-[var(--muted)]"
+                                      : "bg-[#22c55e]/15 text-[#22c55e]"
+                            }`}
                           >
-                            拉取到本机
-                          </button>
-                        )}
-                        {d.status === "local_only" && (
-                          <button
-                            onClick={async () => {
-                              const msg = await api.pushLocalSkill(
-                                d.remote_node_id,
+                            {d.status === "conflict"
+                              ? "同名冲突"
+                              : d.status === "remote_only"
+                                ? `仅 ${d.remote_node_name}`
+                                : d.status === "local_only"
+                                  ? "仅本机"
+                                  : d.status === "node_exclusive"
+                                    ? "机器专属(隔离)"
+                                    : "已同步"}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          {d.status === "remote_only" && (
+                            <button
+                              onClick={async () => {
+                                await api.pullRemoteSkill(d.remote_node_id, d.name, null);
+                                setSkillSyncHint(`已从 ${d.remote_node_name} 拉取并挂载 ${d.name}`);
+                                onSyncAssets();
+                              }}
+                              className="px-2 py-0.5 rounded bg-[var(--primary)] text-white text-[11px]"
+                            >
+                              拉取到本机
+                            </button>
+                          )}
+                          {d.status === "local_only" && (
+                            <button
+                              onClick={async () => {
+                                const msg = await api.pushLocalSkill(
+                                  d.remote_node_id,
                                 d.name,
                                 room?.id ?? null,
                               );
@@ -1244,8 +1645,9 @@ export function InspectorPane({
               )}
             </div>
           </div>
+          )}
         </div>
       )}
     </aside>
   );
-}
+});

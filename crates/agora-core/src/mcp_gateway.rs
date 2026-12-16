@@ -63,6 +63,8 @@ pub struct LocalMcpServerStatus {
     pub exposed: bool,
     pub tools: Vec<McpToolSchema>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub owners: Vec<String>,
 }
 
 fn exposed_whitelist_path() -> PathBuf {
@@ -175,6 +177,7 @@ impl McpGateway {
                 exposed: exposed.contains(&s.id),
                 tools: cached.get(&s.id).cloned().unwrap_or_default(),
                 last_error: errors.get(&s.id).cloned(),
+                owners: s.allowed_agents.clone(),
             })
             .collect();
         list.sort_by(|a, b| a.id.cmp(&b.id));

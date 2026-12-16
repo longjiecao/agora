@@ -44,12 +44,32 @@ pub struct MergePrecheck {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeStrategy {
+    CleanOnly,
+    AutoStash,
+    ApplyPatch,
+}
+
+impl MergeStrategy {
+    pub fn parse(s: Option<&str>) -> Self {
+        match s.unwrap_or("clean_only") {
+            "auto_stash" => MergeStrategy::AutoStash,
+            "apply_patch" => MergeStrategy::ApplyPatch,
+            _ => MergeStrategy::CleanOnly,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MergeOutcome {
     pub merged: bool,
     pub merge_commit: Option<String>,
     pub conflicted_files: Vec<String>,
     pub message: String,
+    #[serde(default)]
+    pub main_dirty: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +118,18 @@ fn sanitize_slug(raw: &str) -> String {
     } else {
         trimmed.chars().take(32).collect()
     }
+}
+
+/// True only if `repo_path` is inside an actual Git working tree.
+pub fn is_git_repo(repo_path: impl AsRef<Path>) -> bool {
+    let p = repo_path.as_ref();
+    if !p.is_dir() {
+        return false;
+    }
+    matches!(
+        run_git(p, &["rev-parse", "--is-inside-work-tree"]),
+        Ok((true, ref out, _)) if out.trim() == "true"
+    )
 }
 
 /// Detect the repository's current branch name (falls back to `main`).
@@ -242,6 +274,67 @@ pub fn inspect_worktree_diff(
     })
 }
 
+/// Inspect uncommitted working-tree changes in the main repository checkout
+/// (used in `WriteMode::Direct` so the Inspector still shows live diffs & checkpoints).
+pub fn inspect_main_repo_diff(repo_path: impl AsRef<Path>) -> Result<WorktreeDiff> {
+    let repo = repo_path.as_ref();
+    let branch = current_branch(repo)?;
+    inspect_worktree_diff(repo, "HEAD", &branch)
+}
+
+/// Zero-intrusion hot sync from the main repository checkout into an isolated Worktree:
+/// - Never modifies the main checkout working tree.
+/// - Refuses to overwrite if the Worktree itself has uncommitted edits.
+/// - Fast-forwards/resets the clean Worktree to main's latest `HEAD`, then mirrors
+///   main's uncommitted tracked diff via `git apply --3way` so the isolated agent
+///   sees the exact latest live state (including edits made in Antigravity / Cursor).
+pub fn sync_worktree_from_main(
+    repo_path: impl AsRef<Path>,
+    worktree_path: impl AsRef<Path>,
+    base_branch: &str,
+) -> Result<String> {
+    let repo = repo_path.as_ref();
+    let wt = worktree_path.as_ref();
+    if !is_clean(wt)? {
+        bail!("当前 Worktree 存在未提交改动，为避免覆盖，请先合并或提交后再同步主目录");
+    }
+
+    let (ok_head, head_out, head_err) = run_git(repo, &["rev-parse", "HEAD"])?;
+    if !ok_head {
+        bail!("无法读取主仓库 HEAD: {}", head_err.trim());
+    }
+    let main_head = head_out.trim();
+    let (ok_reset, _, reset_err) = run_git(wt, &["reset", "--hard", main_head])?;
+    if !ok_reset {
+        bail!("重置 Worktree 基线失败: {}", reset_err.trim());
+    }
+
+    // Read main repo's uncommitted tracked diff without touching main working tree
+    let (ok_diff, patch_text, _) = run_git(repo, &["diff", "--binary", "HEAD"])?;
+    if ok_diff && !patch_text.trim().is_empty() {
+        let tmp_patch = std::env::temp_dir().join(format!(
+            "agora-hot-sync-{}.patch",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&tmp_patch, patch_text.as_bytes())
+            .with_context(|| format!("write hot-sync patch {}", tmp_patch.display()))?;
+        let patch_str = tmp_patch.to_string_lossy().to_string();
+        let (ok_apply, _, apply_err) = run_git(wt, &["apply", "--3way", &patch_str])?;
+        let _ = std::fs::remove_file(&tmp_patch);
+        if !ok_apply {
+            bail!(
+                "已同步主仓库最新提交 ({base_branch})，但应用未提交补丁时冲突: {}",
+                apply_err.trim()
+            );
+        }
+        return Ok(format!(
+            "已将主仓库 {base_branch} 最新提交与未提交改动同步至 Worktree"
+        ));
+    }
+
+    Ok(format!("已将 Worktree 同步至主仓库 {base_branch} 最新提交"))
+}
+
 /// Side-effect-free conflict precheck using `git merge-tree --write-tree`.
 pub fn precheck_merge(
     repo_path: impl AsRef<Path>,
@@ -295,29 +388,139 @@ pub fn safe_merge(
     agent_branch: &str,
     commit_msg: Option<&str>,
 ) -> Result<MergeOutcome> {
+    safe_merge_with_strategy(
+        repo_path,
+        base_branch,
+        agent_branch,
+        None,
+        commit_msg,
+        MergeStrategy::CleanOnly,
+    )
+}
+
+/// Closed-loop merge supporting three strategies:
+/// - `CleanOnly`: safe guard refusing if main repo has uncommitted edits (sets `main_dirty = true`).
+/// - `AutoStash`: stashes main repo edits (`git stash push -u`), runs safe merge, then pops stash.
+/// - `ApplyPatch`: extracts worktree diff and applies it cleanly onto main repo working tree via `git apply --3way` without forcing a commit.
+pub fn safe_merge_with_strategy(
+    repo_path: impl AsRef<Path>,
+    base_branch: &str,
+    agent_branch: &str,
+    worktree_path: Option<&Path>,
+    commit_msg: Option<&str>,
+    strategy: MergeStrategy,
+) -> Result<MergeOutcome> {
     let repo = repo_path.as_ref();
-    if !is_clean(repo)? {
+
+    if strategy == MergeStrategy::ApplyPatch {
+        let diff_cwd = worktree_path.unwrap_or(repo);
+        let diff_args: Vec<&str> = if worktree_path.is_some() {
+            vec!["diff", "--binary", base_branch]
+        } else {
+            vec!["diff", "--binary", base_branch, agent_branch]
+        };
+        let (ok_d, patch_text, err_d) = run_git(diff_cwd, &diff_args)?;
+        if !ok_d {
+            bail!("生成补丁失败: {}", err_d.trim());
+        }
+        if patch_text.trim().is_empty() {
+            return Ok(MergeOutcome {
+                merged: true,
+                merge_commit: None,
+                conflicted_files: Vec::new(),
+                message: "Worktree 相对主分支无文件变更，无需应用补丁".to_string(),
+                main_dirty: false,
+            });
+        }
+        let tmp_patch = std::env::temp_dir().join(format!(
+            "agora-apply-patch-{}.patch",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&tmp_patch, patch_text.as_bytes())?;
+        let patch_str = tmp_patch.to_string_lossy().to_string();
+        let (ok_apply, _, apply_err) = run_git(repo, &["apply", "--3way", &patch_str])?;
+        let _ = std::fs::remove_file(&tmp_patch);
+        if !ok_apply {
+            return Ok(MergeOutcome {
+                merged: false,
+                merge_commit: None,
+                conflicted_files: Vec::new(),
+                message: format!("补丁合入主目录冲突: {}", apply_err.trim()),
+                main_dirty: !is_clean(repo).unwrap_or(true),
+            });
+        }
         return Ok(MergeOutcome {
-            merged: false,
+            merged: true,
             merge_commit: None,
             conflicted_files: Vec::new(),
-            message: "主仓库存在未提交改动，已中止合并以保护现场。".to_string(),
+            message: format!("已将 {agent_branch} 的变更以补丁方式合入主目录工作区（未自动提交）"),
+            main_dirty: false,
         });
     }
+
+    let dirty = !is_clean(repo)?;
+    let mut stashed = false;
+    if dirty {
+        match strategy {
+            MergeStrategy::CleanOnly => {
+                return Ok(MergeOutcome {
+                    merged: false,
+                    merge_commit: None,
+                    conflicted_files: Vec::new(),
+                    message: "主仓库存在未提交改动，已中止合并以保护现场。可选择「暂存并合并」或「以补丁合入主目录」。".to_string(),
+                    main_dirty: true,
+                });
+            }
+            MergeStrategy::AutoStash => {
+                let (ok_st, _, err_st) = run_git(
+                    repo,
+                    &[
+                        "stash",
+                        "push",
+                        "-u",
+                        "-m",
+                        "agora-auto-stash-before-merge",
+                    ],
+                )?;
+                if !ok_st {
+                    bail!("自动暂存主目录改动失败: {}", err_st.trim());
+                }
+                stashed = true;
+            }
+            MergeStrategy::ApplyPatch => unreachable!(),
+        }
+    }
+
+    let restore_stash = |repo: &Path, stashed: bool| -> Option<String> {
+        if !stashed {
+            return None;
+        }
+        match run_git(repo, &["stash", "pop"]) {
+            Ok((true, _, _)) => None,
+            Ok((false, _, err)) => Some(format!(
+                "（注意：恢复主目录暂存时有冲突，原始暂存已保留在 git stash list：{}）",
+                err.trim()
+            )),
+            Err(e) => Some(format!("（恢复暂存异常：{e}）")),
+        }
+    };
 
     // Precheck first so we never even touch HEAD on conflict
     let pre = precheck_merge(repo, base_branch, agent_branch)?;
     if !pre.can_merge {
+        let extra = restore_stash(repo, stashed).unwrap_or_default();
         return Ok(MergeOutcome {
             merged: false,
             merge_commit: None,
             conflicted_files: pre.conflicted_files,
-            message: format!("合并预检发现冲突，未修改 {base_branch}：{}", pre.message),
+            message: format!("合并预检发现冲突，未修改 {base_branch}：{}{extra}", pre.message),
+            main_dirty: false,
         });
     }
 
     let (ok_co, _, err_co) = run_git(repo, &["checkout", base_branch])?;
     if !ok_co {
+        let _ = restore_stash(repo, stashed);
         bail!("git checkout {base_branch} failed: {}", err_co.trim());
     }
 
@@ -336,23 +539,27 @@ pub fn safe_merge(
             .filter(|l| !l.is_empty())
             .collect();
         let _ = run_git(repo, &["merge", "--abort"]);
+        let extra = restore_stash(repo, stashed).unwrap_or_default();
         return Ok(MergeOutcome {
             merged: false,
             merge_commit: None,
             conflicted_files: conflicted,
             message: format!(
-                "合并冲突已自动回滚 (git merge --abort): {}",
+                "合并冲突已自动回滚 (git merge --abort): {}{extra}",
                 err_merge.trim()
             ),
+            main_dirty: false,
         });
     }
 
     let (_, sha_out, _) = run_git(repo, &["rev-parse", "HEAD"])?;
+    let extra = restore_stash(repo, stashed).unwrap_or_default();
     Ok(MergeOutcome {
         merged: true,
         merge_commit: Some(sha_out.trim().to_string()),
         conflicted_files: Vec::new(),
-        message: format!("已安全合并 {agent_branch} 至 {base_branch}"),
+        message: format!("已安全合并 {agent_branch} 至 {base_branch}{extra}"),
+        main_dirty: false,
     })
 }
 
@@ -420,8 +627,11 @@ pub fn create_checkpoint(
     let tmp_idx_str = tmp_idx.to_string_lossy().to_string();
     let envs = [("GIT_INDEX_FILE", tmp_idx_str.as_str())];
 
-    // Stage entire working tree into the temporary index
-    let add_res = run_git_env(wt, &["add", "-A"], &envs);
+    // Stage entire working tree into the temporary index (excluding nested `.worktrees/`).
+    let add_res = match run_git_env(wt, &["add", "-A", "--", ".", ":(exclude).worktrees"], &envs) {
+        Ok((true, o, e)) => Ok((true, o, e)),
+        _ => run_git_env(wt, &["add", "-A"], &envs),
+    };
     let tree_res = match add_res {
         Ok((true, _, _)) => run_git_env(wt, &["write-tree"], &envs),
         Ok((false, _, err)) => {
@@ -731,5 +941,78 @@ mod tests {
         // Prune checkpoints
         prune_checkpoints(dir.path(), wt_id).unwrap();
         assert!(list_checkpoints(&wt, wt_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn hot_sync_and_closed_loop_merge_strategies() {
+        let (dir, base) = init_temp_repo();
+        let created = create_worktree(
+            dir.path(),
+            &base,
+            "hermes",
+            "sync-test",
+            &[".env".to_string()],
+        )
+        .unwrap();
+        let wt = PathBuf::from(&created.worktree_path);
+
+        // User edits README.md in main repo WITHOUT committing
+        std::fs::write(dir.path().join("README.md"), "hello from main uncommitted\n").unwrap();
+        assert!(!is_clean(dir.path()).unwrap());
+
+        // 1. Hot-sync mirrors main's uncommitted change into clean worktree without touching main
+        let msg = sync_worktree_from_main(dir.path(), &wt, &base).unwrap();
+        assert!(msg.contains("未提交改动"));
+        assert_eq!(
+            std::fs::read_to_string(wt.join("README.md"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "hello from main uncommitted\n"
+        );
+        // Main repo still untouched with its uncommitted edit
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("README.md"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "hello from main uncommitted\n"
+        );
+
+        // 2. Worktree creates a separate committed file `feat.txt`, while main stays dirty
+        run_git(&wt, &["checkout", "--", "README.md"]).unwrap();
+        std::fs::write(wt.join("feat.txt"), "feature from worktree\n").unwrap();
+        run_git(&wt, &["add", "feat.txt"]).unwrap();
+        run_git(&wt, &["commit", "-m", "feat: add feat.txt"]).unwrap();
+
+        // CleanOnly refuses and sets main_dirty = true
+        let clean_res = safe_merge_with_strategy(
+            dir.path(),
+            &base,
+            &created.branch_name,
+            Some(&wt),
+            None,
+            MergeStrategy::CleanOnly,
+        )
+        .unwrap();
+        assert!(!clean_res.merged);
+        assert!(clean_res.main_dirty);
+
+        // AutoStash succeeds AND preserves main's uncommitted edit on README.md!
+        let stash_res = safe_merge_with_strategy(
+            dir.path(),
+            &base,
+            &created.branch_name,
+            Some(&wt),
+            None,
+            MergeStrategy::AutoStash,
+        )
+        .unwrap();
+        assert!(stash_res.merged, "AutoStash failed: {}", stash_res.message);
+        assert!(dir.path().join("feat.txt").is_file());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("README.md"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "hello from main uncommitted\n"
+        );
     }
 }

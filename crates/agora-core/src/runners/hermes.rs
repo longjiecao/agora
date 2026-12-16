@@ -259,8 +259,12 @@ impl AgentRunner for HermesCliRunner {
                 label: "正在构建任务上下文".to_string(),
             });
 
-            // Build prompt with anti-sycophancy & structured output guardrails.
+            // Build prompt with clear Agora group-chat identity & natural strict-review guardrails.
             let mut full_prompt = String::new();
+            full_prompt.push_str(&format!(
+                "【群聊身份】你现在正参与 Agora 多人协作群聊，你在本群中的成员标识是 @{}。请直接以 @{} 身份与用户及其他群成员自然沟通，不要自称其他客户端名称，也不要把群里的其他成员误当成需要你派生的子代理。\n\n",
+                req.agent.handle, req.agent.handle
+            ));
             if !req.agent.system_prompt.trim().is_empty() {
                 full_prompt.push_str("【角色定位】\n");
                 full_prompt.push_str(req.agent.system_prompt.trim());
@@ -268,13 +272,11 @@ impl AgentRunner for HermesCliRunner {
             }
             if req.anti_sycophancy {
                 full_prompt.push_str(
-                    "【严格审查约束】禁止空泛赞美；若发现边界条件、并发、性能或安全风险，必须明确指出至少 2 点具体问题。\n\n",
+                    "【严格审查模式】仅当你正在评审代码、架构方案或排查技术问题时：禁止空泛赞美，若发现边界条件、并发、性能或安全风险，请直接指出具体问题与改进建议；若仅为普通问候或简单确认，请自然简洁回复，无需强行挑刺。\n\n",
                 );
             }
             full_prompt.push_str(&req.prompt);
-            full_prompt.push_str(
-                "\n\n【协作规范】若遇到根本性需求歧义、权限受限或无法独立解决的阻塞，请在回复中明确 @human 说明卡点与可选方案。最终回复控制在 500 字以内。",
-            );
+            full_prompt.push_str(crate::runner::GROUP_CHAT_MENTION_RULES);
 
             // Write prompt to temp UTF-8 file (avoids Windows 8191-char limit & leading `-` bugs).
             let prompt_path: PathBuf = std::env::temp_dir()
@@ -392,7 +394,7 @@ impl AgentRunner for HermesCliRunner {
             let mut loop_tripped = false;
 
             let deadline = tokio::time::sleep(std::time::Duration::from_secs(
-                req.run_budget_secs + 30,
+                req.run_budget_secs.max(1),
             ));
             tokio::pin!(deadline);
 
@@ -470,6 +472,27 @@ impl AgentRunner for HermesCliRunner {
                                     }
                                     StreamLine::FinalText(t) => {
                                         final_text = Some(t);
+                                        // Hermes `type: "result"` carries exact `tokens: { input, output }`
+                                        if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+                                            if let Some(toks) = v.get("tokens") {
+                                                let inp = toks.get("input").and_then(|n| n.as_i64()).unwrap_or(0);
+                                                let out = toks.get("output").and_then(|n| n.as_i64()).unwrap_or(0);
+                                                if inp > 0 || out > 0 {
+                                                    exact_usage = true;
+                                                    let _ = tx.send(AgentEvent::Usage {
+                                                        input_tokens: inp,
+                                                        output_tokens: out,
+                                                        cost_usd: 0.0,
+                                                        source: "stream_json".to_string(),
+                                                    });
+                                                }
+                                            }
+                                            if let Some(sid) = v.get("session_id").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
+                                                let _ = tx.send(AgentEvent::SessionId {
+                                                    session_id: sid.to_string(),
+                                                });
+                                            }
+                                        }
                                     }
                                     StreamLine::Usage { input, output, cost_usd } => {
                                         exact_usage = true;
@@ -537,15 +560,23 @@ impl AgentRunner for HermesCliRunner {
                 }
             }
 
+            // Avoid duplicate double-posting: emit EITHER a DecisionCard OR a normal FinalReply.
             if let Some((reason, options)) = extract_escalation(&reply) {
-                let _ = tx.send(AgentEvent::DecisionRequested { reason, options });
+                let _ = tx.send(AgentEvent::DecisionRequested {
+                    reason: if reply.len() > reason.len() {
+                        reply.clone()
+                    } else {
+                        reason
+                    },
+                    options,
+                });
+            } else {
+                let mentions = parse_mentions(&reply);
+                let _ = tx.send(AgentEvent::FinalReply {
+                    summary: reply,
+                    mentions,
+                });
             }
-
-            let mentions = parse_mentions(&reply);
-            let _ = tx.send(AgentEvent::FinalReply {
-                summary: reply,
-                mentions,
-            });
             let _ = tx.send(AgentEvent::StatusChanged {
                 status: AgentStatus::Idle,
                 label: "空闲".to_string(),

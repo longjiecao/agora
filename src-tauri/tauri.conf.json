@@ -18,7 +18,8 @@
         "minWidth": 1024,
         "minHeight": 640,
         "resizable": true,
-        "decorations": true
+        "decorations": true,
+        "additionalBrowserArgs": "--proxy-bypass-list=<-loopback>;tauri.localhost;*.localhost --disable-direct-composition --disable-gpu-vsync --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-features=CalculateNativeWinOcclusion"
       }
     ],
     "security": {

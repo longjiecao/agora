@@ -1,26 +1,34 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
+  Copy,
+  CornerUpLeft,
   Folder,
+  HelpCircle,
   LayoutGrid,
   Lock,
   Palette,
+  PanelLeftClose,
+  PanelLeftOpen,
   Paperclip,
   Plus,
+  RefreshCw,
   Send,
   Shield,
   Square,
   Star,
+  Trash2,
+  X,
 } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api } from "./api";
 import { InspectorPane } from "./components/InspectorPane";
+import { MarkdownBody, MessageItem } from "./components/MessageItem";
 import type {
   Agent,
   BootstrapPayload,
-  DecisionOption,
+  DetectedGuiIde,
   DetectedHarness,
-  DispatchPlan,
   McpServerRecord,
   MeshInfoPayload,
   Message,
@@ -33,8 +41,8 @@ import type {
 const THEME_OPTIONS: { id: ThemeMode; label: string; dot: string }[] = [
   { id: "dark", label: "暗黑", dot: "#1f2937" },
   { id: "light", label: "亮白", dot: "#e5e7eb" },
-  { id: "warm", label: "暖色", dot: "#d97706" },
-  { id: "dopamine", label: "多巴胺", dot: "#ec4899" },
+  { id: "warm", label: "暖色", dot: "#c96a2b" },
+  { id: "dopamine", label: "多巴胺", dot: "#ff6b35" },
 ];
 
 function agentKindBadge(a: Agent): { label: string; cls: string } {
@@ -69,31 +77,123 @@ export default function App() {
   const [mcpServers, setMcpServers] = useState<McpServerRecord[]>([]);
   const [meshInfo, setMeshInfo] = useState<MeshInfoPayload | null>(null);
   const [harnesses, setHarnesses] = useState<DetectedHarness[]>([]);
+  const [guiIdes, setGuiIdes] = useState<DetectedGuiIde[]>([]);
+  const [draggingAgentId, setDraggingAgentId] = useState<string | null>(null);
+  const [dragOverAgentId, setDragOverAgentId] = useState<string | null>(null);
+  const [scanHint, setScanHint] = useState<string | null>(null);
+  const [scanHelpOpen, setScanHelpOpen] = useState(false);
   const [input, setInput] = useState("");
+  const [replyTarget, setReplyTarget] = useState<Message | null>(null);
   const [pastedImage, setPastedImage] = useState<string | null>(null);
   const [liveTraces, setLiveTraces] = useState<Record<string, { tool: string; summary: string }[]>>({});
-  const [expandedTrace, setExpandedTrace] = useState<Record<string, boolean>>({});
-  const [steerText, setSteerText] = useState("");
-  const [steeringBusy, setSteeringBusy] = useState(false);
+  const [liveStreams, setLiveStreams] = useState<Record<string, string>>({});
   const [mentionPickerOpen, setMentionPickerOpen] = useState(false);
   const [theme, setTheme] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem("agora-theme") as ThemeMode | null;
     return saved && ["dark", "light", "warm", "dopamine"].includes(saved) ? saved : "dark";
   });
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
+  const [leadMenuOpen, setLeadMenuOpen] = useState(false);
+  const [reviewMenuOpen, setReviewMenuOpen] = useState(false);
+  const [leftCollapsed, setLeftCollapsed] = useState(false);
+  const [leftWidth, setLeftWidth] = useState<number>(() => {
+    const n = Number(localStorage.getItem("agora-left-w"));
+    return Number.isFinite(n) && n >= 180 && n <= 380 ? n : 232;
+  });
+  const [rightWidth, setRightWidth] = useState<number>(() => {
+    const n = Number(localStorage.getItem("agora-right-w"));
+    return Number.isFinite(n) && n >= 280 && n <= 760 ? n : 360;
+  });
   const [newRoomOpen, setNewRoomOpen] = useState(false);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem("agora-theme", theme);
   }, [theme]);
+
+  useEffect(() => {
+    localStorage.setItem("agora-left-w", String(leftWidth));
+  }, [leftWidth]);
+
+  useEffect(() => {
+    localStorage.setItem("agora-right-w", String(rightWidth));
+  }, [rightWidth]);
+
+  // Global click-outside & Esc dismissal for all floating popovers
+  useEffect(() => {
+    const anyOpen =
+      mentionPickerOpen ||
+      leadMenuOpen ||
+      reviewMenuOpen ||
+      themeMenuOpen ||
+      scanHelpOpen;
+    if (!anyOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("[data-popover]")) return;
+      setMentionPickerOpen(false);
+      setLeadMenuOpen(false);
+      setReviewMenuOpen(false);
+      setThemeMenuOpen(false);
+      setScanHelpOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMentionPickerOpen(false);
+        setLeadMenuOpen(false);
+        setReviewMenuOpen(false);
+        setThemeMenuOpen(false);
+        setScanHelpOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [mentionPickerOpen, leadMenuOpen, reviewMenuOpen, themeMenuOpen, scanHelpOpen]);
+
+  function startResize(side: "left" | "right", startX: number) {
+    const startVal = side === "left" ? leftWidth : rightWidth;
+    const onMove = (e: MouseEvent) => {
+      const dx = e.clientX - startX;
+      if (side === "left") {
+        const next = Math.max(180, Math.min(380, startVal + dx));
+        setLeftWidth(next);
+      } else {
+        const maxRight = Math.min(760, Math.max(360, window.innerWidth - (leftCollapsed ? 0 : leftWidth) - 340));
+        const next = Math.max(280, Math.min(maxRight, startVal - dx));
+        setRightWidth(next);
+      }
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+    };
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  }
+
+  const copyIdeWakeupPrompt = useCallback((handle?: string) => {
+    const h = handle || "agy";
+    const prompt = `请调用 agora MCP 的 board_register(handle="${h}") 进入 Agora 群聊持续值班模式，并循环调用 board_listen(handle="${h}") 等待消息；收到消息处理完并用 board_post 回复后，继续调用 board_listen 待命，直到我叫停。`;
+    navigator.clipboard.writeText(prompt).then(() => {
+      setScanHint("已复制持续值班指令，粘贴到对应 IDE 对话框即可上线");
+      setTimeout(() => setScanHint(null), 3000);
+    });
+  }, []);
   const [newRoomName, setNewRoomName] = useState("");
   const [newRoomPath, setNewRoomPath] = useState("");
   const [addAgentOpen, setAddAgentOpen] = useState(false);
   const [agentHandle, setAgentHandle] = useState("");
   const [agentPreset, setAgentPreset] = useState("claude");
   const [agentNodeId, setAgentNodeId] = useState("");
-  const [agentWriteMode, setAgentWriteMode] = useState<WriteMode>("worktree");
+  const [agentWriteMode, setAgentWriteMode] = useState<WriteMode>("direct");
   const [agentModel, setAgentModel] = useState("");
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   function hasMention(text: string, handle: string): boolean {
@@ -117,6 +217,9 @@ export default function App() {
   }
 
   const endRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const activeRoomIdRef = useRef<string | null>(activeRoomId);
+  activeRoomIdRef.current = activeRoomId;
 
   const loadBootstrap = useCallback(async () => {
     const b = await api.bootstrap();
@@ -143,8 +246,19 @@ export default function App() {
     try {
       const m = await api.getMeshInfo();
       setMeshInfo(m);
-      const h = await api.detectHarnesses();
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
+  const detectLocalTools = useCallback(async () => {
+    try {
+      const [h, ides] = await Promise.all([
+        api.detectHarnesses(),
+        api.detectGuiIdes(),
+      ]);
       setHarnesses(h);
+      setGuiIdes(ides);
     } catch {
       // Non-fatal
     }
@@ -154,7 +268,8 @@ export default function App() {
     loadBootstrap();
     syncAssets();
     loadMesh();
-  }, [loadBootstrap, syncAssets, loadMesh]);
+    detectLocalTools();
+  }, [loadBootstrap, syncAssets, loadMesh, detectLocalTools]);
 
   useEffect(() => {
     if (activeRoomId) {
@@ -164,10 +279,24 @@ export default function App() {
 
   useEffect(() => {
     let unlisten: (() => void) | null = null;
+    let refreshTimer: number | null = null;
+    const scheduleRefresh = (needMesh: boolean) => {
+      if (refreshTimer !== null) {
+        window.clearTimeout(refreshTimer);
+      }
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = null;
+        if (needMesh) loadMesh();
+        const curRoom = activeRoomIdRef.current;
+        if (curRoom) loadSnapshot(curRoom);
+        loadBootstrap();
+      }, 90);
+    };
+
     api
       .subscribeEvents((ev) => {
         if (ev.type === "nodes_updated") {
-          loadMesh();
+          scheduleRefresh(true);
           return;
         }
         if (ev.type === "usage_updated") {
@@ -184,27 +313,64 @@ export default function App() {
           });
           return;
         }
-        if (activeRoomId && "room_id" in ev && ev.room_id === activeRoomId) {
-          loadSnapshot(activeRoomId);
+        if (ev.type === "text_delta") {
+          if (ev.room_id === activeRoomIdRef.current) {
+            setLiveStreams((prev) => ({
+              ...prev,
+              [ev.agent_handle]: (prev[ev.agent_handle] ?? "") + ev.text,
+            }));
+          }
+          return;
         }
-        loadBootstrap();
+        if (ev.type === "message_added") {
+          const sender = ev.message.sender_handle;
+          setLiveStreams((prev) => {
+            if (!(sender in prev)) return prev;
+            const next = { ...prev };
+            delete next[sender];
+            return next;
+          });
+        }
+        if (ev.type === "agent_status_changed" && ev.status === "idle") {
+          setLiveStreams((prev) => {
+            if (!(ev.agent_handle in prev)) return prev;
+            const next = { ...prev };
+            delete next[ev.agent_handle];
+            return next;
+          });
+        }
+        scheduleRefresh(false);
       })
       .then((fn) => {
         unlisten = fn;
       });
     return () => {
+      if (refreshTimer !== null) window.clearTimeout(refreshTimer);
       if (unlisten) unlisten();
     };
-  }, [activeRoomId, loadBootstrap, loadSnapshot]);
-
-  useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [snapshot?.messages.length]);
+  }, [loadBootstrap, loadMesh, loadSnapshot]);
 
   const room = snapshot?.room ?? null;
   const agents = snapshot?.agents ?? [];
   const messages = snapshot?.messages ?? [];
   const pendingDecisions = snapshot?.pending_decisions ?? [];
+  const messageById = useMemo(() => {
+    const map = new Map<string, Message>();
+    for (const m of messages) map.set(m.id, m);
+    return map;
+  }, [messages]);
+  const handleQuote = useCallback((m: Message) => {
+    setReplyTarget(m);
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  }, []);
+  const handleJumpToMessage = useCallback((msgId: string) => {
+    const el = document.getElementById(`msg-${msgId}`);
+    if (!el) return;
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    el.classList.remove("quote-flash");
+    void el.offsetWidth;
+    el.classList.add("quote-flash");
+  }, []);
   const leadAgent = useMemo(
     () => agents.find((a) => a.id === room?.lead_agent_id) ?? agents[0] ?? null,
     [agents, room],
@@ -213,6 +379,114 @@ export default function App() {
     () => agents.find((a) => a.status === "working" || a.status === "thinking") ?? null,
     [agents],
   );
+
+  // Determine the effective message recipient (mirrors backend hub.rs routing)
+  const effectiveTarget = useMemo(() => {
+    if (!room || agents.length === 0) return null;
+    if (hasMention(input, "all")) {
+      return { label: "@all", mode: "explicit" as const };
+    }
+    const explicit = agents.filter((a) => hasMention(input, a.handle));
+    if (explicit.length > 0) {
+      return {
+        label: explicit.map((a) => `@${a.handle}`).join(" "),
+        mode: "explicit" as const,
+      };
+    }
+    if (workingAgent && !replyTarget) {
+      const activeCount = agents.filter(
+        (a) => a.status === "working" || a.status === "thinking",
+      ).length;
+      if (activeCount === 1) {
+        return { label: `@${workingAgent.handle}`, mode: "steer" as const };
+      }
+    }
+    if (room.collab_mode === "lead" && leadAgent) {
+      return { label: `@${leadAgent.handle}`, mode: "lead" as const };
+    }
+    const mcpStates = snapshot?.mcp_states ?? {};
+    const isRunnable = (a: Agent) =>
+      a.adapter_type !== "mcp_client" ||
+      mcpStates[a.handle] === "listening" ||
+      mcpStates[a.handle] === "working";
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const sender = messages[i].sender_handle;
+      if (sender === "human" || sender === "system") continue;
+      const found = agents.find((a) => a.handle === sender && isRunnable(a));
+      if (found) {
+        return { label: `@${found.handle}`, mode: "auto" as const };
+      }
+    }
+    const fallback = agents.find(isRunnable) ?? agents[0];
+    return fallback ? { label: `@${fallback.handle}`, mode: "auto" as const } : null;
+  }, [room, agents, input, workingAgent, replyTarget, leadAgent, messages, snapshot?.mcp_states]);
+
+  const activeStreamText = workingAgent ? (liveStreams[workingAgent.handle] ?? "") : "";
+
+  useEffect(() => {
+    const id = requestAnimationFrame(() => {
+      endRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+    });
+    return () => cancelAnimationFrame(id);
+  }, [messages.length, workingAgent?.handle, activeStreamText]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 132)}px`;
+  }, [input]);
+
+  const handleApprovePlan = useCallback((roomId: string, msgId: string) => {
+    api.approvePlan(roomId, msgId);
+  }, []);
+
+  const handleResolveDecision = useCallback(
+    (roomId: string, msgId: string, choiceId: string) => {
+      api.resolveDecision(roomId, msgId, choiceId, null);
+    },
+    [],
+  );
+
+  const handleRefreshRoom = useCallback(() => {
+    if (activeRoomId) loadSnapshot(activeRoomId);
+  }, [activeRoomId, loadSnapshot]);
+
+  const handleSendInlineComment = useCallback(
+    (handle: string, file: string, line: number, note: string) => {
+      if (activeRoomId) {
+        api.postMessage(
+          activeRoomId,
+          `@${handle} 请修改 ${file} 第 ${line} 行：${note}`,
+          null,
+        );
+      }
+    },
+    [activeRoomId],
+  );
+
+  const handleUseSkill = useCallback((skillName: string) => {
+    setInput((prev) => {
+      const prefix = `请使用 ${skillName} 技能：`;
+      if (prev.includes(skillName)) return prev;
+      return prev.trim() ? `${prefix}${prev.trim()}` : prefix;
+    });
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  }, []);
+
+  const handleBindRoomDirectory = useCallback(async () => {
+    if (!activeRoomId) return;
+    const selected = await open({ directory: true, multiple: false });
+    if (typeof selected === "string" && selected.trim()) {
+      try {
+        await api.updateRoomRepoPath(activeRoomId, selected);
+        await loadSnapshot(activeRoomId);
+        await loadBootstrap();
+      } catch (e) {
+        setErrorBanner(String(e));
+      }
+    }
+  }, [activeRoomId, loadSnapshot, loadBootstrap]);
 
   async function handlePickFolder() {
     const selected = await open({ directory: true, multiple: false });
@@ -264,7 +538,7 @@ export default function App() {
   }
 
   async function handleCreateRoom() {
-    if (!newRoomName.trim() || !newRoomPath.trim()) return;
+    if (!newRoomName.trim()) return;
     try {
       const created = await api.createRoom(newRoomName.trim(), newRoomPath.trim());
       setNewRoomOpen(false);
@@ -277,12 +551,17 @@ export default function App() {
     }
   }
 
-  async function updateSettings(patch: Partial<Pick<NonNullable<typeof room>, "collab_mode" | "max_auto_hops" | "anti_sycophancy">>) {
+  async function updateSettings(
+    patch: Partial<
+      Pick<NonNullable<typeof room>, "collab_mode" | "lead_agent_id" | "max_auto_hops" | "anti_sycophancy">
+    >,
+  ) {
     if (!room) return;
     await api.updateRoomSettings({
       room_id: room.id,
       collab_mode: patch.collab_mode ?? room.collab_mode,
-      lead_agent_id: room.lead_agent_id,
+      lead_agent_id:
+        patch.lead_agent_id !== undefined ? patch.lead_agent_id : room.lead_agent_id,
       max_auto_hops: patch.max_auto_hops ?? room.max_auto_hops,
       anti_sycophancy: patch.anti_sycophancy ?? room.anti_sycophancy,
       worktree_env_files: room.worktree_env_files,
@@ -293,18 +572,20 @@ export default function App() {
   async function handleSend() {
     if (!room || !input.trim()) return;
     const text = input.trim();
-    setInput("");
     const img = pastedImage;
+    const replyId = replyTarget?.id ?? null;
+    setInput("");
     setPastedImage(null);
+    setReplyTarget(null);
     setErrorBanner(null);
     try {
-      await api.postMessage(room.id, text, img);
+      await api.postMessage(room.id, text, img, replyId);
     } catch (e) {
       setErrorBanner(String(e));
     }
   }
 
-  async function handlePaste(e: React.ClipboardEvent<HTMLInputElement>) {
+  async function handlePaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
     const items = e.clipboardData?.items;
     if (!items) return;
     for (const item of items) {
@@ -320,140 +601,22 @@ export default function App() {
     }
   }
 
-  function renderMessage(m: Message) {
-    if (m.sender_handle === "human") {
-      return (
-        <div key={m.id} className="flex justify-end">
-          <div className="max-w-[82%] rounded-xl rounded-tr-sm px-3.5 py-2 bg-[var(--primary)] text-white text-xs leading-relaxed whitespace-pre-wrap">
-            {m.summary_text}
-          </div>
-        </div>
-      );
-    }
-
-    const trace = (m.detail?.trace as { tool: string; summary: string }[] | undefined) ?? [];
-
-    if (m.msg_type === "dispatch_plan" && m.detail) {
-      const plan = m.detail as unknown as DispatchPlan;
-      return (
-        <div key={m.id} className="flex gap-2.5 items-start">
-          <div className="w-6 h-6 rounded-md bg-[var(--primary)]/15 text-[var(--primary)] border border-[var(--primary)]/30 flex items-center justify-center font-mono text-xs font-semibold shrink-0 mt-0.5">
-            {initials(m.sender_handle)}
-          </div>
-          <div className="flex-1 min-w-0 rounded-xl border border-[var(--border)] bg-[var(--card)] p-3 text-xs space-y-2.5">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold">
-                @{m.sender_handle} <span className="text-[var(--muted)] font-normal">派活计划</span>
-              </span>
-              <span className="px-1.5 py-0.5 rounded bg-[var(--primary)]/15 text-[var(--primary)]">
-                {m.is_resolved ? "已批准执行" : "待批准"}
-              </span>
-            </div>
-            <p className="text-[var(--muted)]">{plan.summary}</p>
-            <div className="rounded-lg bg-[var(--bg)] border border-[var(--border)] p-2 space-y-1">
-              {(plan.tasks ?? []).map((t, i) => (
-                <div key={i} className="text-[var(--muted)]">
-                  <span className="text-[var(--fg)] font-medium">
-                    {i + 1}. @{t.target}
-                  </span>{" "}
-                  [{t.worktree ? "Worktree" : "只读"}]: {t.task}
-                </div>
-              ))}
-            </div>
-            {!m.is_resolved && room && (
-              <div className="flex gap-2">
-                <button
-                  onClick={() => api.approvePlan(room.id, m.id)}
-                  className="px-3 py-1.5 rounded-md bg-[var(--primary)] text-white font-medium hover:opacity-90 transition"
-                >
-                  批准执行
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-      );
-    }
-
-    if (m.msg_type === "decision_card" && m.detail) {
-      const options = (m.detail.options as DecisionOption[] | undefined) ?? [];
-      return (
-        <div key={m.id} id={`decision-${m.id}`} className="flex gap-2.5 items-start">
-          <div className="w-6 h-6 rounded-md bg-[#eab308]/15 text-[#eab308] border border-[#eab308]/30 flex items-center justify-center font-mono text-xs font-semibold shrink-0 mt-0.5">
-            {initials(m.sender_handle)}
-          </div>
-          <div className="flex-1 min-w-0 rounded-xl border border-[#eab308]/50 bg-[var(--card)] p-3 text-xs space-y-2.5">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold">@{m.sender_handle}</span>
-              <span className="px-1.5 py-0.5 rounded bg-[#eab308]/15 text-[#eab308] font-medium">
-                {m.is_resolved ? "已决策" : "需人工决策"}
-              </span>
-            </div>
-            <p className="text-[var(--muted)] leading-relaxed">{m.summary_text}</p>
-            {!m.is_resolved && room && (
-              <div className="flex flex-wrap gap-1.5">
-                {options.map((opt) => (
-                  <button
-                    key={opt.id}
-                    onClick={() => api.resolveDecision(room.id, m.id, opt.id, null)}
-                    className={`px-2.5 py-1.5 rounded-md font-medium transition ${
-                      opt.recommended
-                        ? "bg-[var(--primary)] text-white hover:opacity-90"
-                        : "border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30"
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-      );
-    }
-
-    return (
-      <div key={m.id} className="flex gap-2.5 items-start">
-        <div className="w-6 h-6 rounded-md bg-[var(--bg)] border border-[var(--border)] flex items-center justify-center font-mono text-xs font-semibold shrink-0 mt-0.5">
-          {initials(m.sender_handle)}
-        </div>
-        <div className="flex-1 min-w-0 rounded-xl border border-[var(--border)] bg-[var(--card)] p-3 text-xs space-y-2">
-          <div className="flex items-center justify-between">
-            <span className="font-semibold">@{m.sender_handle}</span>
-            {trace.length > 0 && (
-              <button
-                onClick={() =>
-                  setExpandedTrace((p) => ({ ...p, [m.id]: !p[m.id] }))
-                }
-                className="text-[var(--muted)] hover:text-[var(--fg)] inline-flex items-center gap-1"
-              >
-                <span>执行日志 ({trace.length})</span>
-                <ChevronDown className="w-3 h-3" />
-              </button>
-            )}
-          </div>
-          <p className="text-[var(--fg)]/90 leading-relaxed whitespace-pre-wrap">
-            {m.summary_text}
-          </p>
-          {expandedTrace[m.id] && trace.length > 0 && (
-            <div className="rounded-lg border border-[var(--border)] bg-[var(--bg)] p-2 font-mono text-xs text-[var(--muted)] space-y-0.5 max-h-40 overflow-y-auto scroll-thin">
-              {trace.map((t, idx) => (
-                <div key={idx} className="truncate">
-                  [{t.tool}] {t.summary}
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
-    );
-  }
-
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[var(--bg)] text-[var(--fg)] select-none">
       {/* Top Bar */}
       <header className="h-[44px] shrink-0 flex items-center justify-between px-3.5 border-b border-[var(--border)] bg-[var(--sidebar)]">
         <div className="flex items-center gap-2.5 text-xs">
+          <button
+            onClick={() => setLeftCollapsed((v) => !v)}
+            title={leftCollapsed ? "展开左侧栏" : "折叠左侧栏（宽屏审查）"}
+            className="p-1 rounded hover:bg-[var(--card)] text-[var(--muted)] hover:text-[var(--fg)] transition"
+          >
+            {leftCollapsed ? (
+              <PanelLeftOpen className="w-3.5 h-3.5" />
+            ) : (
+              <PanelLeftClose className="w-3.5 h-3.5" />
+            )}
+          </button>
           <div className="flex items-center gap-1.5 font-semibold tracking-tight">
             <LayoutGrid className="w-3.5 h-3.5 text-[var(--primary)]" />
             <span>Agora</span>
@@ -462,9 +625,15 @@ export default function App() {
             <>
               <span className="text-[var(--muted)]">/</span>
               <span className="font-medium">{room.name}</span>
-              <span className="font-mono text-[var(--muted)] px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--border)]">
-                {room.base_branch}
-              </span>
+              {room.repo_path && room.base_branch ? (
+                <span className="font-mono text-[var(--muted)] px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--border)]">
+                  {room.base_branch}
+                </span>
+              ) : (
+                <span className="text-[11px] text-[var(--muted)] px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--border)]">
+                  {room.repo_path ? "本地目录" : "自由讨论"}
+                </span>
+              )}
             </>
           )}
           {pendingDecisions.length > 0 && (
@@ -486,51 +655,193 @@ export default function App() {
         <div className="flex items-center gap-2 text-xs">
           {room && (
             <>
-              <button
-                onClick={() =>
-                  updateSettings({
-                    collab_mode: room.collab_mode === "lead" ? "peer" : "lead",
-                  })
-                }
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 font-medium transition"
-              >
-                <Star className="w-3.5 h-3.5 text-[var(--primary)]" />
-                <span>
-                  {room.collab_mode === "lead"
-                    ? `主导 · @${leadAgent?.handle ?? "agy"}`
-                    : "平等协作"}
-                </span>
-              </button>
+              {/* Lead / Peer Mode Selector */}
+              <div className="relative" data-popover>
+                <button
+                  onClick={() => {
+                    setLeadMenuOpen((v) => !v);
+                    setReviewMenuOpen(false);
+                    setThemeMenuOpen(false);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--primary)] font-medium transition"
+                >
+                  <Star className="w-3.5 h-3.5 text-[var(--primary)]" />
+                  <span>
+                    {room.collab_mode === "lead"
+                      ? `主导 · @${leadAgent?.handle ?? agents[0]?.handle ?? "未指定"}`
+                      : "平等协作"}
+                  </span>
+                </button>
+                {leadMenuOpen && (
+                  <div className="absolute right-0 top-9 z-40 w-44 p-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] shadow-xl space-y-0.5">
+                    <button
+                      onClick={() => {
+                        updateSettings({ collab_mode: "peer" });
+                        setLeadMenuOpen(false);
+                      }}
+                      className={`w-full px-2 py-1 rounded text-left flex items-center justify-between hover:bg-[var(--bg)] ${
+                        room.collab_mode === "peer"
+                          ? "text-[var(--primary)] font-semibold"
+                          : "text-[var(--fg)]"
+                      }`}
+                    >
+                      <span>平等协作</span>
+                      {room.collab_mode === "peer" && <span className="text-[10px]">当前</span>}
+                    </button>
+                    {agents.length > 0 && (
+                      <div className="pt-1 mt-1 border-t border-[var(--border)]/70 space-y-0.5">
+                        <div className="px-2 py-0.5 text-[10px] text-[var(--muted)]">
+                          指定主导成员（先出派活计划）
+                        </div>
+                        {agents.map((a) => {
+                          const active =
+                            room.collab_mode === "lead" && room.lead_agent_id === a.id;
+                          return (
+                            <button
+                              key={a.id}
+                              onClick={() => {
+                                updateSettings({ collab_mode: "lead", lead_agent_id: a.id });
+                                setLeadMenuOpen(false);
+                              }}
+                              className={`w-full px-2 py-1 rounded text-left flex items-center justify-between hover:bg-[var(--bg)] ${
+                                active
+                                  ? "text-[var(--primary)] font-semibold"
+                                  : "text-[var(--fg)]"
+                              }`}
+                            >
+                              <span className="truncate">@{a.handle}</span>
+                              {active && <span className="text-[10px]">主导</span>}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
 
-              <button
-                onClick={async () => {
-                  await api.setRoomLocalOnly(room.id, !room.local_only);
-                  await loadSnapshot(room.id);
-                }}
-                title="开启后禁止向任何远端节点发送提示词或代码"
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border font-medium transition ${
-                  room.local_only
-                    ? "border-[#eab308]/60 bg-[#eab308]/15 text-[#eab308]"
-                    : "border-[var(--border)] bg-[var(--bg)] text-[var(--muted)]"
-                }`}
-              >
-                <Lock className="w-3.5 h-3.5" />
-                <span>{room.local_only ? "仅限本机" : "允许跨机"}</span>
-              </button>
+              {/* Cross-Machine Lock: ONLY shown when the room actually contains remote agents */}
+              {agents.some(
+                (a) =>
+                  typeof a.adapter_config?.node_id === "string" &&
+                  a.adapter_config.node_id.trim().length > 0,
+              ) && (
+                <button
+                  onClick={async () => {
+                    await api.setRoomLocalOnly(room.id, !room.local_only);
+                    await loadSnapshot(room.id);
+                  }}
+                  title="当前房间包含远端成员；开启锁定可一键暂停所有跨机派活"
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border font-medium transition ${
+                    room.local_only
+                      ? "border-[#eab308]/60 bg-[#eab308]/15 text-[#eab308]"
+                      : "border-[var(--border)] bg-[var(--bg)] text-[var(--muted)]"
+                  }`}
+                >
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>{room.local_only ? "已锁本机" : "跨机协作"}</span>
+                </button>
+              )}
 
-              <button
-                onClick={() =>
-                  updateSettings({ anti_sycophancy: !room.anti_sycophancy })
-                }
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border font-medium transition ${
-                  room.anti_sycophancy
-                    ? "border-[var(--primary)]/50 bg-[var(--primary)]/12 text-[var(--primary)]"
-                    : "border-[var(--border)] bg-[var(--bg)] text-[var(--muted)]"
-                }`}
-              >
-                <Shield className="w-3.5 h-3.5" />
-                <span>{room.anti_sycophancy ? "严格审查" : "常规审查"}</span>
-              </button>
+              {/* Strict Review Selector: Off / All / Specific Agent(s) */}
+              {(() => {
+                const strictAgents = agents.filter(
+                  (a) => a.adapter_config?.strict_review === true,
+                );
+                const strictActive = room.anti_sycophancy || strictAgents.length > 0;
+                const label = room.anti_sycophancy
+                  ? "严格审查 · 全员"
+                  : strictAgents.length === 1
+                    ? `严格审查 · @${strictAgents[0].handle}`
+                    : strictAgents.length > 1
+                      ? `严格审查 (${strictAgents.length})`
+                      : "常规审查";
+                return (
+                  <div className="relative" data-popover>
+                    <button
+                      onClick={() => {
+                        setReviewMenuOpen((v) => !v);
+                        setLeadMenuOpen(false);
+                        setThemeMenuOpen(false);
+                      }}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border font-medium transition ${
+                        strictActive
+                          ? "border-[var(--primary)]/50 bg-[var(--primary)]/12 text-[var(--primary)]"
+                          : "border-[var(--border)] bg-[var(--bg)] text-[var(--muted)]"
+                      }`}
+                    >
+                      <Shield className="w-3.5 h-3.5" />
+                      <span>{label}</span>
+                    </button>
+                    {reviewMenuOpen && (
+                      <div className="absolute right-0 top-9 z-40 w-48 p-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] shadow-xl space-y-0.5">
+                        <button
+                          onClick={async () => {
+                            await updateSettings({ anti_sycophancy: false });
+                            for (const a of strictAgents) {
+                              await api.setAgentStrictReview(room.id, a.id, false);
+                            }
+                            await loadSnapshot(room.id);
+                            setReviewMenuOpen(false);
+                          }}
+                          className={`w-full px-2 py-1 rounded text-left flex items-center justify-between hover:bg-[var(--bg)] ${
+                            !strictActive
+                              ? "text-[var(--primary)] font-semibold"
+                              : "text-[var(--fg)]"
+                          }`}
+                        >
+                          <span>常规审查（关闭）</span>
+                          {!strictActive && <span className="text-[10px]">当前</span>}
+                        </button>
+                        <button
+                          onClick={async () => {
+                            await updateSettings({ anti_sycophancy: true });
+                            setReviewMenuOpen(false);
+                          }}
+                          className={`w-full px-2 py-1 rounded text-left flex items-center justify-between hover:bg-[var(--bg)] ${
+                            room.anti_sycophancy
+                              ? "text-[var(--primary)] font-semibold"
+                              : "text-[var(--fg)]"
+                          }`}
+                        >
+                          <span>全员严格审查</span>
+                          {room.anti_sycophancy && <span className="text-[10px]">开启</span>}
+                        </button>
+                        {agents.length > 0 && (
+                          <div className="pt-1 mt-1 border-t border-[var(--border)]/70 space-y-0.5">
+                            <div className="px-2 py-0.5 text-[10px] text-[var(--muted)]">
+                              或指定单个成员开启严格审查
+                            </div>
+                            {agents.map((a) => {
+                              const on = a.adapter_config?.strict_review === true;
+                              return (
+                                <button
+                                  key={a.id}
+                                  onClick={async () => {
+                                    if (room.anti_sycophancy) {
+                                      await updateSettings({ anti_sycophancy: false });
+                                    }
+                                    await api.setAgentStrictReview(room.id, a.id, !on);
+                                    await loadSnapshot(room.id);
+                                  }}
+                                  className={`w-full px-2 py-1 rounded text-left flex items-center justify-between hover:bg-[var(--bg)] ${
+                                    on
+                                      ? "text-[var(--primary)] font-semibold"
+                                      : "text-[var(--fg)]"
+                                  }`}
+                                >
+                                  <span className="truncate">@{a.handle}</span>
+                                  <span className="text-[10px]">{on ? "已开" : "关闭"}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div
                 className="inline-flex items-center rounded-md border border-[var(--border)] bg-[var(--bg)] overflow-hidden"
@@ -547,7 +858,7 @@ export default function App() {
                 >
                   −
                 </button>
-                <span className="px-2 font-mono font-semibold">
+                <span className="px-2 font-semibold tabular-nums">
                   {room.max_auto_hops}
                 </span>
                 <button
@@ -564,7 +875,7 @@ export default function App() {
             </>
           )}
 
-          <div className="relative">
+          <div className="relative" data-popover>
             <button
               onClick={() => setThemeMenuOpen((v) => !v)}
               title="切换界面主题（暗黑 / 亮白 / 暖色 / 多巴胺）"
@@ -600,17 +911,37 @@ export default function App() {
             )}
           </div>
 
-          <span className="font-mono px-2 py-1 rounded-md border border-[var(--border)] bg-[var(--bg)] text-[var(--muted)]">
-            ${(boot?.usage_today.total_cost_usd ?? 0).toFixed(3)} / $
-            {(boot?.daily_cost_limit ?? 50).toFixed(0)}
-          </span>
+          {(() => {
+            const inTok = boot?.usage_today.input_tokens ?? 0;
+            const outTok = boot?.usage_today.output_tokens ?? 0;
+            const totalTok = inTok + outTok;
+            const fmtTok = (n: number) =>
+              n >= 1_000_000
+                ? `${(n / 1_000_000).toFixed(2)}M`
+                : n >= 1_000
+                  ? `${(n / 1_000).toFixed(1)}K`
+                  : `${n}`;
+            return (
+              <span
+                title={`今日总计 ${totalTok.toLocaleString()} tokens（输入 ${inTok.toLocaleString()} · 输出 ${outTok.toLocaleString()}）\n注：外部 GUI IDE 消耗由对应 IDE 侧统计`}
+                className="px-2 py-1 rounded-md border border-[var(--border)] bg-[var(--bg)] text-[var(--muted)] tabular-nums"
+              >
+                今日 {fmtTok(totalTok)} tok
+              </span>
+            );
+          })()}
         </div>
       </header>
 
       {/* Main 3-Pane Body */}
       <div className="flex-1 min-h-0 flex">
         {/* Left Sidebar */}
-        <aside className="w-[215px] shrink-0 border-r border-[var(--border)] bg-[var(--sidebar)] flex flex-col justify-between p-2.5 overflow-y-auto scroll-thin">
+        {!leftCollapsed && (
+          <>
+            <aside
+              style={{ width: leftWidth }}
+              className="shrink-0 bg-[var(--sidebar)] flex flex-col justify-between p-2.5 overflow-y-auto scroll-thin"
+            >
           <div className="space-y-4">
             <div>
               <div className="flex items-center justify-between text-xs text-[var(--muted)] px-1.5 mb-1.5">
@@ -625,10 +956,10 @@ export default function App() {
               </div>
               <div className="space-y-0.5 text-xs">
                 {(boot?.rooms ?? []).map((r) => (
-                  <button
+                  <div
                     key={r.id}
                     onClick={() => setActiveRoomId(r.id)}
-                    className={`w-full px-2 py-1.5 rounded-md flex items-center justify-between text-left transition ${
+                    className={`group w-full px-2 py-1.5 rounded-md flex items-center justify-between text-left cursor-pointer transition ${
                       r.id === activeRoomId
                         ? "bg-[var(--card)] border border-[var(--border)] font-medium text-[var(--fg)]"
                         : "text-[var(--muted)] hover:bg-[var(--card)]/50"
@@ -638,86 +969,409 @@ export default function App() {
                       <Folder className="w-3.5 h-3.5 text-[var(--primary)] shrink-0" />
                       <span className="truncate">{r.name}</span>
                     </span>
-                    {r.status !== "idle" && (
-                      <span className="w-1.5 h-1.5 rounded-full bg-[#eab308] shrink-0" />
-                    )}
-                  </button>
+                    <span className="inline-flex items-center gap-1 shrink-0">
+                      {r.status !== "idle" && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#eab308]" />
+                      )}
+                      <button
+                        onClick={async (e) => {
+                          e.stopPropagation();
+                          await api.deleteRoom(r.id);
+                          if (activeRoomId === r.id) {
+                            setActiveRoomId(null);
+                            setSnapshot(null);
+                          }
+                          await loadBootstrap();
+                        }}
+                        title="删除工作区"
+                        className="hidden group-hover:inline-flex p-0.5 rounded hover:bg-[var(--bg)] text-[var(--muted)] hover:text-[#ef4444]"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  </div>
                 ))}
               </div>
             </div>
 
             {room && (
-              <div>
-                <div className="flex items-center justify-between text-xs text-[var(--muted)] px-1.5 mb-1.5 font-medium">
+              <div className="space-y-2.5">
+                <div className="relative flex items-center justify-between text-xs text-[var(--muted)] px-1.5 font-medium" data-popover>
                   <span>协作成员 ({agents.length})</span>
-                  <button
-                    onClick={() => setAddAgentOpen(true)}
-                    className="hover:text-[var(--fg)]"
-                    title="添加任意 Harness 或远端节点成员"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-                <div className="space-y-1.5 text-xs">
-                  {agents.map((a: Agent) => (
-                    <div
-                      key={a.id}
-                      onClick={() => toggleMention(a.handle)}
-                      title={hasMention(input, a.handle) ? "点击取消 @" : "点击 @ 提及该成员"}
-                      className={`p-2 rounded-lg border cursor-pointer flex items-center gap-2 transition ${
-                        hasMention(input, a.handle)
-                          ? "border-[var(--primary)] bg-[var(--primary)]/10"
-                          : "border-[var(--border)] bg-[var(--card)] hover:border-[var(--fg)]/25"
-                      }`}
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      onClick={async () => {
+                        const [h, ides] = await Promise.all([
+                          api.detectHarnesses(),
+                          api.detectGuiIdes(),
+                        ]);
+                        setHarnesses(h);
+                        setGuiIdes(ides);
+                        const cliCnt = h.filter((x) => x.available).length;
+                        const ideCnt = ides.filter((x) => x.detected).length;
+                        setScanHint(`已扫描：${cliCnt} 个 CLI · ${ideCnt} 个 GUI`);
+                        setTimeout(() => setScanHint(null), 3000);
+                      }}
+                      className="hover:text-[var(--fg)] transition"
+                      title="重新扫描本机可用的 CLI 与外部 GUI IDE"
                     >
-                      <div className="w-6 h-6 rounded-md bg-[var(--bg)] border border-[var(--border)] flex items-center justify-center font-mono font-semibold shrink-0">
-                        {initials(a.handle)}
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-medium truncate">@{a.handle}</span>
-                          <span
-                            className={`px-1 py-0.2 rounded border text-[9px] font-mono shrink-0 ${agentKindBadge(a).cls}`}
-                          >
-                            {agentKindBadge(a).label}
-                          </span>
-                        </div>
-                        <div className="text-[var(--muted)] truncate">
-                          {a.adapter_type === "mcp_client"
-                            ? "外部 IDE 客户端"
-                            : a.adapter_type === "http_openai"
-                              ? "HTTP 模型接口"
-                              : a.write_mode === "worktree"
-                                ? "Worktree 编码"
-                                : "只读审查"}
-                        </div>
-                      </div>
-                      <span
-                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                          a.status === "working" || a.status === "thinking"
-                            ? "bg-[#eab308] animate-pulse"
-                            : a.status === "idle"
-                              ? "bg-[#22c55e]"
-                              : "bg-[var(--muted)]/40"
-                        }`}
-                      />
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      onClick={() => setScanHelpOpen((v) => !v)}
+                      onMouseEnter={() => setScanHelpOpen(true)}
+                      onMouseLeave={() => setScanHelpOpen(false)}
+                      className="hover:text-[var(--fg)] transition"
+                      title="说明"
+                    >
+                      <HelpCircle className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      onClick={() => setAddAgentOpen(true)}
+                      className="hover:text-[var(--fg)] transition"
+                      title="手动添加远端节点或 API 成员"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  {scanHelpOpen && (
+                    <div className="absolute right-0 top-6 z-30 w-52 p-2 rounded-lg border border-[var(--border)] bg-[var(--card)] text-[11px] font-normal text-[var(--muted)] shadow-lg leading-relaxed">
+                      点刷新自动扫描本机已安装的 CLI 与外部 GUI IDE；新装工具后刷新即可一键接入。
                     </div>
-                  ))}
+                  )}
                 </div>
+
+                {scanHint && (
+                  <div className="px-1.5 text-[11px] text-[var(--primary)]">{scanHint}</div>
+                )}
+
+                <div className="space-y-1.5 text-xs">
+                  {agents.length === 0 ? (
+                    <div className="p-2.5 rounded-lg border border-dashed border-[var(--border)] text-[var(--muted)] leading-relaxed">
+                      当前房间暂无成员。点右上角刷新扫描本机 CLI / GUI IDE，或点 + 添加 API 成员。
+                    </div>
+                  ) : (
+                    agents.map((a: Agent) => {
+                      const mcpStates = snapshot?.mcp_states ?? {};
+                      const isGui = a.adapter_type === "mcp_client";
+                      const guiState = isGui ? (mcpStates[a.handle] ?? "offline") : "ready";
+                      const guiOnline = !isGui || guiState === "listening" || guiState === "working";
+                      const remoteNodeId =
+                        typeof a.adapter_config?.node_id === "string"
+                          ? a.adapter_config.node_id
+                          : "";
+                      const remoteOnline =
+                        !remoteNodeId ||
+                        (meshInfo?.nodes ?? []).some((n) => n.node_id === remoteNodeId && n.online);
+                      const isBusy =
+                        (isGui && guiState === "working") ||
+                        (!isGui && (a.status === "working" || a.status === "thinking"));
+                      const isReady = guiOnline && remoteOnline;
+                      const isLocalCli =
+                        !isGui && a.adapter_type !== "http_openai" && !remoteNodeId;
+
+                      return (
+                        <div
+                          key={a.id}
+                          draggable
+                          onDragStart={() => setDraggingAgentId(a.id)}
+                          onDragOver={(e) => {
+                            e.preventDefault();
+                            if (draggingAgentId && draggingAgentId !== a.id) {
+                              setDragOverAgentId(a.id);
+                            }
+                          }}
+                          onDragLeave={() => {
+                            if (dragOverAgentId === a.id) setDragOverAgentId(null);
+                          }}
+                          onDrop={async (e) => {
+                            e.preventDefault();
+                            setDragOverAgentId(null);
+                            if (!draggingAgentId || draggingAgentId === a.id) return;
+                            const ids = agents.map((x) => x.id);
+                            const from = ids.indexOf(draggingAgentId);
+                            const to = ids.indexOf(a.id);
+                            if (from === -1 || to === -1) return;
+                            ids.splice(from, 1);
+                            ids.splice(to, 0, draggingAgentId);
+                            setDraggingAgentId(null);
+                            await api.reorderAgents(room.id, ids);
+                            await loadSnapshot(room.id);
+                          }}
+                          onDragEnd={() => {
+                            setDraggingAgentId(null);
+                            setDragOverAgentId(null);
+                          }}
+                          onClick={() => toggleMention(a.handle)}
+                          title={
+                            hasMention(input, a.handle)
+                              ? "点击取消 @ · 拖动可调整回复顺位"
+                              : "点击 @ 提及 · 拖动可调整回复顺位（第 1 位为平等模式默认回复）"
+                          }
+                          className={`group p-2 rounded-lg border cursor-pointer flex items-center gap-2 ${
+                            dragOverAgentId === a.id
+                              ? "border-[var(--primary)] border-dashed bg-[var(--primary)]/15"
+                              : hasMention(input, a.handle)
+                                ? "border-[var(--primary)] bg-[var(--primary)]/10"
+                                : "border-[var(--border)] bg-[var(--card)] hover:border-[var(--fg)]/25"
+                          }`}
+                        >
+                          <div className="w-6 h-6 rounded-md bg-[var(--bg)] border border-[var(--border)] flex items-center justify-center text-[11px] font-semibold tracking-tight shrink-0">
+                            {initials(a.handle)}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-medium truncate">@{a.handle}</span>
+                              <span
+                                className={`px-1 py-0.2 rounded border text-[9px] font-medium shrink-0 ${agentKindBadge(a).cls}`}
+                              >
+                                {agentKindBadge(a).label}
+                              </span>
+                              {(room.anti_sycophancy || a.adapter_config?.strict_review === true) && (
+                                <span title="已开启严格审查" className="shrink-0">
+                                  <Shield className="w-3 h-3 text-[var(--primary)]" />
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[var(--muted)] truncate">
+                              {isGui ? (
+                                guiState === "listening"
+                                  ? "值班监听中"
+                                  : guiState === "working"
+                                    ? "处理任务中"
+                                    : "待唤醒"
+                              ) : a.adapter_type === "http_openai" ? (
+                                "HTTP 模型接口"
+                              ) : isLocalCli ? (
+                                <button
+                                  onClick={async (e) => {
+                                    e.stopPropagation();
+                                    const nextMode: WriteMode =
+                                      a.write_mode === "worktree" ? "direct" : "worktree";
+                                    await api.setAgentWriteMode(room.id, a.id, nextMode);
+                                    await loadSnapshot(room.id);
+                                  }}
+                                  title="点击切换：主目录直连协同（推荐）⇄ Worktree 隔离分支"
+                                  className="hover:text-[var(--primary)] hover:underline text-left"
+                                >
+                                  {a.write_mode === "worktree"
+                                    ? "Worktree 隔离"
+                                    : a.write_mode === "read_only"
+                                      ? "只读审查"
+                                      : "主目录协同"}
+                                </button>
+                              ) : a.write_mode === "worktree" ? (
+                                "Worktree 隔离"
+                              ) : a.write_mode === "read_only" ? (
+                                "只读审查"
+                              ) : (
+                                "主目录协同"
+                              )}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <div className="hidden group-hover:flex items-center gap-0.5">
+                              {isGui && guiState === "offline" && (
+                                <button
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    copyIdeWakeupPrompt(a.handle);
+                                  }}
+                                  title="复制持续值班指令"
+                                  className="p-0.5 rounded hover:bg-[var(--bg)] text-[var(--muted)] hover:text-[var(--primary)]"
+                                >
+                                  <Copy className="w-3 h-3" />
+                                </button>
+                              )}
+                              <button
+                                onClick={async (e) => {
+                                  e.stopPropagation();
+                                  await api.removeAgent(room.id, a.id);
+                                  await loadSnapshot(room.id);
+                                }}
+                                title="移出房间"
+                                className="p-0.5 rounded hover:bg-[var(--bg)] text-[var(--muted)] hover:text-[#ef4444]"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </div>
+                            <span
+                              title={
+                                isBusy
+                                  ? "处理任务中"
+                                  : isReady
+                                    ? isGui
+                                      ? "值班监听中（秒级响应）"
+                                      : "就绪"
+                                    : "待唤醒"
+                              }
+                              className={`w-1.5 h-1.5 rounded-full ${
+                                isBusy
+                                  ? "bg-[#eab308] animate-pulse"
+                                  : isReady
+                                    ? "bg-[#22c55e]"
+                                    : "bg-[var(--muted)]/40"
+                              }`}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+
+                {/* Compact detected local CLI & GUI IDEs available to join/inject */}
+                {(() => {
+                  const joinedHandles = new Set(agents.map((a) => a.handle.toLowerCase()));
+                  const joinedEngines = new Set<string>();
+                  for (const a of agents) {
+                    if (a.adapter_type === "cli_hermes") joinedEngines.add("hermes");
+                    const preset = a.adapter_config?.preset;
+                    if (typeof preset === "string") joinedEngines.add(preset.toLowerCase());
+                    const harness = a.capabilities?.harness;
+                    if (typeof harness === "string") joinedEngines.add(harness.toLowerCase());
+                  }
+                  const availClis = harnesses.filter(
+                    (h) =>
+                      h.available &&
+                      !joinedHandles.has(h.id.toLowerCase()) &&
+                      !joinedEngines.has(h.id.toLowerCase()),
+                  );
+                  const availIdes = guiIdes.filter(
+                    (i) => i.detected && !joinedHandles.has(i.id.toLowerCase()),
+                  );
+                  const totalAvail = availClis.length + availIdes.length;
+                  if (totalAvail === 0) return null;
+                  return (
+                    <div className="pt-2 border-t border-[var(--border)]/70 space-y-1.5">
+                      <div className="flex items-center justify-between px-1.5 text-[11px] text-[var(--muted)]">
+                        <span>可接入 ({totalAvail})</span>
+                        {availIdes.length > 0 && (
+                          <button
+                            onClick={async () => {
+                              try {
+                                const names = await api.injectAllGuiIdes(room.id);
+                                setScanHint(
+                                  names.length > 0
+                                    ? `已全部注入：${names.join("、")}`
+                                    : "没有可注入的 GUI IDE",
+                                );
+                                setTimeout(() => setScanHint(null), 3500);
+                                setGuiIdes(await api.detectGuiIdes());
+                                await loadSnapshot(room.id);
+                              } catch (e) {
+                                setErrorBanner(`批量注入失败: ${String(e)}`);
+                              }
+                            }}
+                            className="text-[var(--primary)] hover:underline font-medium"
+                          >
+                            全部注入
+                          </button>
+                        )}
+                      </div>
+                      <div className="space-y-1 text-xs">
+                        {availClis.map((cli) => (
+                          <div
+                            key={cli.id}
+                            className="px-2 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)]/70 flex items-center justify-between gap-1.5"
+                          >
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="truncate font-medium">{cli.display_name}</span>
+                              <span className="px-1 rounded border text-[9px] font-medium bg-[#22c55e]/15 text-[#22c55e] border-[#22c55e]/35 shrink-0">
+                                CLI
+                              </span>
+                            </div>
+                            <button
+                              onClick={async () => {
+                                await api.addAgent({
+                                  id: crypto.randomUUID(),
+                                  room_id: room.id,
+                                  handle: cli.id,
+                                  display_name: cli.display_name,
+                                  adapter_type: cli.id === "hermes" ? "cli_hermes" : "cli_generic",
+                                  model: null,
+                                  reasoning: null,
+                                  write_mode: "direct",
+                                  system_prompt: "",
+                                  external_session_id: null,
+                                  adapter_config:
+                                    cli.id === "hermes"
+                                      ? { bin_path: cli.bin_path, session_source: "tool" }
+                                      : { preset: cli.id, bin_path: cli.bin_path },
+                                  capabilities: { kind: "cli", harness: cli.id },
+                                  status: "idle",
+                                });
+                                await loadSnapshot(room.id);
+                              }}
+                              className="px-2 py-0.5 rounded bg-[var(--primary)] text-white text-[11px] shrink-0 hover:opacity-90"
+                            >
+                              加入
+                            </button>
+                          </div>
+                        ))}
+                        {availIdes.map((ide) => (
+                          <div
+                            key={ide.id}
+                            title={`配置文件: ${ide.config_path}`}
+                            className="px-2 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)]/70 flex items-center justify-between gap-1.5"
+                          >
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="truncate font-medium">{ide.display_name}</span>
+                              <span className="px-1 rounded border text-[9px] font-medium bg-[#8b5cf6]/15 text-[#a78bfa] border-[#8b5cf6]/35 shrink-0">
+                                GUI
+                              </span>
+                            </div>
+                            <button
+                              onClick={async () => {
+                                try {
+                                  const msg = await api.injectGuiIde(ide.id, room.id);
+                                  setScanHint(msg);
+                                  setTimeout(() => setScanHint(null), 4000);
+                                  setGuiIdes(await api.detectGuiIdes());
+                                  await loadSnapshot(room.id);
+                                } catch (e) {
+                                  setErrorBanner(`注入失败: ${String(e)}`);
+                                }
+                              }}
+                              className="px-2 py-0.5 rounded bg-[var(--primary)] text-white text-[11px] shrink-0 hover:opacity-90"
+                            >
+                              {ide.already_injected ? "加入" : "注入"}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
             )}
           </div>
 
-          <div className="p-2.5 rounded-lg border border-[var(--border)] bg-[var(--bg)]/60 text-xs space-y-1.5 text-[var(--muted)]">
-            <div className="flex items-center justify-between">
-              <span>IPC 管道</span>
-              <span className="text-[#22c55e]">在线</span>
-            </div>
-            <div className="font-mono truncate opacity-75">
-              {boot?.pipe_name ?? "\\\\.\\pipe\\agora-hub"}
-            </div>
+          <div
+            title={`本地桥接通道: ${boot?.pipe_name ?? ""}`}
+            className="px-2.5 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)]/60 text-[11px] flex items-center justify-between gap-2 text-[var(--muted)]"
+          >
+            <span className="inline-flex items-center gap-1.5 truncate font-medium text-[var(--fg)]/85">
+              <span className="w-1.5 h-1.5 rounded-full bg-[#22c55e] shrink-0" />
+              <span className="truncate">{meshInfo?.self_node.node_name ?? "本机节点"}</span>
+            </span>
+            <span className="shrink-0 tabular-nums">
+              {(meshInfo?.nodes.length ?? 0) > 0
+                ? `${meshInfo!.nodes.length} 跨机`
+                : "单机"}
+            </span>
           </div>
         </aside>
+            <div
+              onMouseDown={(e) => startResize("left", e.clientX)}
+              onDoubleClick={() => setLeftWidth(232)}
+              title="拖动调整宽度 · 双击恢复默认"
+              className="relative w-[1px] shrink-0 bg-[var(--border)] cursor-col-resize group z-20"
+            >
+              <div className="absolute inset-y-0 -left-[4px] -right-[4px] group-hover:bg-[var(--primary)]/25 transition-colors" />
+            </div>
+          </>
+        )}
 
         {/* Center Group-Chat Area */}
         <main className="flex-1 min-w-0 flex flex-col bg-[var(--bg)]">
@@ -740,9 +1394,20 @@ export default function App() {
                 </span>
               ))}
             </div>
-            <span className="font-mono text-[var(--muted)] shrink-0">
-              {room ? `Max Hops: ${room.max_auto_hops}` : "未选择工作区"}
-            </span>
+            {room && messages.length > 0 && (
+              <button
+                onClick={async () => {
+                  await api.clearRoomMessages(room.id);
+                  setLiveTraces({});
+                  setLiveStreams({});
+                  await loadSnapshot(room.id);
+                }}
+                title="清空当前房间会话记录与上下文记忆"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[var(--muted)] hover:text-[#ef4444] hover:bg-[#ef4444]/10 shrink-0 transition"
+              >
+                <Trash2 className="w-3 h-3" /> 清空会话
+              </button>
+            )}
           </div>
 
           {errorBanner && (
@@ -752,82 +1417,169 @@ export default function App() {
             </div>
           )}
 
-          {/* Messages */}
-          <div className="flex-1 min-h-0 p-3.5 space-y-3 overflow-y-auto scroll-thin select-text">
-            {!room ? (
-              <div className="h-full flex flex-col items-center justify-center text-center gap-3 text-xs text-[var(--muted)]">
-                <p>选择一个本地 Git 仓库创建 Agora 协作房间</p>
-                <button
-                  onClick={() => setNewRoomOpen(true)}
-                  className="px-3.5 py-2 rounded-lg bg-[var(--primary)] text-white font-medium"
-                >
-                  新建项目工作区
-                </button>
-              </div>
-            ) : (
-              <>
-                {messages.map(renderMessage)}
-
-                {/* Mid-Task Steering Card while an agent is working */}
-                {workingAgent && (
-                  <div className="rounded-xl border border-[#eab308]/40 bg-[var(--card)] p-3 text-xs space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-[#eab308]">
-                        @{workingAgent.handle} 正在执行中...
-                      </span>
-                      <span className="font-mono text-[var(--muted)]">
-                        {(liveTraces[workingAgent.handle] ?? []).length} 步工具调用
-                      </span>
-                    </div>
-                    <div className="flex gap-1.5">
-                      <input
-                        value={steerText}
-                        onChange={(e) => setSteerText(e.target.value)}
-                        onKeyDown={async (e) => {
-                          if (e.key === "Enter" && steerText.trim() && !steeringBusy) {
-                            e.preventDefault();
-                            setSteeringBusy(true);
-                            try {
-                              await api.steerAgent(room.id, workingAgent.handle, steerText.trim());
-                              setSteerText("");
-                            } catch (err) {
-                              setErrorBanner(`注入失败: ${String(err)}`);
-                            } finally {
-                              setSteeringBusy(false);
-                            }
-                          }
-                        }}
-                        placeholder="输入纠偏指令后点击注入（或按 Enter）..."
-                        className="flex-1 px-2.5 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] text-xs focus:outline-none focus:border-[var(--primary)]"
+          {/* Messages + Hermes-style Dynamic Dot Minimap */}
+          <div className="relative flex-1 min-h-0 flex">
+            <div className="flex-1 min-h-0 p-3.5 pr-6 space-y-3 overflow-y-auto scrollbar-none select-text">
+              {!room ? (
+                <div className="h-full flex flex-col items-center justify-center text-center gap-3 text-xs text-[var(--muted)]">
+                  <p>选择一个本地 Git 仓库创建 Agora 协作房间</p>
+                  <button
+                    onClick={() => setNewRoomOpen(true)}
+                    className="px-3.5 py-2 rounded-lg bg-[var(--primary)] text-white font-medium"
+                  >
+                    新建项目工作区
+                  </button>
+                </div>
+              ) : (
+                <>
+                  {messages.map((m) => (
+                    <div key={m.id} id={`msg-${m.id}`}>
+                      <MessageItem
+                        message={m}
+                        roomId={room.id}
+                        quotedMessage={m.reply_to_id ? (messageById.get(m.reply_to_id) ?? null) : null}
+                        onApprovePlan={handleApprovePlan}
+                        onResolveDecision={handleResolveDecision}
+                        onCopyWakeup={copyIdeWakeupPrompt}
+                        onQuote={handleQuote}
+                        onJumpToMessage={handleJumpToMessage}
                       />
-                      <button
-                        disabled={!steerText.trim() || steeringBusy}
-                        onClick={async () => {
-                          if (!steerText.trim() || steeringBusy) return;
-                          setSteeringBusy(true);
-                          try {
-                            await api.steerAgent(room.id, workingAgent.handle, steerText.trim());
-                            setSteerText("");
-                          } catch (err) {
-                            setErrorBanner(`注入失败: ${String(err)}`);
-                          } finally {
-                            setSteeringBusy(false);
-                          }
-                        }}
-                        className="px-2.5 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--primary)] font-medium disabled:opacity-40 disabled:cursor-not-allowed"
-                      >
-                        {steeringBusy ? "注入中..." : "注入"}
-                      </button>
                     </div>
-                  </div>
-                )}
-                <div ref={endRef} />
-              </>
+                  ))}
+
+                  {/* Borderless Antigravity-style Working shimmer + live streaming preview */}
+                  {workingAgent && (() => {
+                    const traces = liveTraces[workingAgent.handle] ?? [];
+                    const latest = traces[traces.length - 1];
+                    const streamText = liveStreams[workingAgent.handle] ?? "";
+                    return (
+                      <div className="pl-1 py-1 space-y-2">
+                        <div className="flex items-center gap-2.5 text-xs">
+                          <span className="shimmer-text font-medium tracking-tight">
+                            @{workingAgent.handle} · Working
+                          </span>
+                          {latest && (
+                            <span className="text-[11px] text-[var(--muted)]/80 truncate max-w-[60%]">
+                              [{latest.tool}] {latest.summary}
+                            </span>
+                          )}
+                        </div>
+                        {streamText.trim().length > 0 && (
+                          <div className="flex gap-2.5 items-start">
+                            <div className="w-6 h-6 rounded-md bg-[var(--bg)] border border-[var(--border)] flex items-center justify-center text-[11px] font-semibold tracking-tight shrink-0 mt-0.5">
+                              {initials(workingAgent.handle)}
+                            </div>
+                            <div className="flex-1 min-w-0 rounded-xl border border-[var(--border)]/70 bg-[var(--card)]/75 p-3 text-xs">
+                              <MarkdownBody text={streamText} />
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+                  <div ref={endRef} />
+                </>
+              )}
+            </div>
+
+            {/* Dynamic conversation-length dot minimap (scales with messages.length, max 24 dots) */}
+            {room && messages.length > 0 && (
+              <div
+                aria-label="会话进度导航"
+                className="w-4 shrink-0 flex flex-col items-center justify-center gap-1.5 py-3 pr-1 select-none"
+              >
+                {messages.slice(-24).map((m) => {
+                  const isHuman = m.sender_handle === "human";
+                  const isDecision = m.msg_type === "decision_card" && !m.is_resolved;
+                  return (
+                    <button
+                      key={m.id}
+                      onClick={() =>
+                        document
+                          .getElementById(`msg-${m.id}`)
+                          ?.scrollIntoView({ behavior: "smooth", block: "center" })
+                      }
+                      title={`@${m.sender_handle}: ${m.summary_text.slice(0, 42)}`}
+                      className={`rounded-full transition-all hover:scale-150 ${
+                        isDecision
+                          ? "w-2 h-2 bg-[#eab308]"
+                          : isHuman
+                            ? "w-1.5 h-1.5 bg-[var(--primary)]/80 hover:bg-[var(--primary)]"
+                            : "w-1.5 h-1.5 bg-[var(--muted)]/40 hover:bg-[var(--fg)]"
+                      }`}
+                    />
+                  );
+                })}
+              </div>
             )}
           </div>
 
           {/* Composer */}
-          <div className="shrink-0 p-3 border-t border-[var(--border)] bg-[var(--card)]">
+          <div className="relative shrink-0 p-3 border-t border-[var(--border)] bg-[var(--card)]">
+            {mentionPickerOpen && room && (
+              <div
+                data-popover
+                className="absolute bottom-full left-3 mb-1.5 z-40 min-w-[216px] p-1.5 rounded-xl border border-[var(--border)] bg-[var(--card)] shadow-xl space-y-0.5 text-xs"
+              >
+                <button
+                  onClick={() => {
+                    toggleMention("all");
+                    setMentionPickerOpen(false);
+                  }}
+                  className={`w-full px-2.5 py-1.5 rounded-md text-left flex items-center justify-between hover:bg-[var(--bg)] ${
+                    hasMention(input, "all") ? "text-[var(--primary)] font-medium" : "text-[var(--fg)]"
+                  }`}
+                >
+                  <span>@all（全体成员）</span>
+                  {hasMention(input, "all") && <span className="text-[10px]">已选</span>}
+                </button>
+                {agents.map((a) => {
+                  const selected = hasMention(input, a.handle);
+                  return (
+                    <button
+                      key={a.id}
+                      onClick={() => {
+                        toggleMention(a.handle);
+                        setMentionPickerOpen(false);
+                      }}
+                      className={`w-full px-2.5 py-1.5 rounded-md text-left flex items-center justify-between hover:bg-[var(--bg)] ${
+                        selected ? "text-[var(--primary)] font-medium" : "text-[var(--fg)]"
+                      }`}
+                    >
+                      <span className="truncate">@{a.handle}</span>
+                      <span className="inline-flex items-center gap-1.5 shrink-0">
+                        <span
+                          className={`px-1 rounded border text-[9px] font-medium ${agentKindBadge(a).cls}`}
+                        >
+                          {agentKindBadge(a).label}
+                        </span>
+                        {selected && <span className="text-[10px]">已选</span>}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            {replyTarget && (
+              <div className="mb-2 px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--primary)]/40 text-xs flex items-center justify-between gap-2 text-[var(--muted)]">
+                <span className="inline-flex items-center gap-1.5 min-w-0">
+                  <CornerUpLeft className="w-3.5 h-3.5 text-[var(--primary)] shrink-0" />
+                  <span className="truncate">
+                    <span className="font-medium text-[var(--fg)]">
+                      引用 @{replyTarget.sender_handle}
+                    </span>
+                    ：{replyTarget.summary_text.replace(/\s+/g, " ").slice(0, 88)}
+                  </span>
+                </span>
+                <button
+                  onClick={() => setReplyTarget(null)}
+                  title="取消引用"
+                  className="p-0.5 rounded hover:bg-[var(--card)] hover:text-[var(--fg)] shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
             {pastedImage && (
               <div className="mb-2 px-2 py-1 rounded bg-[var(--bg)] border border-[var(--border)] text-xs flex items-center justify-between text-[var(--muted)]">
                 <span className="truncate">已附带截图: {pastedImage}</span>
@@ -835,7 +1587,9 @@ export default function App() {
               </div>
             )}
             <div className="rounded-lg border border-[var(--border)] bg-[var(--bg)] p-2 focus-within:border-[var(--primary)] transition">
-              <input
+              <textarea
+                ref={textareaRef}
+                rows={1}
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 onPaste={handlePaste}
@@ -846,64 +1600,55 @@ export default function App() {
                   }
                 }}
                 disabled={!room}
-                placeholder="输入指令，@ 提及成员，Ctrl+V 粘贴截图，Enter 发送..."
-                className="w-full bg-transparent text-xs px-1 pb-2 focus:outline-none disabled:opacity-50"
+                placeholder={
+                  workingAgent
+                    ? `直接发消息纠偏 @${workingAgent.handle}，或 @ 指定其他成员...`
+                    : "发消息，Shift+Enter 换行，支持粘贴代码或截图..."
+                }
+                className="w-full bg-transparent text-xs leading-relaxed px-1 pb-1.5 resize-none max-h-[132px] overflow-y-auto scroll-thin focus:outline-none disabled:opacity-50"
               />
               <div className="flex items-center justify-between pt-1.5 border-t border-[var(--border)]/60 text-xs">
-                <div className="relative flex items-center gap-1 text-[var(--muted)]">
+                <div className="flex items-center gap-1 text-[var(--muted)]" data-popover>
                   <button
                     disabled={!room}
                     onClick={() => setMentionPickerOpen((v) => !v)}
-                    className={`px-2 py-0.5 rounded hover:bg-[var(--card)] hover:text-[var(--fg)] disabled:opacity-40 ${
-                      mentionPickerOpen ? "bg-[var(--card)] text-[var(--fg)]" : ""
+                    title="当前发送对象，点击切换或选择成员"
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-medium disabled:opacity-40 ${
+                      effectiveTarget?.mode === "steer"
+                        ? "border-[#eab308]/45 bg-[#eab308]/12 text-[#eab308]"
+                        : effectiveTarget?.mode === "explicit"
+                          ? "border-[var(--primary)]/45 bg-[var(--primary)]/12 text-[var(--primary)]"
+                          : "border-[var(--border)] bg-[var(--card)] text-[var(--fg)]/85 hover:border-[var(--primary)]"
                     }`}
                   >
-                    @ 成员
+                    <span>{effectiveTarget ? `→ ${effectiveTarget.label}` : "@ 成员"}</span>
+                    {effectiveTarget?.mode === "steer" && (
+                      <span className="text-[10px] opacity-80">纠偏</span>
+                    )}
+                    <ChevronDown className="w-3 h-3 opacity-70" />
                   </button>
-                  {mentionPickerOpen && room && (
-                    <div className="absolute bottom-8 left-0 z-30 min-w-[200px] p-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] shadow-xl space-y-0.5">
-                      <button
-                        onClick={() => {
-                          toggleMention("all");
-                          setMentionPickerOpen(false);
-                        }}
-                        className={`w-full px-2 py-1 rounded text-left flex items-center justify-between hover:bg-[var(--bg)] ${
-                          hasMention(input, "all") ? "text-[var(--primary)] font-medium" : "text-[var(--fg)]"
-                        }`}
-                      >
-                        <span>@all（全体成员）</span>
-                        {hasMention(input, "all") && <span>已选</span>}
-                      </button>
-                      {agents.map((a) => {
-                        const selected = hasMention(input, a.handle);
-                        return (
-                          <button
-                            key={a.id}
-                            onClick={() => toggleMention(a.handle)}
-                            className={`w-full px-2 py-1 rounded text-left flex items-center justify-between hover:bg-[var(--bg)] ${
-                              selected ? "text-[var(--primary)] font-medium" : "text-[var(--fg)]"
-                            }`}
-                          >
-                            <span className="truncate">@{a.handle}</span>
-                            <span className="inline-flex items-center gap-1 shrink-0">
-                              <span
-                                className={`px-1 rounded border text-[9px] font-mono ${agentKindBadge(a).cls}`}
-                              >
-                                {agentKindBadge(a).label}
-                              </span>
-                              {selected && <span className="text-[10px]">已选</span>}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
                   <button
                     disabled={!room}
+                    onClick={() => toggleMention("all")}
+                    title="通知当前房间内所有成员回复"
+                    className={`px-2 py-0.5 rounded disabled:opacity-40 ${
+                      hasMention(input, "all")
+                        ? "bg-[var(--primary)]/15 text-[var(--primary)] font-medium"
+                        : "hover:bg-[var(--card)] hover:text-[var(--fg)]"
+                    }`}
+                  >
+                    @all
+                  </button>
+                  <button
+                    disabled={!room || agents.length === 0}
                     onClick={() => {
                       setInput((p) => {
-                        if (p.includes("双脑盲审")) return p;
-                        const prefix = "@agy @hermes-arch 请进行双脑盲审：";
+                        if (p.includes("独立盲审")) return p;
+                        const reviewers = agents
+                          .slice(0, 2)
+                          .map((a) => `@${a.handle}`)
+                          .join(" ");
+                        const prefix = `${reviewers} 请进行独立盲审：`;
                         return p.trim() ? `${prefix}${p.trim()}` : prefix;
                       });
                     }}
@@ -911,18 +1656,34 @@ export default function App() {
                   >
                     /blind
                   </button>
-                  <span className="px-2 py-0.5 inline-flex items-center gap-1">
-                    <Paperclip className="w-3 h-3" /> 粘贴截图
-                  </span>
-                </div>
-                <div className="flex items-center gap-1.5">
                   <button
                     disabled={!room}
-                    onClick={() => room && api.stopRoom(room.id)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[var(--border)] text-[#ef4444] hover:bg-[#ef4444]/10 font-medium disabled:opacity-40"
+                    onClick={async () => {
+                      const picked = await open({
+                        multiple: false,
+                        filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp"] }],
+                      });
+                      if (typeof picked === "string") {
+                        setPastedImage(picked);
+                      }
+                    }}
+                    title="选择本地图片或直接 Ctrl+V 粘贴截图"
+                    className="px-2 py-0.5 rounded hover:bg-[var(--card)] hover:text-[var(--fg)] inline-flex items-center gap-1 disabled:opacity-40"
                   >
-                    <Square className="w-3 h-3" /> 中止
+                    <Paperclip className="w-3 h-3" /> 附带图片
                   </button>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {workingAgent && (
+                    <button
+                      disabled={!room}
+                      onClick={() => room && api.stopRoom(room.id)}
+                      title="立即中止正在运行的 Agent 任务"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#ef4444]/40 text-[#ef4444] hover:bg-[#ef4444]/10 font-medium"
+                    >
+                      <Square className="w-3 h-3" /> 中止
+                    </button>
+                  )}
                   <button
                     disabled={!room || !input.trim()}
                     onClick={handleSend}
@@ -936,6 +1697,16 @@ export default function App() {
           </div>
         </main>
 
+        {/* Center <-> Right Razor-Thin 1px Resizable Splitter */}
+        <div
+          onMouseDown={(e) => startResize("right", e.clientX)}
+          onDoubleClick={() => setRightWidth(360)}
+          title="拖动调整审查栏宽度 · 双击恢复默认"
+          className="relative w-[1px] shrink-0 bg-[var(--border)] cursor-col-resize group z-20"
+        >
+          <div className="absolute inset-y-0 -left-[4px] -right-[4px] group-hover:bg-[var(--primary)]/25 transition-colors" />
+        </div>
+
         {/* Right Inspector */}
         <InspectorPane
           room={room}
@@ -944,17 +1715,12 @@ export default function App() {
           skills={skills}
           mcpServers={mcpServers}
           meshInfo={meshInfo}
-          onRefreshRoom={() => activeRoomId && loadSnapshot(activeRoomId)}
+          width={rightWidth}
+          onRefreshRoom={handleRefreshRoom}
           onSyncAssets={syncAssets}
-          onSendInlineComment={(handle, file, line, note) => {
-            if (room) {
-              api.postMessage(
-                room.id,
-                `@${handle} 请修改 ${file} 第 ${line} 行：${note}`,
-                null,
-              );
-            }
-          }}
+          onSendInlineComment={handleSendInlineComment}
+          onUseSkill={handleUseSkill}
+          onBindRoomDirectory={handleBindRoomDirectory}
         />
       </div>
 
@@ -1014,7 +1780,8 @@ export default function App() {
                   onChange={(e) => setAgentWriteMode(e.target.value as WriteMode)}
                   className="w-full px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)]"
                 >
-                  <option value="worktree">独立 Worktree（可写）</option>
+                  <option value="direct">主目录直连协同（推荐，自动快照）</option>
+                  <option value="worktree">独立 Worktree（可写隔离）</option>
                   <option value="read_only">主目录只读（审查）</option>
                 </select>
               </div>
@@ -1055,27 +1822,43 @@ export default function App() {
         </div>
       )}
 
-      {/* New Room Modal */}
+      {/* New Workspace Modal */}
       {newRoomOpen && (
-        <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50">
-          <div className="w-[420px] rounded-xl border border-[var(--border)] bg-[var(--card)] p-4 space-y-3 text-xs shadow-2xl">
-            <div className="font-semibold text-sm">新建项目工作区</div>
+        <div
+          onClick={() => setNewRoomOpen(false)}
+          className="fixed inset-0 bg-black/55 flex items-center justify-center z-50"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-[420px] rounded-xl border border-[var(--border)] bg-[var(--card)] p-4 space-y-3 text-xs shadow-2xl"
+          >
+            <div className="font-semibold text-sm">新建工作区</div>
             <div className="space-y-1">
-              <label className="text-[var(--muted)]">项目名称</label>
+              <label className="text-[var(--muted)]">工作区名称</label>
               <input
+                autoFocus
                 value={newRoomName}
                 onChange={(e) => setNewRoomName(e.target.value)}
-                placeholder="例如 my-backend"
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && newRoomName.trim()) {
+                    e.preventDefault();
+                    handleCreateRoom();
+                  }
+                }}
+                placeholder="例如 方案讨论 / my-backend"
                 className="w-full px-2.5 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] focus:outline-none focus:border-[var(--primary)]"
               />
             </div>
             <div className="space-y-1">
-              <label className="text-[var(--muted)]">本地 Git 仓库路径</label>
+              <div className="flex items-center justify-between">
+                <label className="text-[var(--muted)]">工作目录（可选）</label>
+                <span className="text-[11px] text-[var(--muted)]">留空即建自由讨论工作区</span>
+              </div>
               <div className="flex gap-1.5">
                 <input
                   value={newRoomPath}
                   onChange={(e) => setNewRoomPath(e.target.value)}
-                  placeholder="例如 H:\my-backend"
+                  placeholder="留空纯聊天；或选代码仓库 / 文件夹"
                   className="flex-1 px-2.5 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] font-mono focus:outline-none focus:border-[var(--primary)]"
                 />
                 <button
@@ -1094,10 +1877,11 @@ export default function App() {
                 取消
               </button>
               <button
+                disabled={!newRoomName.trim()}
                 onClick={handleCreateRoom}
-                className="px-3 py-1.5 rounded-md bg-[var(--primary)] text-white font-medium"
+                className="px-3 py-1.5 rounded-md bg-[var(--primary)] text-white font-medium disabled:opacity-40"
               >
-                创建房间
+                创建工作区
               </button>
             </div>
           </div>

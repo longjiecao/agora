@@ -971,6 +971,19 @@ impl MeshRegistry {
         self.task_sinks.lock().unwrap().remove(task_id);
     }
 
+    #[cfg(test)]
+    pub fn register_test_node(&self, info: RemoteNodeInfo, tx: mpsc::UnboundedSender<MeshFrame>) {
+        self.nodes
+            .lock()
+            .unwrap()
+            .insert(info.node_id.clone(), ConnectedNode { info, tx });
+    }
+
+    #[cfg(test)]
+    pub fn forward_test_task_event(&self, task_id: &str, event: AgentEvent) {
+        self.forward_task_event(task_id, 1, event);
+    }
+
     fn forward_task_event(&self, task_id: &str, seq: u64, event: AgentEvent) {
         let mut map = self.task_sinks.lock().unwrap();
         if let Some((tx, last_seq)) = map.get_mut(task_id) {

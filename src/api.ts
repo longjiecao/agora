@@ -31,6 +31,8 @@ export const api = {
   bootstrap: () => invoke<BootstrapPayload>("cmd_bootstrap"),
   createRoom: (name: string, repoPath: string) =>
     invoke<Room>("cmd_create_room", { name, repoPath }),
+  updateRoomRepoPath: (roomId: string, repoPath: string) =>
+    invoke<Room>("cmd_update_room_repo_path", { roomId, repoPath }),
   getRoomSnapshot: (roomId: string) =>
     invoke<RoomSnapshot>("cmd_get_room_snapshot", { roomId }),
   updateRoomSettings: (args: {
@@ -42,8 +44,23 @@ export const api = {
     worktree_env_files: string[];
   }) => invoke<Room>("cmd_update_room_settings", { args }),
   addAgent: (agent: Agent) => invoke<Agent>("cmd_add_agent", { agent }),
-  postMessage: (roomId: string, text: string, imagePath: string | null = null) =>
-    invoke<Message>("cmd_post_message", { roomId, text, imagePath }),
+  removeAgent: (roomId: string, agentId: string) =>
+    invoke<void>("cmd_remove_agent", { roomId, agentId }),
+  reorderAgents: (roomId: string, agentIds: string[]) =>
+    invoke<void>("cmd_reorder_agents", { roomId, agentIds }),
+  setAgentStrictReview: (roomId: string, agentId: string, strict: boolean) =>
+    invoke<void>("cmd_set_agent_strict_review", { roomId, agentId, strict }),
+  setAgentWriteMode: (roomId: string, agentId: string, writeMode: "read_only" | "direct" | "worktree") =>
+    invoke<void>("cmd_set_agent_write_mode", { roomId, agentId, writeMode }),
+  deleteRoom: (roomId: string) => invoke<void>("cmd_delete_room", { roomId }),
+  clearRoomMessages: (roomId: string) =>
+    invoke<void>("cmd_clear_room_messages", { roomId }),
+  postMessage: (
+    roomId: string,
+    text: string,
+    imagePath: string | null = null,
+    replyToId: string | null = null,
+  ) => invoke<Message>("cmd_post_message", { roomId, text, imagePath, replyToId }),
   approvePlan: (roomId: string, msgId: string) =>
     invoke<void>("cmd_approve_plan", { roomId, msgId }),
   resolveDecision: (
@@ -57,10 +74,28 @@ export const api = {
   stopRoom: (roomId: string) => invoke<number>("cmd_stop_room", { roomId }),
   inspectWorktree: (roomId: string, worktreeId: string) =>
     invoke<WorktreeDiff>("cmd_inspect_worktree", { roomId, worktreeId }),
+  inspectMainRepo: (roomId: string) =>
+    invoke<WorktreeDiff>("cmd_inspect_main_repo", { roomId }),
+  listMainCheckpoints: (roomId: string) =>
+    invoke<CheckpointInfo[]>("cmd_list_main_checkpoints", { roomId }),
+  rollbackMainCheckpoint: (roomId: string, refName: string) =>
+    invoke<string>("cmd_rollback_main_checkpoint", { roomId, refName }),
+  syncWorktreeFromMain: (roomId: string, worktreeId: string) =>
+    invoke<string>("cmd_sync_worktree_from_main", { roomId, worktreeId }),
   precheckMerge: (roomId: string, worktreeId: string) =>
     invoke<MergePrecheck>("cmd_precheck_merge", { roomId, worktreeId }),
-  mergeWorktree: (roomId: string, worktreeId: string, cleanupAfter: boolean) =>
-    invoke<MergeOutcome>("cmd_merge_worktree", { roomId, worktreeId, cleanupAfter }),
+  mergeWorktree: (
+    roomId: string,
+    worktreeId: string,
+    cleanupAfter: boolean,
+    strategy: "clean_only" | "auto_stash" | "apply_patch" = "clean_only",
+  ) =>
+    invoke<MergeOutcome>("cmd_merge_worktree", {
+      roomId,
+      worktreeId,
+      cleanupAfter,
+      strategy,
+    }),
   verifyWorktree: (roomId: string, worktreeId: string, skipStart = true) =>
     invoke<Record<string, unknown>>("cmd_verify_worktree", {
       roomId,
@@ -68,6 +103,8 @@ export const api = {
       skipStart,
     }),
   syncAssets: () => invoke<[SkillRecord[], McpServerRecord[]]>("cmd_sync_assets"),
+  promoteSkillToShared: (skillName: string, roomId: string | null = null) =>
+    invoke<SkillRecord>("cmd_promote_skill_to_shared", { skillName, roomId }),
   saveDistilledSkill: (name: string, scope: string, markdown: string) =>
     invoke<SkillRecord>("cmd_save_distilled_skill", { name, scope, markdown }),
   getMeshInfo: () => invoke<MeshInfoPayload>("cmd_mesh_info"),

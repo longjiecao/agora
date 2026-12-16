@@ -109,29 +109,70 @@ pub fn default_shared_skills_dir() -> PathBuf {
     }
 }
 
-/// Extract `name` and `description` from a `SKILL.md` YAML frontmatter block.
+/// Extract `name` and `description` from a `SKILL.md` YAML frontmatter block
+/// (handles multiline `description: >` / `|` blocks and falls back to first prose line).
 fn parse_skill_frontmatter(path: &Path) -> (Option<String>, String) {
     let Ok(content) = std::fs::read_to_string(path) else {
         return (None, String::new());
     };
     let mut name = None;
     let mut desc = String::new();
-    let mut lines = content.lines();
-    if lines.next().map(|l| l.trim()) == Some("---") {
-        for line in lines {
-            let t = line.trim();
+    let mut in_fm = false;
+    let mut expect_multiline_desc = false;
+    let mut body_fallback = String::new();
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let t = raw_line.trim();
+        if idx == 0 && t == "---" {
+            in_fm = true;
+            continue;
+        }
+        if in_fm {
             if t == "---" {
-                break;
+                in_fm = false;
+                expect_multiline_desc = false;
+                continue;
             }
-            if let Some(rest) = t.strip_prefix("name:") {
-                name = Some(rest.trim().trim_matches(['"', '\'']).to_string());
-            } else if let Some(rest) = t.strip_prefix("description:") {
-                let d = rest.trim().trim_matches(['"', '\'', '>', '-']).trim();
-                if !d.is_empty() {
-                    desc = d.to_string();
+            if expect_multiline_desc {
+                if raw_line.starts_with(' ') || raw_line.starts_with('\t') {
+                    if !t.is_empty() {
+                        if !desc.is_empty() {
+                            desc.push(' ');
+                        }
+                        desc.push_str(t);
+                    }
+                    continue;
+                } else {
+                    expect_multiline_desc = false;
                 }
             }
+            if let Some(rest) = t.strip_prefix("name:") {
+                let n = rest.trim().trim_matches(['"', '\'']).trim();
+                if !n.is_empty() {
+                    name = Some(n.to_string());
+                }
+            } else if let Some(rest) = t.strip_prefix("description:") {
+                let raw_val = rest.trim();
+                if matches!(raw_val, ">" | "|" | ">-" | "|-") {
+                    expect_multiline_desc = true;
+                } else {
+                    let d = raw_val.trim_matches(['"', '\'']).trim();
+                    if !d.is_empty() {
+                        desc = d.to_string();
+                    }
+                }
+            }
+        } else if body_fallback.is_empty()
+            && !t.is_empty()
+            && !t.starts_with('#')
+            && !t.starts_with("```")
+            && !t.starts_with("---")
+        {
+            body_fallback = t.chars().take(120).collect();
         }
+    }
+    if desc.is_empty() {
+        desc = body_fallback;
     }
     (name, desc)
 }
@@ -193,36 +234,80 @@ pub fn discover_local_skills() -> Vec<SkillRecord> {
     all
 }
 
-/// Import MCP server entries from Antigravity's `mcp_config.json`.
+/// Import MCP server entries across ALL installed local IDE / CLI configs
+/// (Antigravity, WorkBuddy, Cursor, QCode, Claude Desktop/Code, Hermes) and record
+/// each server's actual client owner(s) in `allowed_agents`.
 pub fn import_agy_mcp_servers() -> Vec<McpServerRecord> {
-    let mut out = Vec::new();
-    let Some(cfg_path) = default_agy_mcp_config() else {
-        return out;
-    };
-    let Ok(raw) = std::fs::read_to_string(&cfg_path) else {
-        return out;
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return out;
-    };
-    if let Some(servers) = val.get("mcpServers").and_then(|v| v.as_object()) {
+    let mut by_id: BTreeMap<String, McpServerRecord> = BTreeMap::new();
+
+    let mut sources: Vec<(&str, PathBuf)> = Vec::new();
+    if let Some(home) = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()
+        .map(PathBuf::from)
+    {
+        sources.push(("agy", home.join(".gemini").join("config").join("mcp_config.json")));
+        sources.push(("workbuddy", home.join(".workbuddy").join("mcp.json")));
+        sources.push(("cursor", home.join(".cursor").join("mcp.json")));
+        sources.push(("qcode", home.join(".qcode").join("mcp.json")));
+        sources.push(("claude", home.join(".claude.json")));
+        sources.push(("claude", home.join(".claude").join("settings.json")));
+        sources.push(("hermes", home.join(".hermes").join("mcp.json")));
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        sources.push((
+            "claude",
+            PathBuf::from(&appdata)
+                .join("Claude")
+                .join("claude_desktop_config.json"),
+        ));
+    }
+
+    for (owner, cfg_path) in sources {
+        let Ok(raw) = std::fs::read_to_string(&cfg_path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(servers) = val.get("mcpServers").and_then(|v| v.as_object()) else {
+            continue;
+        };
         for (id, cfg) in servers {
-            let transport = if cfg.get("url").is_some() {
+            if id.eq_ignore_ascii_case("agora") {
+                continue;
+            }
+            let transport = if cfg.get("url").is_some() || cfg.get("serverUrl").is_some() {
                 "http"
             } else {
                 "stdio"
             };
-            out.push(McpServerRecord {
-                id: id.clone(),
-                transport: transport.to_string(),
-                config: cfg.clone(),
-                lazy: true,
-                allowed_agents: vec!["*".to_string()],
-                enabled: true,
-            });
+            by_id
+                .entry(id.clone())
+                .and_modify(|rec| {
+                    if !rec.allowed_agents.iter().any(|o| o == owner) {
+                        rec.allowed_agents.push(owner.to_string());
+                    }
+                })
+                .or_insert_with(|| McpServerRecord {
+                    id: id.clone(),
+                    transport: transport.to_string(),
+                    config: cfg.clone(),
+                    lazy: true,
+                    allowed_agents: vec![owner.to_string()],
+                    enabled: true,
+                });
         }
     }
-    out
+
+    by_id.into_values().collect()
+}
+
+/// Promote a single-agent local skill (`hermes-only` / `agy-only`) into Agora's shared
+/// skill library so every local agent can access it cleanly.
+pub fn promote_skill_to_shared(name: &str, room_repo_path: Option<&str>) -> Result<SkillRecord> {
+    let content = read_local_skill_content(name, room_repo_path)?;
+    save_distilled_skill(name, "shared", &content)
 }
 
 /// Save a distilled `SKILL.md` into Agora's `shared-skills/<name>` directory
@@ -602,40 +687,171 @@ fn appdata_dir() -> Option<PathBuf> {
     }
 }
 
-fn gui_ide_candidates() -> Vec<(&'static str, &'static str, Option<PathBuf>)> {
+struct GuiIdeSpec {
+    id: &'static str,
+    display_name: &'static str,
+    /// Candidate MCP config file paths (first existing, or first path for injection)
+    config_paths: Vec<PathBuf>,
+    /// Real installation signature files (proves the IDE is actually installed, not an empty folder)
+    install_markers: Vec<PathBuf>,
+}
+
+fn gui_ide_candidates() -> Vec<GuiIdeSpec> {
     let home = home_dir();
     let appdata = appdata_dir();
-    vec![
-        (
-            "agy",
-            "Antigravity IDE",
-            home.as_ref()
-                .map(|h| h.join(".gemini").join("config").join("mcp_config.json")),
-        ),
-        (
-            "cursor",
-            "Cursor",
-            home.as_ref().map(|h| h.join(".cursor").join("mcp.json")),
-        ),
-        (
-            "claude-desktop",
-            "Claude Desktop",
-            appdata
-                .as_ref()
-                .map(|a| a.join("Claude").join("claude_desktop_config.json")),
-        ),
-        (
-            "workbuddy",
-            "WorkBuddy",
-            home.as_ref()
-                .map(|h| h.join(".workbuddy").join("mcp.json")),
-        ),
-        (
-            "qcode",
-            "QCode",
-            home.as_ref().map(|h| h.join(".qcode").join("mcp.json")),
-        ),
-    ]
+    let mut out: Vec<GuiIdeSpec> = Vec::new();
+
+    // Antigravity IDE
+    let mut agy = Vec::new();
+    if let Some(h) = &home {
+        agy.push(h.join(".gemini").join("config").join("mcp_config.json"));
+    }
+    out.push(GuiIdeSpec {
+        id: "agy",
+        display_name: "Antigravity",
+        config_paths: agy.clone(),
+        install_markers: agy,
+    });
+
+    // Cursor
+    let mut cursor_cfg = Vec::new();
+    let mut cursor_markers = Vec::new();
+    if let Some(h) = &home {
+        let p = h.join(".cursor").join("mcp.json");
+        cursor_cfg.push(p.clone());
+        cursor_markers.push(p);
+    }
+    if let Some(a) = &appdata {
+        cursor_cfg.push(a.join("Cursor").join("mcp.json"));
+        cursor_markers.push(a.join("Cursor").join("User").join("settings.json"));
+        cursor_markers.push(a.join("Cursor").join("User").join("globalStorage").join("state.vscdb"));
+    }
+    out.push(GuiIdeSpec {
+        id: "cursor",
+        display_name: "Cursor",
+        config_paths: cursor_cfg,
+        install_markers: cursor_markers,
+    });
+
+    // WorkBuddy (real DB/settings in ~/.workbuddy even before mcp.json is created!)
+    let mut wb_cfg = Vec::new();
+    let mut wb_markers = Vec::new();
+    if let Some(h) = &home {
+        let p = h.join(".workbuddy").join("mcp.json");
+        wb_cfg.push(p.clone());
+        wb_markers.push(p);
+        wb_markers.push(h.join(".workbuddy").join("workbuddy.db"));
+        wb_markers.push(h.join(".workbuddy").join("settings.json"));
+    }
+    if let Some(a) = &appdata {
+        wb_cfg.push(a.join("WorkBuddy").join("mcp.json"));
+        wb_markers.push(a.join("WorkBuddy").join("mcp.json"));
+    }
+    out.push(GuiIdeSpec {
+        id: "workbuddy",
+        display_name: "WorkBuddy",
+        config_paths: wb_cfg,
+        install_markers: wb_markers,
+    });
+
+    // CodeBuddy
+    let mut cb_cfg = Vec::new();
+    let mut cb_markers = Vec::new();
+    if let Some(h) = &home {
+        let p = h.join(".codebuddy").join("mcp.json");
+        cb_cfg.push(p.clone());
+        cb_markers.push(p);
+        cb_markers.push(h.join(".codebuddy").join("settings.json"));
+    }
+    out.push(GuiIdeSpec {
+        id: "codebuddy",
+        display_name: "CodeBuddy",
+        config_paths: cb_cfg,
+        install_markers: cb_markers,
+    });
+
+    // Claude Desktop
+    let mut claude_cfg = Vec::new();
+    let mut claude_markers = Vec::new();
+    if let Some(a) = &appdata {
+        let p = a.join("Claude").join("claude_desktop_config.json");
+        claude_cfg.push(p.clone());
+        claude_markers.push(p);
+    }
+    if let Some(h) = &home {
+        let p = h.join(".claude").join("mcp.json");
+        claude_cfg.push(p.clone());
+        claude_markers.push(p);
+    }
+    out.push(GuiIdeSpec {
+        id: "claude-desktop",
+        display_name: "Claude Desktop",
+        config_paths: claude_cfg,
+        install_markers: claude_markers,
+    });
+
+    // Windsurf
+    let mut ws = Vec::new();
+    if let Some(h) = &home {
+        ws.push(h.join(".codeium").join("windsurf").join("mcp_config.json"));
+    }
+    out.push(GuiIdeSpec {
+        id: "windsurf",
+        display_name: "Windsurf",
+        config_paths: ws.clone(),
+        install_markers: ws,
+    });
+
+    // Trae
+    let mut trae = Vec::new();
+    if let Some(h) = &home {
+        trae.push(h.join(".trae").join("mcp.json"));
+    }
+    if let Some(a) = &appdata {
+        trae.push(a.join("Trae").join("mcp.json"));
+    }
+    out.push(GuiIdeSpec {
+        id: "trae",
+        display_name: "Trae",
+        config_paths: trae.clone(),
+        install_markers: trae,
+    });
+
+    // QCode & ZCode
+    let mut qcode = Vec::new();
+    if let Some(h) = &home {
+        qcode.push(h.join(".qcode").join("mcp.json"));
+    }
+    out.push(GuiIdeSpec {
+        id: "qcode",
+        display_name: "QCode",
+        config_paths: qcode.clone(),
+        install_markers: qcode,
+    });
+
+    let mut zcode = Vec::new();
+    if let Some(h) = &home {
+        zcode.push(h.join(".zcode").join("mcp.json"));
+    }
+    out.push(GuiIdeSpec {
+        id: "zcode",
+        display_name: "ZCode",
+        config_paths: zcode.clone(),
+        install_markers: zcode,
+    });
+
+    out
+}
+
+fn resolve_gui_ide(spec: &GuiIdeSpec) -> Option<(PathBuf, bool)> {
+    let chosen_cfg = spec
+        .config_paths
+        .iter()
+        .find(|p| p.is_file())
+        .or_else(|| spec.config_paths.first())?
+        .clone();
+    let detected = spec.install_markers.iter().any(|p| p.is_file());
+    Some((chosen_cfg, detected))
 }
 
 pub fn config_file_has_agora(path: &Path) -> bool {
@@ -652,17 +868,16 @@ pub fn config_file_has_agora(path: &Path) -> bool {
 }
 
 /// Detect installed external GUI IDEs on the current machine (Windows / macOS / Linux)
-/// and report whether Agora's `--mcp-bridge` is already injected into their MCP config.
+/// using real install signature markers (no empty-folder false positives, catches WorkBuddy etc.).
 pub fn detect_gui_ides() -> Vec<DetectedGuiIde> {
     gui_ide_candidates()
         .into_iter()
-        .filter_map(|(id, display_name, opt_path)| {
-            let path = opt_path?;
-            let detected = path.is_file() || path.parent().map(|p| p.is_dir()).unwrap_or(false);
+        .filter_map(|spec| {
+            let (path, detected) = resolve_gui_ide(&spec)?;
             let already_injected = path.is_file() && config_file_has_agora(&path);
             Some(DetectedGuiIde {
-                id: id.to_string(),
-                display_name: display_name.to_string(),
+                id: spec.id.to_string(),
+                display_name: spec.display_name.to_string(),
                 config_path: path.to_string_lossy().to_string(),
                 detected,
                 already_injected,
@@ -701,8 +916,8 @@ pub fn inject_mcp_into_config_file(path: &Path, ide_id: &str, exe_path: &str) ->
 pub fn inject_gui_ide_mcp(ide_id: &str, exe_path: &str) -> Result<String> {
     let target = gui_ide_candidates()
         .into_iter()
-        .find(|(id, _, _)| *id == ide_id)
-        .and_then(|(_, name, p)| p.map(|path| (name, path)))
+        .find(|spec| spec.id == ide_id)
+        .and_then(|spec| resolve_gui_ide(&spec).map(|(path, _)| (spec.display_name, path)))
         .with_context(|| format!("unsupported GUI IDE id: {ide_id}"))?;
     inject_mcp_into_config_file(&target.1, ide_id, exe_path)?;
     Ok(format!(

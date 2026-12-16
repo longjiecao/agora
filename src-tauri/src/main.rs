@@ -29,5 +29,16 @@ fn main() {
     }
 
     // Mode 3: Unified Symmetric Desktop GUI (Windows / macOS / Linux)
+    // GPU acceleration stays enabled via tauri.conf.json `additionalBrowserArgs`
+    // for future animated flow canvases; users with broken GPU drivers can opt into
+    // software rendering via `AGORA_SOFTWARE_RENDER=1`.
+    #[cfg(windows)]
+    if std::env::var("AGORA_SOFTWARE_RENDER").as_deref() == Ok("1") {
+        std::env::set_var(
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            "--disable-gpu --disable-gpu-compositing --proxy-bypass-list=<-loopback>;tauri.localhost;*.localhost",
+        );
+    }
+
     agora_desktop_lib::run()
 }

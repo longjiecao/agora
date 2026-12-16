@@ -112,6 +112,9 @@ pub struct RemoteNodeProfile {
 #[serde(rename_all = "snake_case")]
 pub enum WriteMode {
     ReadOnly,
+    /// Direct collaboration in the main workspace directory with automatic pre-turn Git Checkpoint.
+    Direct,
+    /// Isolated Git Worktree branch for concurrent multi-writer editing.
     Worktree,
 }
 
@@ -119,14 +122,15 @@ impl WriteMode {
     pub fn as_str(&self) -> &'static str {
         match self {
             WriteMode::ReadOnly => "read_only",
+            WriteMode::Direct => "direct",
             WriteMode::Worktree => "worktree",
         }
     }
     pub fn parse(s: &str) -> Self {
-        if s == "worktree" {
-            WriteMode::Worktree
-        } else {
-            WriteMode::ReadOnly
+        match s {
+            "worktree" => WriteMode::Worktree,
+            "direct" => WriteMode::Direct,
+            _ => WriteMode::ReadOnly,
         }
     }
 }
@@ -186,6 +190,9 @@ pub struct Agent {
     pub adapter_config: serde_json::Value,
     pub capabilities: serde_json::Value,
     pub status: AgentStatus,
+    /// Monotonic SQLite `messages.rowid` watermark tracking the last message consumed by this agent.
+    #[serde(default)]
+    pub last_seen_seq: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
