@@ -524,12 +524,14 @@ mod tests {
             assert!(seen.insert(name.clone()), "duplicate toolchain name: {name}");
         }
         // Names must come from the canonical whitelist, in order.
-        #[allow(unused_mut)]
-        let mut expected = vec![
+        #[cfg(target_os = "macos")]
+        let expected = vec![
+            "rust", "node", "python", "go", "docker", "java", "xcode", "git",
+        ];
+        #[cfg(not(target_os = "macos"))]
+        let expected = vec![
             "rust", "node", "python", "go", "docker", "java", "git",
         ];
-        #[cfg(target_os = "macos")]
-        expected.push("xcode");
         for name in &found {
             assert!(expected.contains(&name.as_str()), "unexpected toolchain: {name}");
         }

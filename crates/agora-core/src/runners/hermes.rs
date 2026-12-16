@@ -81,7 +81,10 @@ pub fn parse_stream_json_line(line: &str) -> StreamLine {
     if trimmed.is_empty() {
         return StreamLine::Ignored;
     }
-    if let Some(rest) = trimmed.strip_prefix("session_id:") {
+    if let Some(rest) = trimmed
+        .strip_prefix("session_id:")
+        .or_else(|| trimmed.strip_prefix("Session:"))
+    {
         return StreamLine::SessionId(rest.trim().to_string());
     }
     let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
@@ -156,7 +159,7 @@ pub fn parse_stream_json_line(line: &str) -> StreamLine {
             }
             StreamLine::Ignored
         }
-        "delta" | "text_delta" | "content_block_delta" => {
+        "delta" | "text_delta" | "content_block_delta" | "text" => {
             let text = val
                 .get("text")
                 .or_else(|| val.get("delta").and_then(|d| d.get("text")))
@@ -303,9 +306,7 @@ impl AgentRunner for HermesCliRunner {
                 .arg(&req.cwd)
                 .arg("--yolo")
                 .arg("--max-turns")
-                .arg(req.max_turns.to_string())
-                .arg("--run-budget")
-                .arg(req.run_budget_secs.to_string());
+                .arg(req.max_turns.to_string());
 
             if req.agent.write_mode == crate::models::WriteMode::Worktree {
                 cmd.arg("--checkpoints");
