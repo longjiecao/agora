@@ -15,21 +15,58 @@ use crate::worktree::{self, CheckpointInfo, MergeOutcome, MergePrecheck, MergeSt
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
 /// Heartbeat TTL covering a 10-minute `board_listen` window + buffer.
 const MCP_PRESENCE_TTL: std::time::Duration = std::time::Duration::from_secs(660);
+/// Maximum user-queued follow-up messages allowed per busy agent.
+pub const MAX_QUEUED_PER_AGENT: usize = 3;
 
 struct ActiveRunHandle {
     run_id: String,
     cancel_tx: watch::Sender<bool>,
     /// True when cancelled by mid-task steering (suppresses fake `[异常]` cancel bubble).
     steered: Arc<AtomicBool>,
+}
+
+/// Shared payload for a queued follow-up so multiple busy agents commit ONE human bubble
+/// (by whichever finishes first) instead of duplicating user messages.
+struct SharedQueuedPayload {
+    id: String,
+    room_id: String,
+    text: String,
+    image_path: Option<String>,
+    reply_to_id: Option<String>,
+    mentions: Vec<String>,
+    posted_msg_id: Mutex<Option<String>>,
+    chain_id: Mutex<Option<String>>,
+    created_at: i64,
+}
+
+struct QueuedTurn {
+    shared: Arc<SharedQueuedPayload>,
+    target_handle: String,
+    /// When set (e.g. AI-to-AI handoff), dispatch this prompt text instead of `shared.text`.
+    prompt_override: Option<String>,
+    is_handoff: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextStats {
+    pub mode: &'static str,
+    pub pinned_chars: usize,
+    pub summary_chars: usize,
+    pub history_count: usize,
+    pub history_chars: usize,
+    pub quoted_count: usize,
+    pub delivered_seq: i64,
+    pub history_file_hint: bool,
 }
 
 /// Real-time events pushed to the Tauri desktop UI.
@@ -45,6 +82,7 @@ pub enum HubEvent {
     WorktreeUpdated { room_id: String },
     UsageUpdated { summary: UsageSummary },
     NodesUpdated,
+    LogEntry { entry: crate::log_bus::LogEntry },
 }
 
 pub struct AgoraHub {
@@ -68,6 +106,8 @@ pub struct AgoraHub {
     active_chains: Mutex<HashMap<String, String>>,
     /// Active `chain_id` per `"{room_id}:{agent_handle}"` so steer/board_post/escalate stay on the right chain.
     agent_chains: Mutex<HashMap<String, String>>,
+    /// Per-agent FIFO follow-up queue keyed by `"{room_id}:{agent_handle}"` (Option 2: queue instead of killing busy runs).
+    pending_followups: Mutex<HashMap<String, VecDeque<QueuedTurn>>>,
     /// Daily soft cost cap in USD (configurable via `AGORA_DAILY_COST_LIMIT`).
     pub daily_cost_limit: f64,
 }
@@ -94,17 +134,33 @@ pub fn detect_project_required_toolchains(repo_path: &str) -> Vec<&'static str> 
     req
 }
 
-/// Compact a new turn reply into a bounded ~320-char room rolling summary.
-fn update_rolling_summary_text(prev: &str, sender: &str, reply: &str) -> String {
-    let first_line: String = reply
+fn is_boilerplate_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let clean = t.trim_matches(|c: char| matches!(c, '。' | '！' | '!' | '：' | ':' | '，' | ',' | '.' | ' '));
+    matches!(
+        clean,
+        "好的" | "收到" | "明白" | "了解" | "排查完了" | "检查完了" | "开始排查" | "我来看看" | "OK" | "ok"
+    )
+}
+
+/// Compact a new human goal or agent reply into a bounded 5-entry room rolling summary (0 extra LLM tokens).
+fn update_rolling_summary_text(prev: &str, sender: &str, body: &str) -> String {
+    let non_empty: Vec<&str> = body
         .lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("")
-        .trim()
-        .chars()
-        .take(90)
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with("```"))
         .collect();
-    if first_line.is_empty() {
+    let first_meaningful = non_empty
+        .iter()
+        .copied()
+        .find(|l| !is_boilerplate_line(l))
+        .or_else(|| non_empty.first().copied())
+        .unwrap_or("");
+    let snippet: String = first_meaningful.chars().take(110).collect();
+    if snippet.is_empty() {
         return prev.to_string();
     }
     let mut lines: Vec<String> = prev
@@ -112,16 +168,21 @@ fn update_rolling_summary_text(prev: &str, sender: &str, reply: &str) -> String 
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty())
         .collect();
-    lines.push(format!("- @{sender}: {first_line}"));
-    if lines.len() > 3 {
-        lines = lines.split_off(lines.len() - 3);
+    let prefix = if sender == SENDER_HUMAN {
+        format!("- [需求] @human: {snippet}")
+    } else {
+        format!("- @{sender}: {snippet}")
+    };
+    lines.push(prefix);
+    if lines.len() > 5 {
+        lines = lines.split_off(lines.len() - 5);
     }
     lines.join("\n")
 }
 
 impl AgoraHub {
     pub fn new(db: Arc<Db>) -> Arc<Self> {
-        let (events, _) = broadcast::channel(256);
+        let (events, _) = broadcast::channel(1024);
         let limit = std::env::var("AGORA_DAILY_COST_LIMIT")
             .ok()
             .and_then(|s| s.parse::<f64>().ok())
@@ -147,6 +208,7 @@ impl AgoraHub {
             mcp_presence: Mutex::new(HashMap::new()),
             active_chains: Mutex::new(HashMap::new()),
             agent_chains: Mutex::new(HashMap::new()),
+            pending_followups: Mutex::new(HashMap::new()),
             daily_cost_limit: limit,
         })
     }
@@ -198,6 +260,8 @@ impl AgoraHub {
             max_auto_hops: 3,
             anti_sycophancy: false,
             rolling_summary: String::new(),
+            pinned_context: String::new(),
+            cold_start_context_limit: 8,
             worktree_env_files: vec![".env".to_string(), ".env.local".to_string()],
             local_only: false,
             status: RoomStatus::Idle,
@@ -299,6 +363,42 @@ impl AgoraHub {
         dir.to_string_lossy().to_string()
     }
 
+    /// Per-room plaintext Markdown transcript allowing newly-joined local CLI agents
+    /// to grep/read earlier history on demand without bloating every prompt.
+    pub fn room_history_file(room_id: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(Self::room_sandbox_dir(room_id)).join("chat_history.md")
+    }
+
+    fn append_room_history(&self, room_id: &str, msg: &Message) {
+        if msg.msg_type == MsgType::StatusCapsule || msg.sender_handle == SENDER_SYSTEM {
+            return;
+        }
+        let seq = self.db.get_message_seq(&msg.id).ok().flatten().unwrap_or(0);
+        let path = Self::room_history_file(room_id);
+        let secs = (msg.created_at / 1000) + 8 * 3600;
+        let rem = secs.rem_euclid(86_400);
+        let hh = rem / 3600;
+        let mm = (rem % 3600) / 60;
+        let ss = rem % 60;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(
+                f,
+                "### [#{seq}] {hh:02}:{mm:02}:{ss:02} @{}\n{}\n",
+                msg.sender_handle,
+                msg.summary_text.trim()
+            );
+        }
+    }
+
+    fn clear_room_history(room_id: &str) {
+        let path = Self::room_history_file(room_id);
+        let _ = std::fs::remove_file(path);
+    }
+
     fn has_live_mcp_listener(&self, handle: &str) -> bool {
         let key = handle.trim().to_ascii_lowercase();
         let map = self.listen_waiters.lock().unwrap();
@@ -385,10 +485,11 @@ impl AgoraHub {
     }
 
     /// Production context assembler combining:
-    /// 1. WeChat-style Anchor Neighborhood Window around `reply_to_id` (2 before + full anchor + 2 after).
-    /// 2. Strictly monotonic SQLite `rowid` delta cursor (`last_seen_seq`) for stateful CLI sessions.
-    /// 3. Automatic sliding-window fallback for stateless APIs (`http_openai`) or cold-start agents.
-    /// 4. Deduplication by `message.id` so no message is ever injected twice.
+    /// 1. User-pinned room background (`pinned_context`) — always transparent & never overwritten.
+    /// 2. WeChat-style Anchor Neighborhood Window around `reply_to_id` (2 before + full anchor + 2 after, excluding `@system`).
+    /// 3. Strictly monotonic SQLite `rowid` delta cursor (`last_seen_seq` -> exact `delivered_seq`) for stateful CLI sessions.
+    /// 4. Configurable cold-start tiered window (`room.cold_start_context_limit`) + on-demand local `chat_history.md` hint ONLY for newly-joined / cold-start agents.
+    /// 5. Deduplication by `message.id` so no message is ever injected twice.
     pub fn build_agent_context_prompt(
         &self,
         room: &Room,
@@ -397,17 +498,54 @@ impl AgoraHub {
         reply_to_id: Option<&str>,
         prompt: &str,
     ) -> (String, i64) {
-        let latest_seq = self.db.latest_room_message_seq(&room.id).unwrap_or(0);
+        let (text, seq, _) = self.build_agent_context_with_stats(
+            room,
+            agent,
+            trigger_msg_id,
+            reply_to_id,
+            prompt,
+        );
+        (text, seq)
+    }
+
+    pub fn build_agent_context_with_stats(
+        &self,
+        room: &Room,
+        agent: &Agent,
+        trigger_msg_id: Option<&str>,
+        reply_to_id: Option<&str>,
+        prompt: &str,
+    ) -> (String, i64, ContextStats) {
+        let trigger_seq = trigger_msg_id
+            .and_then(|id| self.db.get_message_seq(id).ok().flatten())
+            .unwrap_or(0);
         let mut included_ids: HashSet<String> = HashSet::new();
         if let Some(tid) = trigger_msg_id {
             included_ids.insert(tid.to_string());
         }
 
         let mut sections: Vec<String> = Vec::new();
+        let mut pinned_chars = 0usize;
+        let mut summary_chars = 0usize;
+        let mut history_count = 0usize;
+        let mut history_chars = 0usize;
+        let mut quoted_count = 0usize;
+        let mut history_file_hint = false;
 
-        // 1. Quoted anchor neighborhood window (when user replied to a specific historical message)
+        // 0. User-pinned room background briefing (always respected, never clobbered)
+        if !room.pinned_context.trim().is_empty() {
+            let body = Self::format_tiered_body(room.pinned_context.trim(), 1600);
+            pinned_chars = body.chars().count();
+            sections.push(format!("【群背景说明（已钉选）】\n{body}"));
+        }
+
+        // 1. Quoted anchor neighborhood window (when user replied to a specific historical message;
+        //    excludes `@system` noise so real surrounding conversation isn't crowded out)
         if let Some(rid) = reply_to_id.filter(|s| !s.trim().is_empty()) {
-            if let Ok(window) = self.db.list_messages_around_id(&room.id, rid, 2, 2) {
+            if let Ok(window) = self
+                .db
+                .list_messages_around_id_filtered(&room.id, rid, 2, 2, true)
+            {
                 if !window.is_empty() {
                     let mut lines = Vec::new();
                     for (_, m) in window {
@@ -415,6 +553,7 @@ impl AgoraHub {
                             continue;
                         }
                         included_ids.insert(m.id.clone());
+                        quoted_count += 1;
                         if m.id == rid {
                             lines.push(format!(
                                 "★ 【用户重点引用的目标消息】 @{}: {}",
@@ -439,18 +578,29 @@ impl AgoraHub {
             }
         }
 
-        // 2. Stateful delta cursor vs stateless / cold-start sliding window
+        // 2. Stateful delta cursor vs cold-start / stateless tiered sliding window
         // Only adapters that actually pass `--resume <external_session_id>` (Hermes)
         // can trim rolling summary & prior context safely.
         let is_stateful_warm = agent.adapter_type == adapter::CLI_HERMES
             && agent.external_session_id.is_some()
             && agent.last_seen_seq > 0;
 
+        let delivered_seq: i64;
         if is_stateful_warm {
-            let unread: Vec<(i64, Message)> = self
+            let raw_unread: Vec<(i64, Message)> = self
                 .db
                 .list_messages_after_seq(&room.id, agent.last_seen_seq, 25)
-                .unwrap_or_default()
+                .unwrap_or_default();
+            let raw_unread_hit_cap = raw_unread.len() >= 25;
+            // Watermark strictly reflects the highest rowid inspected in this query (plus trigger_seq),
+            // immune to concurrent inserts and never skipping faster peers' messages!
+            let max_inspected = raw_unread
+                .last()
+                .map(|(seq, _)| *seq)
+                .unwrap_or(agent.last_seen_seq);
+            delivered_seq = agent.last_seen_seq.max(max_inspected).max(trigger_seq);
+
+            let unread: Vec<(i64, Message)> = raw_unread
                 .into_iter()
                 .filter(|(_, m)| {
                     m.sender_handle != agent.handle
@@ -459,15 +609,15 @@ impl AgoraHub {
                 })
                 .collect();
 
-            if unread.len() >= 25 && !room.rolling_summary.trim().is_empty() && reply_to_id.is_none() {
-                sections.push(format!(
-                    "【项目背景纪要】\n{}",
-                    room.rolling_summary.trim()
-                ));
+            if raw_unread_hit_cap && !room.rolling_summary.trim().is_empty() {
+                let s = room.rolling_summary.trim();
+                summary_chars = s.chars().count();
+                sections.push(format!("【房间主线纪要】\n{s}"));
             }
 
             if !unread.is_empty() {
                 let total = unread.len();
+                history_count = total;
                 let mut lines = Vec::with_capacity(total);
                 for (idx, (_, m)) in unread.into_iter().enumerate() {
                     included_ids.insert(m.id.clone());
@@ -478,11 +628,13 @@ impl AgoraHub {
                         let first_line = m
                             .summary_text
                             .lines()
-                            .find(|l| !l.trim().is_empty())
+                            .find(|l| !is_boilerplate_line(l))
+                            .or_else(|| m.summary_text.lines().find(|l| !l.trim().is_empty()))
                             .unwrap_or("")
                             .trim();
                         Self::format_tiered_body(first_line, 140)
                     };
+                    history_chars += body.chars().count();
                     lines.push(format!("- @{}: {}", m.sender_handle, body));
                 }
                 sections.push(format!(
@@ -490,45 +642,113 @@ impl AgoraHub {
                     lines.join("\n")
                 ));
             }
-        } else {
-            // Cold-start or stateless HTTP API: bounded sliding window (never blows context!)
-            if !room.rolling_summary.trim().is_empty() && reply_to_id.is_none() {
-                sections.push(format!(
-                    "【项目背景纪要】\n{}",
-                    room.rolling_summary.trim()
-                ));
+
+            // If this warm agent was offline for >= 25 messages (truncated unread delta),
+            // also provide the local `chat_history.md` path so it can grep missed older messages on demand!
+            if raw_unread_hit_cap {
+                let is_remote = agent
+                    .adapter_config
+                    .get("node_id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                if !is_remote && agent.adapter_type != adapter::HTTP_OPENAI {
+                    let hist_path = Self::room_history_file(&room.id);
+                    if hist_path.is_file() {
+                        history_file_hint = true;
+                        sections.push(format!(
+                            "【按需回查历史】你离线期间房间新增超过 25 条消息，以上仅展示最新未读增量与主线纪要；仅当你判断上下文不足以准确作答时，可直接检索/读取完整群聊记录文件：{}。",
+                            hist_path.to_string_lossy()
+                        ));
+                    }
+                }
             }
-            let recent: Vec<(i64, Message)> = self
+        } else {
+            // Cold-start (newly joined agent) or stateless HTTP/generic CLI:
+            // Respect per-room configurable `cold_start_context_limit` (default 8, 2..=30).
+            if !room.rolling_summary.trim().is_empty() {
+                let s = room.rolling_summary.trim();
+                summary_chars = s.chars().count();
+                sections.push(format!("【房间主线纪要】\n{s}"));
+            }
+            let cold_limit = room.cold_start_context_limit.clamp(2, 30) as usize;
+            let raw_recent: Vec<(i64, Message)> = self
                 .db
-                .list_recent_substantive_messages(&room.id, 6)
-                .unwrap_or_default()
+                .list_recent_substantive_messages(&room.id, cold_limit + 2)
+                .unwrap_or_default();
+            let max_inspected = raw_recent.last().map(|(seq, _)| *seq).unwrap_or(0);
+            delivered_seq = agent.last_seen_seq.max(max_inspected).max(trigger_seq);
+
+            let filtered: Vec<(i64, Message)> = raw_recent
                 .into_iter()
-                .filter(|(_, m)| {
-                    !included_ids.contains(&m.id) && m.sender_handle != SENDER_SYSTEM
-                })
+                .filter(|(_, m)| !included_ids.contains(&m.id))
                 .collect();
-            let keep = if recent.len() > 4 {
-                &recent[recent.len() - 4..]
+            let keep = if filtered.len() > cold_limit {
+                &filtered[filtered.len() - cold_limit..]
             } else {
-                &recent[..]
+                &filtered[..]
             };
             if !keep.is_empty() {
-                let lines: Vec<String> = keep
-                    .iter()
-                    .map(|(_, m)| {
-                        format!(
-                            "- @{}: {}",
-                            m.sender_handle,
-                            Self::format_tiered_body(&m.summary_text, 900)
-                        )
-                    })
-                    .collect();
-                sections.push(format!("【近期群聊上下文】\n{}", lines.join("\n")));
+                let total = keep.len();
+                history_count = total;
+                let mut lines = Vec::with_capacity(total);
+                for (idx, (_, m)) in keep.iter().enumerate() {
+                    // Latest 4 substantive messages get full tiered fidelity (<=1200 chars);
+                    // earlier ones collapse to crisp 140-char directory entries.
+                    let is_recent = idx + 4 >= total;
+                    let body = if is_recent {
+                        Self::format_tiered_body(&m.summary_text, 1200)
+                    } else {
+                        let first_line = m
+                            .summary_text
+                            .lines()
+                            .find(|l| !is_boilerplate_line(l))
+                            .or_else(|| m.summary_text.lines().find(|l| !l.trim().is_empty()))
+                            .unwrap_or("")
+                            .trim();
+                        Self::format_tiered_body(first_line, 140)
+                    };
+                    history_chars += body.chars().count();
+                    lines.push(format!("- @{}: {}", m.sender_handle, body));
+                }
+                sections.push(format!(
+                    "【近期群聊背景（最近 {total} 条）】\n{}",
+                    lines.join("\n")
+                ));
+            }
+
+            // On-demand history search hint ONLY for local cold-start / newly-joined agents
+            // (skip remote mesh agents since they cannot directly read the host's local file).
+            let is_remote = agent
+                .adapter_config
+                .get("node_id")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            if !is_remote && agent.adapter_type != adapter::HTTP_OPENAI {
+                let hist_path = Self::room_history_file(&room.id);
+                if hist_path.is_file() {
+                    history_file_hint = true;
+                    sections.push(format!(
+                        "【按需回查历史】以上为最近 {cold_limit} 条群聊背景；仅当你判断上下文不足以准确作答时，可直接检索/读取完整群聊记录文件：{}，切勿凭空猜测前文。",
+                        hist_path.to_string_lossy()
+                    ));
+                }
             }
         }
 
         sections.push(prompt.to_string());
-        (sections.join("\n\n"), latest_seq)
+        let stats = ContextStats {
+            mode: if is_stateful_warm { "热游标" } else { "冷启动" },
+            pinned_chars,
+            summary_chars,
+            history_count,
+            history_chars,
+            quoted_count,
+            delivered_seq,
+            history_file_hint,
+        };
+        (sections.join("\n\n"), delivered_seq, stats)
     }
 
     /// Deliver a notification payload to an MCP client (`@agy`): wakes the newest
@@ -647,6 +867,248 @@ impl AgoraHub {
         }
     }
 
+    /// List all pending follow-up messages queued for busy agents in a room (deduplicated by payload ID).
+    pub fn list_queued_messages(&self, room_id: &str) -> Vec<QueuedMessageInfo> {
+        let prefix = format!("{room_id}:");
+        let map = self.pending_followups.lock().unwrap();
+        let mut by_id: HashMap<String, QueuedMessageInfo> = HashMap::new();
+        let mut order: Vec<String> = Vec::new();
+        for (k, q) in map.iter() {
+            if !k.starts_with(&prefix) {
+                continue;
+            }
+            for turn in q.iter() {
+                if turn.is_handoff {
+                    continue;
+                }
+                let sid = turn.shared.id.clone();
+                if let Some(existing) = by_id.get_mut(&sid) {
+                    if !existing.target_handles.contains(&turn.target_handle) {
+                        existing.target_handles.push(turn.target_handle.clone());
+                    }
+                } else {
+                    order.push(sid.clone());
+                    by_id.insert(
+                        sid.clone(),
+                        QueuedMessageInfo {
+                            id: sid,
+                            room_id: turn.shared.room_id.clone(),
+                            target_handles: vec![turn.target_handle.clone()],
+                            text: turn.shared.text.clone(),
+                            image_path: turn.shared.image_path.clone(),
+                            reply_to_id: turn.shared.reply_to_id.clone(),
+                            created_at: turn.shared.created_at,
+                        },
+                    );
+                }
+            }
+        }
+        let mut out: Vec<QueuedMessageInfo> = order
+            .into_iter()
+            .filter_map(|id| by_id.remove(&id))
+            .collect();
+        out.sort_by_key(|m| m.created_at);
+        out
+    }
+
+    /// Cancel a specific queued follow-up message by its queue ID before it runs.
+    pub fn cancel_queued_message(&self, room_id: &str, queue_id: &str) -> bool {
+        let prefix = format!("{room_id}:");
+        let mut removed = false;
+        {
+            let mut map = self.pending_followups.lock().unwrap();
+            for (k, q) in map.iter_mut() {
+                if !k.starts_with(&prefix) {
+                    continue;
+                }
+                let before = q.len();
+                q.retain(|t| t.shared.id != queue_id);
+                if q.len() < before {
+                    removed = true;
+                }
+            }
+            map.retain(|_, q| !q.is_empty());
+        }
+        if removed {
+            info!("已取消房间 {room_id} 中的待续跑排队消息 ({queue_id})");
+            self.emit(HubEvent::RoomUpdated {
+                room_id: room_id.to_string(),
+            });
+        }
+        removed
+    }
+
+    fn clear_agent_queue(&self, room_id: &str, agent_handle: &str) -> usize {
+        let key = format!("{room_id}:{agent_handle}");
+        let removed = self
+            .pending_followups
+            .lock()
+            .unwrap()
+            .remove(&key)
+            .map(|q| q.len())
+            .unwrap_or(0);
+        if removed > 0 {
+            self.emit(HubEvent::RoomUpdated {
+                room_id: room_id.to_string(),
+            });
+        }
+        removed
+    }
+
+    fn clear_room_queues(&self, room_id: &str) -> usize {
+        let prefix = format!("{room_id}:");
+        let mut removed = 0usize;
+        let mut map = self.pending_followups.lock().unwrap();
+        let keys: Vec<String> = map
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for k in keys {
+            if let Some(q) = map.remove(&k) {
+                removed += q.len();
+            }
+        }
+        removed
+    }
+
+    fn is_cli_agent_busy(&self, room_id: &str, agent_handle: &str) -> bool {
+        let key = format!("{room_id}:{agent_handle}");
+        self.cancels.lock().unwrap().contains_key(&key)
+    }
+
+    fn user_queued_count_for_agent(&self, room_id: &str, agent_handle: &str) -> usize {
+        let key = format!("{room_id}:{agent_handle}");
+        self.pending_followups
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map(|q| q.iter().filter(|t| !t.is_handoff).count())
+            .unwrap_or(0)
+    }
+
+    fn enqueue_turn(&self, room_id: &str, turn: QueuedTurn) {
+        let key = format!("{room_id}:{}", turn.target_handle);
+        self.pending_followups
+            .lock()
+            .unwrap()
+            .entry(key)
+            .or_default()
+            .push_back(turn);
+        self.emit(HubEvent::RoomUpdated {
+            room_id: room_id.to_string(),
+        });
+    }
+
+    /// Pop and dispatch the next queued follow-up for `agent_handle` after its current turn finishes cleanly.
+    fn drain_next_queued_turn(self: &Arc<Self>, room_id: &str, agent_handle: &str) {
+        let key = format!("{room_id}:{agent_handle}");
+        let next_turn = {
+            let mut map = self.pending_followups.lock().unwrap();
+            let popped = map.get_mut(&key).and_then(|q| q.pop_front());
+            if map.get(&key).map(|q| q.is_empty()).unwrap_or(false) {
+                map.remove(&key);
+            }
+            popped
+        };
+        let Some(turn) = next_turn else {
+            return;
+        };
+
+        let Ok(Some(room)) = self.db.get_room(room_id) else {
+            return;
+        };
+        let Ok(Some(agent)) = self.db.get_agent_by_handle(room_id, agent_handle) else {
+            return;
+        };
+
+        // Single-commit guarantee: when multiple busy agents share a queued user follow-up,
+        // the FIRST agent to finish commits the ONE human message bubble (strictly AFTER its own reply!),
+        // and slower peers reuse that exact `posted_msg_id` without creating duplicate bubbles.
+        let (msg_id, chain_id) = {
+            let mut posted_guard = turn.shared.posted_msg_id.lock().unwrap();
+            let mut chain_guard = turn.shared.chain_id.lock().unwrap();
+            if let Some(existing_mid) = posted_guard.clone() {
+                let cid = chain_guard.clone().unwrap_or_else(|| {
+                    self.ensure_valid_chain_id(room_id, &existing_mid, None)
+                });
+                (existing_mid, cid)
+            } else {
+                let mid = new_id();
+                let cid = chain_guard.clone().unwrap_or_else(|| {
+                    let c = new_id();
+                    let _ = self.db.create_chain(&TurnChain {
+                        id: c.clone(),
+                        room_id: room_id.to_string(),
+                        root_message_id: mid.clone(),
+                        auto_hops: 0,
+                        status: ChainStatus::Active,
+                        pending_plan: None,
+                        created_at: now_ms(),
+                    });
+                    self.active_chains
+                        .lock()
+                        .unwrap()
+                        .insert(room_id.to_string(), c.clone());
+                    c
+                });
+                let msg = Message {
+                    id: mid.clone(),
+                    room_id: room_id.to_string(),
+                    chain_id: Some(cid.clone()),
+                    reply_to_id: turn.shared.reply_to_id.clone(),
+                    sender_handle: SENDER_HUMAN.to_string(),
+                    msg_type: MsgType::Chat,
+                    mentions: turn.shared.mentions.clone(),
+                    summary_text: turn.shared.text.clone(),
+                    detail: turn
+                        .shared
+                        .image_path
+                        .as_ref()
+                        .map(|p| json!({ "image_path": p })),
+                    is_resolved: false,
+                    created_at: now_ms(),
+                };
+                let _ = self.db.insert_message(&msg);
+                self.append_room_history(room_id, &msg);
+                let next_sum =
+                    update_rolling_summary_text(&room.rolling_summary, SENDER_HUMAN, &turn.shared.text);
+                let _ = self.db.update_room_summary(room_id, &next_sum);
+                let _ = self.db.update_room_status(room_id, RoomStatus::Running);
+                self.emit(HubEvent::MessageAdded {
+                    room_id: room_id.to_string(),
+                    message: msg,
+                });
+                *posted_guard = Some(mid.clone());
+                *chain_guard = Some(cid.clone());
+                (mid, cid)
+            }
+        };
+
+        // Re-read room so rolling_summary is fresh for the dispatched turn
+        let fresh_room = self.db.get_room(room_id).ok().flatten().unwrap_or(room);
+        let dispatch_prompt = turn
+            .prompt_override
+            .as_deref()
+            .unwrap_or(&turn.shared.text);
+        info!(
+            "@{agent_handle} 本轮完成，自动出队续跑排队消息 ({})",
+            dispatch_prompt.chars().take(48).collect::<String>()
+        );
+        self.emit(HubEvent::RoomUpdated {
+            room_id: room_id.to_string(),
+        });
+        self.dispatch_to_agent_with_context(
+            &fresh_room,
+            agent,
+            &chain_id,
+            dispatch_prompt,
+            turn.shared.image_path.clone(),
+            Some(&msg_id),
+            turn.shared.reply_to_id.as_deref(),
+        );
+    }
+
     /// User posts a message in the desktop group chat.
     pub fn post_human_message(
         self: &Arc<Self>,
@@ -658,6 +1120,14 @@ impl AgoraHub {
     }
 
     /// User posts a message in the desktop group chat, optionally quoting a historical message (`reply_to_id`).
+    ///
+    /// Option 2 (Queue-to-Follow-Up by Default — never kill busy agents unless user explicitly clicks Stop):
+    /// - If ALL resolved targets are currently busy: defer DB insertion into `pending_followups` so the
+    ///   chat timeline never inverts; the first agent to finish commits the ONE human message strictly
+    ///   after its reply and automatically continues!
+    /// - If ANY target is idle (normal or mixed busy+idle, e.g. `@hermes(busy) @new_agent(idle)`):
+    ///   commit the ONE human message immediately, launch idle targets right away, and enqueue busy
+    ///   targets sharing `posted_msg_id` (zero kills, zero duplicate bubbles!).
     pub fn post_human_message_with_reply(
         self: &Arc<Self>,
         room_id: &str,
@@ -672,133 +1142,28 @@ impl AgoraHub {
         let agents = self.db.list_agents(room_id)?;
         let mentions = parse_mentions(text);
 
-        let msg_id = new_id();
-
-        // Auto-Steer Safety Guard:
-        // ONLY auto-steer when: (1) user wrote no @mentions, (2) user is NOT quoting an older message,
-        // and (3) there is EXACTLY ONE live in-memory run handle in `self.cancels` for this room.
-        // Prevents multi-agent concurrent mis-kill and prevents stale DB `Working` status hijacks!
-        let active_busy_agent = if mentions.is_empty() && reply_to_id.is_none() {
-            let prefix = format!("{room_id}:");
-            let live_handles: Vec<String> = self
-                .cancels
-                .lock()
-                .unwrap()
-                .keys()
-                .filter_map(|k| k.strip_prefix(&prefix).map(|h| h.to_string()))
-                .collect();
-            if live_handles.len() == 1 {
-                let h = &live_handles[0];
-                agents.iter().find(|a| a.handle == *h).cloned()
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        // If naturally steering an in-flight agent, reuse its existing chain; otherwise
-        // close any stale room chain cleanly before opening a fresh TurnChain.
-        let chain_id = if let Some(ref active) = active_busy_agent {
-            let ak = format!("{room_id}:{}", active.handle);
-            self.agent_chains
-                .lock()
-                .unwrap()
-                .get(&ak)
-                .cloned()
-                .or_else(|| self.active_chains.lock().unwrap().get(room_id).cloned())
-                .unwrap_or_else(|| {
-                    let cid = new_id();
-                    let _ = self.db.create_chain(&TurnChain {
-                        id: cid.clone(),
-                        room_id: room_id.to_string(),
-                        root_message_id: msg_id.clone(),
-                        auto_hops: 0,
-                        status: ChainStatus::Active,
-                        pending_plan: None,
-                        created_at: now_ms(),
-                    });
-                    cid
-                })
-        } else {
-            if let Some(prev_cid) = self.active_chains.lock().unwrap().get(room_id).cloned() {
-                let _ = self.db.update_chain_status(&prev_cid, ChainStatus::Completed);
-            }
-            let cid = new_id();
-            let chain = TurnChain {
-                id: cid.clone(),
-                room_id: room_id.to_string(),
-                root_message_id: msg_id.clone(),
-                auto_hops: 0,
-                status: ChainStatus::Active,
-                pending_plan: None,
-                created_at: now_ms(),
-            };
-            self.db.create_chain(&chain)?;
-            self.active_chains
-                .lock()
-                .unwrap()
-                .insert(room_id.to_string(), cid.clone());
-            cid
-        };
-
-        let msg = Message {
-            id: msg_id.clone(),
-            room_id: room_id.to_string(),
-            chain_id: Some(chain_id.clone()),
-            reply_to_id: reply_to_id.clone(),
-            sender_handle: SENDER_HUMAN.to_string(),
-            msg_type: MsgType::Chat,
-            mentions: mentions.clone(),
-            summary_text: text.to_string(),
-            detail: image_path
-                .as_ref()
-                .map(|p| json!({ "image_path": p })),
-            is_resolved: false,
-            created_at: now_ms(),
-        };
-        self.db.insert_message(&msg)?;
-        self.db.update_room_status(room_id, RoomStatus::Running)?;
-        self.emit(HubEvent::MessageAdded {
-            room_id: room_id.to_string(),
-            message: msg.clone(),
-        });
-        self.emit(HubEvent::RoomUpdated {
-            room_id: room_id.to_string(),
-        });
-
-        // Natural conversation routing:
-        // 1. Explicit @mentions (or @all) always take priority.
-        // 2. If NO @mention and EXACTLY 1 live in-memory task is running -> seamlessly steer it (silently!).
-        // 3. If NO @mention in Lead mode -> Lead agent (or first runnable agent).
-        // 4. If NO @mention in Peer mode -> continue with the most recent online/ready agent
-        //    who spoke in this room, falling back to the 1st runnable agent in user's sort order.
         let is_runnable = |a: &Agent| {
             a.adapter_type != adapter::MCP_CLIENT
                 || self.has_live_mcp_listener(&a.handle)
                 || self.is_mcp_busy_online(a)
         };
 
-        if let Some(active) = active_busy_agent {
-            let key = format!("{room_id}:{}", active.handle);
-            if let Some(handle) = self.cancels.lock().unwrap().get(&key) {
-                handle.steered.store(true, Ordering::SeqCst);
-                let _ = handle.cancel_tx.send(true);
-            }
-            let steered_prompt = format!("【用户实时补充/纠偏】\n{text}");
-            self.dispatch_to_agent_with_context(
-                &room,
-                active,
-                &chain_id,
-                &steered_prompt,
-                image_path,
-                Some(&msg_id),
-                None,
-            );
-            return Ok(msg);
-        }
+        // Determine live busy CLI/HTTP/Remote agents in this room
+        let live_busy_handles: Vec<String> = {
+            let prefix = format!("{room_id}:");
+            self.cancels
+                .lock()
+                .unwrap()
+                .keys()
+                .filter_map(|k| k.strip_prefix(&prefix).map(|h| h.to_string()))
+                .collect()
+        };
 
-        let mut targets: Vec<Agent> = if !mentions.is_empty() {
+        // Unified target resolution (mirrors frontend `effectiveTarget`):
+        // 1. Explicit @all / @handles always take priority.
+        // 2. No @mention while 1+ agents are actively running -> queue for those busy agent(s)!
+        // 3. No @mention while idle -> Lead (in Lead mode) or recent partner / 1st runnable (in Peer mode).
+        let targets: Vec<Agent> = if !mentions.is_empty() {
             if mentions.iter().any(|m| m == "all") {
                 agents.clone()
             } else {
@@ -808,6 +1173,12 @@ impl AgoraHub {
                     .cloned()
                     .collect()
             }
+        } else if !live_busy_handles.is_empty() {
+            agents
+                .iter()
+                .filter(|a| live_busy_handles.iter().any(|h| h == &a.handle))
+                .cloned()
+                .collect()
         } else if room.collab_mode == CollabMode::Lead {
             let lead = room
                 .lead_agent_id
@@ -852,17 +1223,175 @@ impl AgoraHub {
             }
         };
 
-        if targets.is_empty() {
-            self.db.update_room_status(room_id, RoomStatus::Idle)?;
-            self.emit(HubEvent::RoomUpdated {
+        let mut idle_targets: Vec<Agent> = Vec::new();
+        let mut busy_targets: Vec<Agent> = Vec::new();
+        for t in targets {
+            if t.adapter_type != adapter::MCP_CLIENT && self.is_cli_agent_busy(room_id, &t.handle) {
+                busy_targets.push(t);
+            } else {
+                idle_targets.push(t);
+            }
+        }
+
+        // Enforce per-agent user follow-up queue cap (MAX_QUEUED_PER_AGENT = 3) before committing or queuing.
+        for t in &busy_targets {
+            if self.user_queued_count_for_agent(room_id, &t.handle) >= MAX_QUEUED_PER_AGENT {
+                return Err(anyhow!(
+                    "@{} 已有 {} 条待发送消息，请先等待完成或取消部分排队后再发",
+                    t.handle,
+                    MAX_QUEUED_PER_AGENT
+                ));
+            }
+        }
+
+        // Case A: ALL targets are currently busy -> defer DB insertion until the fastest agent finishes
+        // so the timeline stays strictly ordered (`Q1 -> Agent Reply -> Follow-up -> Next Turn`).
+        if idle_targets.is_empty() && !busy_targets.is_empty() {
+            let queue_id = new_id();
+            let now = now_ms();
+            let handles_label: Vec<String> =
+                busy_targets.iter().map(|a| format!("@{}", a.handle)).collect();
+            let shared = Arc::new(SharedQueuedPayload {
+                id: queue_id.clone(),
                 room_id: room_id.to_string(),
+                text: text.to_string(),
+                image_path: image_path.clone(),
+                reply_to_id: reply_to_id.clone(),
+                mentions: mentions.clone(),
+                posted_msg_id: Mutex::new(None),
+                chain_id: Mutex::new(None),
+                created_at: now,
             });
+            for target in &busy_targets {
+                self.enqueue_turn(
+                    room_id,
+                    QueuedTurn {
+                        shared: Arc::clone(&shared),
+                        target_handle: target.handle.clone(),
+                        prompt_override: None,
+                        is_handoff: false,
+                    },
+                );
+            }
+            info!(
+                "目标 {} 当前正在执行，已将补充消息加入待续跑队列（不打断当前任务）",
+                handles_label.join(" ")
+            );
+            return Ok(Message {
+                id: queue_id,
+                room_id: room_id.to_string(),
+                chain_id: None,
+                reply_to_id,
+                sender_handle: SENDER_HUMAN.to_string(),
+                msg_type: MsgType::StatusCapsule,
+                mentions,
+                summary_text: text.to_string(),
+                detail: Some(json!({ "queued": true, "targets": handles_label })),
+                is_resolved: false,
+                created_at: now,
+            });
+        }
+
+        // Case B: Idle targets (or mixed busy+idle, or no matched targets) -> commit message immediately.
+        let msg_id = new_id();
+        // Only close the previous room chain if no other runs are actively executing in this room.
+        if live_busy_handles.is_empty() {
+            if let Some(prev_cid) = self.active_chains.lock().unwrap().get(room_id).cloned() {
+                let _ = self.db.update_chain_status(&prev_cid, ChainStatus::Completed);
+            }
+        }
+        let chain_id = new_id();
+        let chain = TurnChain {
+            id: chain_id.clone(),
+            room_id: room_id.to_string(),
+            root_message_id: msg_id.clone(),
+            auto_hops: 0,
+            status: ChainStatus::Active,
+            pending_plan: None,
+            created_at: now_ms(),
+        };
+        self.db.create_chain(&chain)?;
+        self.active_chains
+            .lock()
+            .unwrap()
+            .insert(room_id.to_string(), chain_id.clone());
+
+        let msg = Message {
+            id: msg_id.clone(),
+            room_id: room_id.to_string(),
+            chain_id: Some(chain_id.clone()),
+            reply_to_id: reply_to_id.clone(),
+            sender_handle: SENDER_HUMAN.to_string(),
+            msg_type: MsgType::Chat,
+            mentions: mentions.clone(),
+            summary_text: text.to_string(),
+            detail: image_path
+                .as_ref()
+                .map(|p| json!({ "image_path": p })),
+            is_resolved: false,
+            created_at: now_ms(),
+        };
+        self.db.insert_message(&msg)?;
+        self.append_room_history(room_id, &msg);
+        let next_sum = update_rolling_summary_text(&room.rolling_summary, SENDER_HUMAN, text);
+        let _ = self.db.update_room_summary(room_id, &next_sum);
+        let fresh_room = self.db.get_room(room_id).ok().flatten().unwrap_or(room);
+
+        if idle_targets.is_empty() && busy_targets.is_empty() {
+            self.emit(HubEvent::MessageAdded {
+                room_id: room_id.to_string(),
+                message: msg.clone(),
+            });
+            self.reconcile_room_status(room_id);
             return Ok(msg);
         }
 
-        for target in targets.drain(..) {
+        self.db.update_room_status(room_id, RoomStatus::Running)?;
+        self.emit(HubEvent::MessageAdded {
+            room_id: room_id.to_string(),
+            message: msg.clone(),
+        });
+        self.emit(HubEvent::RoomUpdated {
+            room_id: room_id.to_string(),
+        });
+
+        // Queue any busy targets sharing this already-committed `msg_id` (zero kills, zero dupes)
+        if !busy_targets.is_empty() {
+            let handles_label: Vec<String> =
+                busy_targets.iter().map(|a| format!("@{}", a.handle)).collect();
+            let shared = Arc::new(SharedQueuedPayload {
+                id: new_id(),
+                room_id: room_id.to_string(),
+                text: text.to_string(),
+                image_path: image_path.clone(),
+                reply_to_id: reply_to_id.clone(),
+                mentions: mentions.clone(),
+                posted_msg_id: Mutex::new(Some(msg_id.clone())),
+                chain_id: Mutex::new(Some(chain_id.clone())),
+                created_at: now_ms(),
+            });
+            for target in &busy_targets {
+                self.enqueue_turn(
+                    room_id,
+                    QueuedTurn {
+                        shared: Arc::clone(&shared),
+                        target_handle: target.handle.clone(),
+                        prompt_override: None,
+                        is_handoff: false,
+                    },
+                );
+            }
+            info!(
+                "混合忙闲派发：忙碌成员 {} 已加入待续跑队列（共享消息 {}）",
+                handles_label.join(" "),
+                msg_id
+            );
+        }
+
+        // Dispatch idle targets immediately in parallel
+        for target in idle_targets {
             self.dispatch_to_agent_with_context(
-                &room,
+                &fresh_room,
                 target,
                 &chain_id,
                 text,
@@ -889,7 +1418,7 @@ impl AgoraHub {
 
     /// Full context-aware dispatcher: supports WeChat-style `reply_to_id` anchor window,
     /// `last_seen_seq` monotonic cursor, `WriteMode::Direct` auto-checkpointing,
-    /// Worktree clean hot-sync, and 3-state truthful MCP delivery.
+    /// Worktree clean hot-sync, busy-queue protection, and 3-state truthful MCP delivery.
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_to_agent_with_context(
         self: &Arc<Self>,
@@ -901,17 +1430,68 @@ impl AgoraHub {
         trigger_msg_id: Option<&str>,
         reply_to_id: Option<&str>,
     ) {
+        self.dispatch_to_agent_inner(
+            room,
+            agent,
+            chain_id,
+            prompt,
+            image_path,
+            trigger_msg_id,
+            reply_to_id,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_to_agent_inner(
+        self: &Arc<Self>,
+        room: &Room,
+        agent: Agent,
+        chain_id: &str,
+        prompt: &str,
+        image_path: Option<String>,
+        trigger_msg_id: Option<&str>,
+        reply_to_id: Option<&str>,
+        force_preempt: bool,
+    ) {
         if agent.adapter_type == adapter::MCP_CLIENT {
-            let recent = self
+            let cold_limit = room.cold_start_context_limit.clamp(2, 30) as usize;
+            let recent_raw = self
                 .db
-                .list_recent_substantive_messages(&room.id, 6)
-                .unwrap_or_default()
+                .list_recent_substantive_messages(&room.id, cold_limit + 2)
+                .unwrap_or_default();
+            let recent = recent_raw
                 .into_iter()
-                .map(|(_, m)| json!({ "sender": m.sender_handle, "text": m.summary_text }))
+                .filter(|(_, m)| trigger_msg_id.map(|t| t != m.id).unwrap_or(true))
+                .collect::<Vec<_>>();
+            let recent_keep = if recent.len() > cold_limit {
+                &recent[recent.len() - cold_limit..]
+            } else {
+                &recent[..]
+            };
+            let recent_json = recent_keep
+                .iter()
+                .enumerate()
+                .map(|(idx, (_, m))| {
+                    let is_recent = idx + 4 >= recent_keep.len();
+                    let body = if is_recent {
+                        Self::format_tiered_body(&m.summary_text, 1200)
+                    } else {
+                        let first_line = m
+                            .summary_text
+                            .lines()
+                            .find(|l| !is_boilerplate_line(l))
+                            .or_else(|| m.summary_text.lines().find(|l| !l.trim().is_empty()))
+                            .unwrap_or("")
+                            .trim();
+                        Self::format_tiered_body(first_line, 140)
+                    };
+                    json!({ "sender": m.sender_handle, "text": body })
+                })
                 .collect::<Vec<_>>();
             let quoted_window = reply_to_id.and_then(|rid| {
                 self.db
-                    .list_messages_around_id(&room.id, rid, 2, 2)
+                    .list_messages_around_id_filtered(&room.id, rid, 2, 2, true)
                     .ok()
                     .filter(|w| !w.is_empty())
                     .map(|w| {
@@ -921,7 +1501,7 @@ impl AgoraHub {
                                     "id": m.id,
                                     "is_anchor": m.id == rid,
                                     "sender": m.sender_handle,
-                                    "text": m.summary_text
+                                    "text": Self::format_tiered_body(&m.summary_text, if m.id == rid { 2500 } else { 800 })
                                 })
                             })
                             .collect::<Vec<_>>()
@@ -939,9 +1519,11 @@ impl AgoraHub {
                 "max_auto_hops": room.max_auto_hops,
                 "collab_mode": room.collab_mode.as_str(),
                 "anti_sycophancy": room.anti_sycophancy,
+                "pinned_context": room.pinned_context,
                 "rolling_summary": room.rolling_summary,
+                "history_hint": "若上述背景不足以准确作答，可调用 board_read(room_id, limit) 按需查阅更早群聊记录。",
                 "prompt": prompt,
-                "recent_context": recent
+                "recent_context": recent_json
             });
 
             self.agent_chains
@@ -954,6 +1536,7 @@ impl AgoraHub {
 
             if !has_listener && !is_busy_online {
                 // Truly offline: queue in inbox and post ONE concise notice.
+                warn!("MCP 成员 @{} 当前离线（待唤醒），任务已暂存收件箱", agent.handle);
                 self.notify_mcp_agent(&agent.handle, payload);
                 let _ = self.db.update_agent_status(&agent.id, AgentStatus::Idle);
                 let notice = Message {
@@ -989,6 +1572,7 @@ impl AgoraHub {
 
             if is_busy_online {
                 // Online & busy processing another turn: queue SILENTLY with ZERO error card spam!
+                info!("MCP 成员 @{} 当前处理中，新任务已静默进入 MCP 收件箱排队", agent.handle);
                 let _ = self.notify_mcp_agent(&agent.handle, payload);
                 return;
             }
@@ -998,6 +1582,11 @@ impl AgoraHub {
             let _ = self.db.update_agent_status(&agent.id, AgentStatus::Working);
             let delivered = self.notify_mcp_agent(&agent.handle, payload);
             if delivered {
+                info!(
+                    "已通过 MCP 实时投递任务给 @{}（上下文 {} 条）",
+                    agent.handle,
+                    recent_keep.len()
+                );
                 self.emit(HubEvent::AgentStatusChanged {
                     room_id: room.id.clone(),
                     agent_handle: agent.handle.clone(),
@@ -1007,6 +1596,7 @@ impl AgoraHub {
             } else {
                 // Listener vanished in the same microsecond; payload is safely in mcp_inbox,
                 // keep DB status Idle so it never gets stuck on "Working".
+                warn!("MCP 成员 @{} 投递瞬间断线，已自动转存收件箱", agent.handle);
                 let _ = self.db.update_agent_status(&agent.id, AgentStatus::Idle);
                 self.emit(HubEvent::AgentStatusChanged {
                     room_id: room.id.clone(),
@@ -1020,6 +1610,38 @@ impl AgoraHub {
             return;
         }
 
+        // Busy-queue protection for CLI / Remote / HTTP runners:
+        // Unless explicitly force-preempted (`steer_agent`), NEVER kill an in-flight run;
+        // enqueue into `pending_followups` so AI-to-AI handoffs & concurrent @mentions queue cleanly!
+        let cancel_key = format!("{}:{}", room.id, agent.handle);
+        if !force_preempt && self.cancels.lock().unwrap().contains_key(&cancel_key) {
+            let shared = Arc::new(SharedQueuedPayload {
+                id: new_id(),
+                room_id: room.id.clone(),
+                text: prompt.to_string(),
+                image_path,
+                reply_to_id: reply_to_id.map(|s| s.to_string()),
+                mentions: Vec::new(),
+                posted_msg_id: Mutex::new(trigger_msg_id.map(|s| s.to_string())),
+                chain_id: Mutex::new(Some(chain_id.to_string())),
+                created_at: now_ms(),
+            });
+            self.enqueue_turn(
+                &room.id,
+                QueuedTurn {
+                    shared,
+                    target_handle: agent.handle.clone(),
+                    prompt_override: Some(prompt.to_string()),
+                    is_handoff: true,
+                },
+            );
+            info!(
+                "协作接力目标 @{} 当前正在执行，已自动挂入待续跑队列（不强杀运行中任务）",
+                agent.handle
+            );
+            return;
+        }
+
         // CLI / Remote / HTTP runner
         let hub = Arc::clone(self);
         let room_clone = room.clone();
@@ -1028,13 +1650,10 @@ impl AgoraHub {
         let trigger_id_owned = trigger_msg_id.map(|s| s.to_string());
         let reply_id_owned = reply_to_id.map(|s| s.to_string());
         let run_id = new_id();
-        let cancel_key = format!("{}:{}", room.id, agent.handle);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let my_steered = Arc::new(AtomicBool::new(false));
         // Register cancel handle & agent-chain synchronously before spawning so an immediate
-        // `steer_agent` / `stop_room` call can cancel this run deterministically.
-        // If another run is already registered for `cancel_key`, signal it to stop before replacing
-        // so its `cancel_rx` never spins on `RecvError`.
+        // `stop_agent` / `stop_room` call can cancel this run deterministically.
         {
             let mut cancels = self.cancels.lock().unwrap();
             if let Some(prev) = cancels.insert(
@@ -1052,6 +1671,14 @@ impl AgoraHub {
             .lock()
             .unwrap()
             .insert(cancel_key.clone(), chain_id.clone());
+        // Flip status to Working synchronously so UI Working bar renders immediately on frame 1.
+        let _ = self.db.update_agent_status(&agent.id, AgentStatus::Working);
+        self.emit(HubEvent::AgentStatusChanged {
+            room_id: room.id.clone(),
+            agent_handle: agent.handle.clone(),
+            status: AgentStatus::Working,
+            label: "正在启动...".into(),
+        });
 
         tokio::spawn(async move {
             let cleanup_if_owner = |hub: &Arc<AgoraHub>,
@@ -1059,7 +1686,8 @@ impl AgoraHub {
                                     run_id: &str,
                                     agent_id: &str,
                                     room_id: &str,
-                                    handle: &str| {
+                                    handle: &str|
+             -> bool {
                 let is_owner = {
                     let mut map = hub.cancels.lock().unwrap();
                     if map.get(cancel_key).map(|h| h.run_id.as_str()) == Some(run_id) {
@@ -1079,6 +1707,7 @@ impl AgoraHub {
                     });
                     hub.reconcile_room_status(room_id);
                 }
+                is_owner
             };
 
             // Prepare working directory:
@@ -1128,12 +1757,30 @@ impl AgoraHub {
                 AgoraHub::room_sandbox_dir(&room_clone.id)
             };
 
-            let (context_prompt, delivered_seq) = hub.build_agent_context_prompt(
+            let (context_prompt, delivered_seq, ctx_stats) = hub.build_agent_context_with_stats(
                 &room_clone,
                 &agent,
                 trigger_id_owned.as_deref(),
                 reply_id_owned.as_deref(),
                 &prompt,
+            );
+            info!(
+                mode = ctx_stats.mode,
+                adapter = agent.adapter_type.as_str(),
+                write_mode = agent.write_mode.as_str(),
+                pinned_chars = ctx_stats.pinned_chars,
+                summary_chars = ctx_stats.summary_chars,
+                history_count = ctx_stats.history_count,
+                history_chars = ctx_stats.history_chars,
+                quoted_count = ctx_stats.quoted_count,
+                delivered_seq = ctx_stats.delivered_seq,
+                history_file_hint = ctx_stats.history_file_hint,
+                "派发任务给 @{}（{} · 注入 {} 条上下文共 {} 字 · seq={}）",
+                agent.handle,
+                ctx_stats.mode,
+                ctx_stats.history_count,
+                ctx_stats.history_chars + ctx_stats.pinned_chars + ctx_stats.summary_chars,
+                ctx_stats.delivered_seq
             );
 
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
@@ -1145,6 +1792,25 @@ impl AgoraHub {
                     .get("strict_review")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+            // Precompute full cold-start fallback prompt for warm stateful sessions so if `--resume`
+            // fails (expired/paused/moved cwd) and Hermes self-heals into a fresh session, it still
+            // receives complete room briefing + recent history + `chat_history.md` hint!
+            let cold_start_fallback_prompt = if ctx_stats.mode == "热游标" {
+                let mut cold_agent = agent.clone();
+                cold_agent.external_session_id = None;
+                cold_agent.last_seen_seq = 0;
+                let (cold_prompt, _) = hub.build_agent_context_prompt(
+                    &room_clone,
+                    &cold_agent,
+                    trigger_id_owned.as_deref(),
+                    reply_id_owned.as_deref(),
+                    &prompt,
+                );
+                Some(cold_prompt)
+            } else {
+                None
+            };
+
             let req = RunRequest {
                 agent: agent.clone(),
                 room_id: room_clone.id.clone(),
@@ -1155,6 +1821,7 @@ impl AgoraHub {
                 max_turns: 24,
                 run_budget_secs: 600,
                 anti_sycophancy: strict_for_agent,
+                cold_start_fallback_prompt,
             };
 
             let runner_handle = if let Some(remote_node_id) = agent
@@ -1302,6 +1969,7 @@ impl AgoraHub {
 
             let mut trace_items: Vec<Value> = Vec::new();
             let mut streamed_text = String::new();
+            let mut finished_normally = false;
             while let Some(ev) = ev_rx.recv().await {
                 match ev {
                     AgentEvent::StatusChanged { status, label } => {
@@ -1323,9 +1991,8 @@ impl AgoraHub {
                         });
                     }
                     AgentEvent::SessionId { session_id } => {
-                        let _ = hub
-                            .db
-                            .update_agent_session(&agent.id, Some(&session_id));
+                        let sid = (!session_id.trim().is_empty()).then_some(session_id.as_str());
+                        let _ = hub.db.update_agent_session(&agent.id, sid);
                     }
                     AgentEvent::Usage {
                         input_tokens,
@@ -1349,21 +2016,19 @@ impl AgoraHub {
                         }
                     }
                     AgentEvent::DecisionRequested { reason, options } => {
-                        if let Ok(card) = hub.post_decision_card(
-                            &room_clone.id,
-                            &chain_id,
-                            &agent.handle,
-                            &reason,
-                            options,
-                        ) {
-                            let card_seq = hub
-                                .db
-                                .get_message_seq(&card.id)
-                                .ok()
-                                .flatten()
-                                .unwrap_or(delivered_seq)
-                                .max(delivered_seq);
-                            let _ = hub.db.advance_agent_seen_seq(&agent.id, card_seq);
+                        warn!("@{} 请求人工决策：{}", agent.handle, reason);
+                        if hub
+                            .post_decision_card(
+                                &room_clone.id,
+                                &chain_id,
+                                &agent.handle,
+                                &reason,
+                                options,
+                            )
+                            .is_ok()
+                        {
+                            // Advance cursor strictly to `delivered_seq` so faster peers' messages are never skipped!
+                            let _ = hub.db.advance_agent_seen_seq(&agent.id, delivered_seq);
                         }
                         // For remote mesh runs, DecisionRequested ends the turn cleanly without hanging for FinalReply.
                         if let Some(tid) = remote_task_id.take() {
@@ -1375,6 +2040,7 @@ impl AgoraHub {
                         }
                     }
                     AgentEvent::FinalReply { summary, mentions } => {
+                        finished_normally = true;
                         // Universal Git-Ref Checkpoint AFTER agent finishes modifying main repo or worktree
                         if let Some(ref cp_key) = active_checkpoint_key {
                             let _ = worktree::create_checkpoint(
@@ -1412,15 +2078,19 @@ impl AgoraHub {
                             created_at: now_ms(),
                         };
                         let _ = hub.db.insert_message(&msg);
-                        // Commit monotonic read cursor ONLY after agent successfully consumed this turn!
-                        let reply_seq = hub
-                            .db
-                            .get_message_seq(&reply_id)
-                            .ok()
-                            .flatten()
-                            .unwrap_or(delivered_seq)
-                            .max(delivered_seq);
-                        let _ = hub.db.advance_agent_seen_seq(&agent.id, reply_seq);
+                        hub.append_room_history(&room_clone.id, &msg);
+                        // Commit monotonic read cursor STRICTLY to `delivered_seq` (the highest rowid
+                        // actually consumed before this turn started), NEVER jumping to `reply_seq`!
+                        // Guarantees slow agents never skip messages posted by fast peers while thinking.
+                        let _ = hub.db.advance_agent_seen_seq(&agent.id, delivered_seq);
+
+                        info!(
+                            "@{} 完成回复（{} 字，{} 次工具调用，已提交游标 seq={}）",
+                            agent.handle,
+                            summary.chars().count(),
+                            trace_items.len(),
+                            delivered_seq
+                        );
 
                         hub.emit(HubEvent::MessageAdded {
                             room_id: room_clone.id.clone(),
@@ -1431,7 +2101,14 @@ impl AgoraHub {
                         });
 
                         // Auto-handoff to mentioned peer agents within configurable max_auto_hops
-                        hub.maybe_auto_handoff(&room_clone.id, &chain_id, &agent.handle, &summary, &mentions);
+                        hub.maybe_auto_handoff(
+                            &room_clone.id,
+                            &chain_id,
+                            &agent.handle,
+                            &summary,
+                            &mentions,
+                            Some(&reply_id),
+                        );
 
                         // For remote mesh runs, complete immediately so the cancel watcher and sink release cleanly.
                         if let Some(tid) = remote_task_id.take() {
@@ -1443,11 +2120,25 @@ impl AgoraHub {
                         }
                     }
                     AgentEvent::Error { message } => {
+                        let is_user_abort = message.contains("中止");
+                        if is_user_abort {
+                            warn!("@{} 任务已中止：{}", agent.handle, message);
+                        } else {
+                            error!("@{} 执行异常：{}", agent.handle, message);
+                        }
+                        // Killing/timing out a Hermes CLI run leaves its local SQLite session in `paused`
+                        // state (exit code 3 on next `--resume`). Proactively clear external_session_id!
+                        if agent.adapter_type == adapter::CLI_HERMES
+                            && (is_user_abort || message.contains("熔断") || message.contains("paused"))
+                        {
+                            let _ = hub.db.update_agent_session(&agent.id, None);
+                        }
                         // Suppress noisy `[异常] 任务已被用户中止` when cleanly superseded by mid-task steering!
                         if !my_steered.load(Ordering::SeqCst) {
                             let partial = streamed_text.trim();
                             if !partial.is_empty() {
-                                // Preserve partial streamed output instead of letting it evaporate on timeout/abort!
+                                // Preserve partial streamed output as a formal message with `interrupted: true`
+                                // so content is NEVER lost when user clicks Stop or on timeout!
                                 let partial_msg = Message {
                                     id: new_id(),
                                     room_id: room_clone.id.clone(),
@@ -1456,16 +2147,19 @@ impl AgoraHub {
                                     sender_handle: agent.handle.clone(),
                                     msg_type: MsgType::Chat,
                                     mentions: vec![],
-                                    summary_text: format!("{partial}\n\n---\n*（未完成草稿 · {message}）*"),
-                                    detail: if trace_items.is_empty() {
-                                        None
-                                    } else {
-                                        Some(json!({ "trace": trace_items, "partial": true }))
-                                    },
+                                    summary_text: partial.to_string(),
+                                    detail: Some(json!({
+                                        "trace": trace_items,
+                                        "partial": true,
+                                        "interrupted": true,
+                                        "interrupt_reason": message,
+                                    })),
                                     is_resolved: false,
                                     created_at: now_ms(),
                                 };
                                 let _ = hub.db.insert_message(&partial_msg);
+                                hub.append_room_history(&room_clone.id, &partial_msg);
+                                let _ = hub.db.advance_agent_seen_seq(&agent.id, delivered_seq);
                                 hub.emit(HubEvent::MessageAdded {
                                     room_id: room_clone.id.clone(),
                                     message: partial_msg,
@@ -1500,7 +2194,7 @@ impl AgoraHub {
                 let _ = tx.send(());
             }
             let _ = runner_handle.await;
-            cleanup_if_owner(
+            let is_owner = cleanup_if_owner(
                 &hub,
                 &cancel_key,
                 &run_id,
@@ -1508,6 +2202,21 @@ impl AgoraHub {
                 &room_clone.id,
                 &agent.handle,
             );
+            // Only the owning run may drain or clear the agent's follow-up queue; a superseded or
+            // already-stopped dying run must NEVER wipe a freshly-started run's queue!
+            if is_owner {
+                if finished_normally {
+                    hub.drain_next_queued_turn(&room_clone.id, &agent.handle);
+                } else {
+                    let dropped = hub.clear_agent_queue(&room_clone.id, &agent.handle);
+                    if dropped > 0 {
+                        warn!(
+                            "@{} 本轮未正常完成，已取消其后续 {} 条待续跑排队消息",
+                            agent.handle, dropped
+                        );
+                    }
+                }
+            }
         });
     }
 
@@ -1519,6 +2228,7 @@ impl AgoraHub {
         sender: &str,
         content: &str,
         mentions: &[String],
+        source_msg_id: Option<&str>,
     ) {
         let Ok(Some(room)) = self.db.get_room(room_id) else {
             return;
@@ -1542,6 +2252,10 @@ impl AgoraHub {
                 .map(|a| format!("@{}", a.handle))
                 .collect::<Vec<_>>()
                 .join(" ");
+            warn!(
+                "协作自动轮数已达上限 ({})，已暂停 @{sender} 向 {names} 的自动转交并等待人工确认",
+                room.max_auto_hops
+            );
             let target_handles: Vec<String> =
                 next_targets.iter().map(|a| a.handle.clone()).collect();
             let _ = self.post_decision_card_with_extra(
@@ -1578,8 +2292,17 @@ impl AgoraHub {
         }
 
         for target in next_targets {
+            info!("自动协作转交：@{sender} -> @{}（第 {hops}/{} 轮）", target.handle, room.max_auto_hops);
             let forwarded = format!("来自 @{sender} 的协作消息：\n{content}");
-            self.dispatch_to_agent(&room, target, chain_id, &forwarded, None);
+            self.dispatch_to_agent_with_context(
+                &room,
+                target,
+                chain_id,
+                &forwarded,
+                None,
+                source_msg_id,
+                None,
+            );
         }
     }
 
@@ -1977,7 +2700,7 @@ impl AgoraHub {
         });
 
         let steering_prompt = format!("【人工实时纠偏指令】\n{instruction}");
-        self.dispatch_to_agent_with_context(
+        self.dispatch_to_agent_inner(
             &room,
             agent,
             &chain_id,
@@ -1985,8 +2708,61 @@ impl AgoraHub {
             None,
             Some(&notice_id),
             None,
+            true,
         );
         Ok(())
+    }
+
+    /// Precisely stop ONE running agent in a room without disturbing other concurrent agents.
+    /// Preserves any streamed output via `AgentEvent::Error` handler, clears its own queue/inbox,
+    /// resets Hermes paused session, and reconciles room status accurately.
+    pub fn stop_agent(&self, room_id: &str, agent_handle: &str) -> Result<bool> {
+        let handle_lower = agent_handle.trim().to_ascii_lowercase();
+        let key = format!("{room_id}:{handle_lower}");
+        let mut stopped = false;
+        // Remove cancel handle synchronously so a brand-new message sent immediately after Stop
+        // starts fresh instead of queuing behind the dying process (and the dying run sees is_owner=false).
+        if let Some(handle) = self.cancels.lock().unwrap().remove(&key) {
+            let _ = handle.cancel_tx.send(true);
+            stopped = true;
+        }
+        let dropped_q = self.clear_agent_queue(room_id, &handle_lower);
+        {
+            let mut inbox = self.mcp_inbox.lock().unwrap();
+            if let Some(q) = inbox.get_mut(&handle_lower) {
+                let before = q.len();
+                q.retain(|v| v.get("room_id").and_then(|r| r.as_str()) != Some(room_id));
+                if q.len() < before {
+                    stopped = true;
+                }
+            }
+        }
+        if let Ok(Some(agent)) = self.db.get_agent_by_handle(room_id, &handle_lower) {
+            if agent.adapter_type == adapter::CLI_HERMES {
+                let _ = self.db.update_agent_session(&agent.id, None);
+            }
+            if matches!(agent.status, AgentStatus::Working | AgentStatus::Thinking) {
+                let _ = self.db.update_agent_status(&agent.id, AgentStatus::Idle);
+                self.emit(HubEvent::AgentStatusChanged {
+                    room_id: room_id.to_string(),
+                    agent_handle: agent.handle.clone(),
+                    status: AgentStatus::Idle,
+                    label: "已中止".into(),
+                });
+                stopped = true;
+            }
+        }
+        if stopped || dropped_q > 0 {
+            warn!(
+                "已单独中止 @{handle_lower}（清理待续跑队列 {dropped_q} 条）"
+            );
+        }
+        self.reconcile_room_status(room_id);
+        self.emit(HubEvent::NodesUpdated);
+        self.emit(HubEvent::RoomUpdated {
+            room_id: room_id.to_string(),
+        });
+        Ok(stopped)
     }
 
     /// Abort all running tasks in a room (triggers Job Object termination + resets stuck GUI/CLI states).
@@ -1994,14 +2770,20 @@ impl AgoraHub {
         let prefix = format!("{room_id}:");
         let mut count = 0;
         {
-            let map = self.cancels.lock().unwrap();
-            for (k, handle) in map.iter() {
-                if k.starts_with(&prefix) {
+            let mut map = self.cancels.lock().unwrap();
+            let keys: Vec<String> = map
+                .keys()
+                .filter(|k| k.starts_with(&prefix))
+                .cloned()
+                .collect();
+            for k in keys {
+                if let Some(handle) = map.remove(&k) {
                     let _ = handle.cancel_tx.send(true);
                     count += 1;
                 }
             }
         }
+        let dropped_q = self.clear_room_queues(room_id);
         // Purge queued MCP inbox payloads targeting this room so stale prompts don't fire later.
         {
             let mut inbox = self.mcp_inbox.lock().unwrap();
@@ -2009,10 +2791,14 @@ impl AgoraHub {
                 q.retain(|v| v.get("room_id").and_then(|r| r.as_str()) != Some(room_id));
             }
         }
-        // Reset any stuck Working/Thinking agents (including external GUI MCP clients) back to Idle.
+        // Reset any stuck Working/Thinking agents (including external GUI MCP clients) back to Idle,
+        // and proactively clear Hermes paused sessions for cancelled runs.
         if let Ok(agents) = self.db.list_agents(room_id) {
             for a in agents {
                 if matches!(a.status, AgentStatus::Working | AgentStatus::Thinking) {
+                    if a.adapter_type == adapter::CLI_HERMES {
+                        let _ = self.db.update_agent_session(&a.id, None);
+                    }
                     let _ = self.db.update_agent_status(&a.id, AgentStatus::Idle);
                     self.emit(HubEvent::AgentStatusChanged {
                         room_id: room_id.to_string(),
@@ -2023,6 +2809,9 @@ impl AgoraHub {
                 }
             }
         }
+        if count > 0 || dropped_q > 0 {
+            warn!("已全部中止房间 {room_id} 中 {count} 个运行任务（清理排队 {dropped_q} 条）");
+        }
         let _ = self.db.update_room_status(room_id, RoomStatus::Idle);
         self.emit(HubEvent::NodesUpdated);
         self.emit(HubEvent::RoomUpdated {
@@ -2032,7 +2821,8 @@ impl AgoraHub {
     }
 
     /// Clear all messages & chains for a room AND purge in-memory transient state
-    /// (`mcp_inbox`, `active_chains`, `agent_chains`) to prevent stale FK 787 errors.
+    /// (`mcp_inbox`, `pending_followups`, `active_chains`, `agent_chains`, `chat_history.md`)
+    /// to prevent stale FK 787 errors or old transcript leakage.
     pub fn clear_room_messages(&self, room_id: &str) -> Result<()> {
         let _ = self.stop_room(room_id);
         let prefix = format!("{room_id}:");
@@ -2041,11 +2831,29 @@ impl AgoraHub {
             .lock()
             .unwrap()
             .retain(|k, _| !k.starts_with(&prefix));
+        Self::clear_room_history(room_id);
         self.db.clear_room_messages(room_id)?;
+        info!("已清空房间 {room_id} 的全部消息记录、上下文游标与本地历史文件");
         self.emit(HubEvent::NodesUpdated);
         self.emit(HubEvent::RoomUpdated {
             room_id: room_id.to_string(),
         });
+        Ok(())
+    }
+
+    /// Safely delete a room: stop active runs, clear queues/history file, and remove from DB.
+    pub fn delete_room(&self, room_id: &str) -> Result<()> {
+        let _ = self.stop_room(room_id);
+        let prefix = format!("{room_id}:");
+        self.active_chains.lock().unwrap().remove(room_id);
+        self.agent_chains
+            .lock()
+            .unwrap()
+            .retain(|k, _| !k.starts_with(&prefix));
+        Self::clear_room_history(room_id);
+        self.db.delete_room(room_id)?;
+        info!("已删除工作区 {room_id}");
+        self.emit(HubEvent::NodesUpdated);
         Ok(())
     }
 
@@ -2424,6 +3232,7 @@ impl AgoraHub {
                     max_turns,
                     run_budget_secs,
                     anti_sycophancy,
+                    cold_start_fallback_prompt: None,
                 };
                 let hub = Arc::clone(self);
                 tokio::spawn(async move {
@@ -2929,6 +3738,12 @@ impl AgoraHub {
                     created_at: now_ms(),
                 };
                 self.db.insert_message(&msg)?;
+                self.append_room_history(room_id, &msg);
+                if let Ok(Some(cur_room)) = self.db.get_room(room_id) {
+                    let next_sum =
+                        update_rolling_summary_text(&cur_room.rolling_summary, &sender, content);
+                    let _ = self.db.update_room_summary(room_id, &next_sum);
+                }
                 self.touch_mcp_presence(&sender);
                 // Reset MCP sender back to Idle & advance its read watermark
                 if let Ok(Some(sender_agent)) = self.db.get_agent_by_handle(room_id, &sender) {
@@ -2943,6 +3758,10 @@ impl AgoraHub {
                         label: "空闲".into(),
                     });
                 }
+                info!(
+                    "MCP 成员 @{sender} 完成回复（{} 字）",
+                    content.chars().count()
+                );
                 self.emit(HubEvent::MessageAdded {
                     room_id: room_id.to_string(),
                     message: msg.clone(),
@@ -2959,7 +3778,14 @@ impl AgoraHub {
                         Some(cid) => cid,
                         None => self.ensure_valid_chain_id(room_id, &msg.id, None),
                     };
-                    self.maybe_auto_handoff(room_id, &handoff_cid, &sender, content, &handoff_mentions);
+                    self.maybe_auto_handoff(
+                        room_id,
+                        &handoff_cid,
+                        &sender,
+                        content,
+                        &handoff_mentions,
+                        Some(&msg.id),
+                    );
                 }
                 Ok(json!({ "ok": true, "message_id": msg.id, "mentions": mentions }))
             }
@@ -3684,6 +4510,7 @@ mod tests {
             "agy",
             "please implement",
             &["peer-mcp".to_string()],
+            None,
         );
 
         let msgs = hub.db.list_messages(&room.id, 20, None).unwrap();
@@ -3868,5 +4695,298 @@ mod tests {
         assert_eq!(latest_25.len(), 25);
         assert_eq!(latest_25.first().unwrap().1.summary_text, "msg #6");
         assert_eq!(latest_25.last().unwrap().1.summary_text, "msg #30");
+    }
+
+    #[tokio::test]
+    async fn option2_queueing_mixed_busy_idle_and_per_agent_stop_work() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let hub = AgoraHub::new(db);
+        let room = hub.create_room_with_defaults("queue-opt2-test", "").unwrap();
+
+        let make_cli = |handle: &str, sid: Option<&str>| Agent {
+            id: new_id(),
+            room_id: room.id.clone(),
+            handle: handle.into(),
+            display_name: handle.into(),
+            adapter_type: adapter::CLI_HERMES.into(),
+            model: None,
+            reasoning: None,
+            write_mode: WriteMode::ReadOnly,
+            system_prompt: String::new(),
+            external_session_id: sid.map(|s| s.into()),
+            adapter_config: json!({}),
+            capabilities: json!({}),
+            status: AgentStatus::Idle,
+            last_seen_seq: 0,
+        };
+        let w1 = make_cli("busy-one", Some("sess-paused-1"));
+        let w2 = make_cli("busy-two", Some("sess-2"));
+        let idle_mcp = Agent {
+            id: new_id(),
+            room_id: room.id.clone(),
+            handle: "new-ide".into(),
+            display_name: "New IDE".into(),
+            adapter_type: adapter::MCP_CLIENT.into(),
+            model: None,
+            reasoning: None,
+            write_mode: WriteMode::ReadOnly,
+            system_prompt: String::new(),
+            external_session_id: None,
+            adapter_config: json!({}),
+            capabilities: json!({}),
+            status: AgentStatus::Idle,
+            last_seen_seq: 0,
+        };
+        hub.db.upsert_agent(&w1).unwrap();
+        hub.db.upsert_agent(&w2).unwrap();
+        hub.db.upsert_agent(&idle_mcp).unwrap();
+
+        // Mark both CLI agents actively running
+        let (tx1, rx1) = watch::channel(false);
+        let (tx2, rx2) = watch::channel(false);
+        hub.db.update_agent_status(&w1.id, AgentStatus::Working).unwrap();
+        hub.db.update_agent_status(&w2.id, AgentStatus::Working).unwrap();
+        hub.db.update_room_status(&room.id, RoomStatus::Running).unwrap();
+        hub.cancels.lock().unwrap().insert(
+            format!("{}:busy-one", room.id),
+            ActiveRunHandle {
+                run_id: "run-1".into(),
+                cancel_tx: tx1,
+                steered: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        hub.cancels.lock().unwrap().insert(
+            format!("{}:busy-two", room.id),
+            ActiveRunHandle {
+                run_id: "run-2".into(),
+                cancel_tx: tx2,
+                steered: Arc::new(AtomicBool::new(false)),
+            },
+        );
+
+        // 1) Pure-busy follow-up with quote: must NOT kill either agent and must NOT prematurely insert DB bubble!
+        let before_msgs = hub.db.list_messages(&room.id, 50, None).unwrap().len();
+        let queued_res = hub
+            .post_human_message_with_reply(
+                &room.id,
+                "那你核对下",
+                None,
+                Some("quoted-anchor-id".into()),
+            )
+            .unwrap();
+        assert_eq!(queued_res.detail.as_ref().unwrap()["queued"], true);
+        assert!(!*rx1.borrow(), "Option 2 must NEVER kill busy-one on follow-up");
+        assert!(!*rx2.borrow(), "Option 2 must NEVER kill busy-two on follow-up");
+        assert_eq!(
+            hub.db.list_messages(&room.id, 50, None).unwrap().len(),
+            before_msgs,
+            "Pure-busy follow-up must stay out of DB until first agent finishes (prevents timeline inversion)"
+        );
+        let qlist = hub.list_queued_messages(&room.id);
+        assert_eq!(qlist.len(), 1);
+        assert_eq!(qlist[0].reply_to_id.as_deref(), Some("quoted-anchor-id"));
+        assert_eq!(qlist[0].target_handles.len(), 2);
+
+        // Cancel queued message cleanly
+        assert!(hub.cancel_queued_message(&room.id, &qlist[0].id));
+        assert!(hub.list_queued_messages(&room.id).is_empty());
+
+        // Verify MAX_QUEUED_PER_AGENT (3) cap rejects a 4th queued message cleanly
+        for i in 1..=MAX_QUEUED_PER_AGENT {
+            let res = hub
+                .post_human_message(&room.id, &format!("排队消息 {i}"), None)
+                .unwrap();
+            assert_eq!(res.detail.as_ref().unwrap()["queued"], true);
+        }
+        let overflow = hub.post_human_message(&room.id, "第4条超限", None);
+        assert!(overflow.is_err(), "4th queued follow-up must be rejected by MAX_QUEUED_PER_AGENT=3");
+        for q in hub.list_queued_messages(&room.id) {
+            assert!(hub.cancel_queued_message(&room.id, &q.id));
+        }
+        assert!(hub.list_queued_messages(&room.id).is_empty());
+
+        // 2) Mixed busy + idle (`@busy-one @new-ide`): commits ONE human message immediately,
+        //    does NOT kill busy-one, queues busy-one sharing posted_msg_id!
+        let mixed = hub
+            .post_human_message(&room.id, "@busy-one @new-ide 混合并发测试", None)
+            .unwrap();
+        assert!(!*rx1.borrow(), "Mixed busy+idle must NEVER kill busy-one");
+        assert_eq!(hub.list_queued_messages(&room.id).len(), 1);
+        assert!(hub.db.get_message_by_id(&mixed.id).unwrap().is_some());
+
+        // 3) Per-agent stop_agent("busy-one"): cancels ONLY busy-one, clears its Hermes paused session
+        //    & queue, while busy-two stays untouched and room remains Running!
+        assert!(hub.stop_agent(&room.id, "busy-one").unwrap());
+        assert!(*rx1.borrow(), "stop_agent must cancel busy-one");
+        assert!(!*rx2.borrow(), "stop_agent must NOT cancel busy-two");
+        assert!(
+            !hub.is_cli_agent_busy(&room.id, "busy-one"),
+            "stop_agent must synchronously release cancel_key so an immediate new message starts fresh"
+        );
+        assert!(hub.is_cli_agent_busy(&room.id, "busy-two"));
+        let w1_after = hub.db.get_agent_by_handle(&room.id, "busy-one").unwrap().unwrap();
+        assert!(w1_after.external_session_id.is_none(), "Hermes paused session must be cleared on stop");
+        assert!(hub.list_queued_messages(&room.id).is_empty(), "busy-one queue must be cleared on stop");
+        let room_after = hub.db.get_room(&room.id).unwrap().unwrap();
+        assert_eq!(room_after.status, RoomStatus::Running, "room must stay Running while busy-two is active");
+    }
+
+    #[tokio::test]
+    async fn concurrent_delivered_seq_and_cold_start_config_and_history_file_work() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let hub = AgoraHub::new(db);
+        let room = hub.create_room_with_defaults("cursor-cold-test", "").unwrap();
+        hub.db
+            .update_room_context(&room.id, "严禁修改数据库旧字段", "- [需求] @human: 排查内存泄漏", 4)
+            .unwrap();
+
+        let cid = new_id();
+        hub.db
+            .create_chain(&TurnChain {
+                id: cid.clone(),
+                room_id: room.id.clone(),
+                root_message_id: "r0".into(),
+                auto_hops: 0,
+                status: ChainStatus::Active,
+                pending_plan: None,
+                created_at: now_ms(),
+            })
+            .unwrap();
+
+        let insert_msg = |id: &str, sender: &str, text: &str| {
+            let m = Message {
+                id: id.into(),
+                room_id: room.id.clone(),
+                chain_id: Some(cid.clone()),
+                reply_to_id: None,
+                sender_handle: sender.into(),
+                msg_type: MsgType::Chat,
+                mentions: vec![],
+                summary_text: text.into(),
+                detail: None,
+                is_resolved: false,
+                created_at: now_ms(),
+            };
+            hub.db.insert_message(&m).unwrap();
+            hub.append_room_history(&room.id, &m);
+            hub.db.get_message_seq(id).unwrap().unwrap()
+        };
+
+        // Simulate fast peer A vs slow peer B concurrency:
+        // seq_q1 -> A replies (seq_a1) -> user followup (seq_u2) -> A replies (seq_a2) -> B finishes Turn 1 (seq_b1)
+        let seq_q1 = insert_msg("q1", "human", "问题1：分析系统并发");
+        let _sys_noise = insert_msg("sys1", "system", "[异常] 模拟报错噪音");
+        let _seq_a1 = insert_msg("a1", "fast-a", "A第1轮结论：发现锁竞态");
+        let _seq_u2 = insert_msg("u2", "human", "那你核对下");
+        let _seq_a2 = insert_msg("a2", "fast-a", "A第2轮结论：已定位第42行");
+        let seq_b1 = insert_msg("b1", "slow-b", "B第1轮慢回复");
+
+        let slow_b = Agent {
+            id: new_id(),
+            room_id: room.id.clone(),
+            handle: "slow-b".into(),
+            display_name: "Slow B".into(),
+            adapter_type: adapter::CLI_HERMES.into(),
+            model: None,
+            reasoning: None,
+            write_mode: WriteMode::ReadOnly,
+            system_prompt: String::new(),
+            external_session_id: Some("sess-b".into()),
+            adapter_config: json!({}),
+            capabilities: json!({}),
+            status: AgentStatus::Idle,
+            // B committed `delivered_seq = seq_q1` (NOT `seq_b1`)!
+            last_seen_seq: seq_q1,
+        };
+        hub.db.upsert_agent(&slow_b).unwrap();
+        hub.db.update_agent_session(&slow_b.id, Some("sess-b")).unwrap();
+        hub.db.advance_agent_seen_seq(&slow_b.id, seq_q1).unwrap();
+
+        let refreshed_room = hub.db.get_room(&room.id).unwrap().unwrap();
+        let refreshed_b = hub.db.get_agent_by_handle(&room.id, "slow-b").unwrap().unwrap();
+
+        // Turn 2 for slow-b triggered by `u2`: must see A's Turn 1 & Turn 2, exclude self (`b1`) & trigger (`u2`),
+        // and advance delivered_seq cleanly to `seq_b1`!
+        let (ctx_b, deliv_b, stats_b) = hub.build_agent_context_with_stats(
+            &refreshed_room,
+            &refreshed_b,
+            Some("u2"),
+            None,
+            "那你核对下",
+        );
+        assert_eq!(stats_b.mode, "热游标");
+        assert!(ctx_b.contains("A第1轮结论"), "slow agent must see fast peer Turn 1");
+        assert!(ctx_b.contains("A第2轮结论"), "slow agent must see fast peer Turn 2");
+        assert!(!ctx_b.contains("B第1轮慢回复"), "slow agent must NOT re-read its own reply");
+        assert!(!ctx_b.contains("模拟报错噪音"), "system noise must be filtered");
+        assert!(ctx_b.contains("严禁修改数据库旧字段"), "pinned_context must be included");
+        assert_eq!(deliv_b, seq_b1, "delivered_seq must advance cleanly to latest inspected seq");
+
+        // Now test a brand-new local agent joining mid-conversation (cold start, limit=4):
+        let local_new = Agent {
+            id: new_id(),
+            room_id: room.id.clone(),
+            handle: "new-local".into(),
+            display_name: "New Local".into(),
+            adapter_type: adapter::CLI_HERMES.into(),
+            model: None,
+            reasoning: None,
+            write_mode: WriteMode::ReadOnly,
+            system_prompt: String::new(),
+            external_session_id: None,
+            adapter_config: json!({}),
+            capabilities: json!({}),
+            status: AgentStatus::Idle,
+            last_seen_seq: 0,
+        };
+        let (ctx_new, _, stats_new) = hub.build_agent_context_with_stats(
+            &refreshed_room,
+            &local_new,
+            None,
+            None,
+            "帮我复查一下",
+        );
+        assert_eq!(stats_new.mode, "冷启动");
+        assert_eq!(stats_new.history_count, 4, "cold-start must honor room.cold_start_context_limit=4");
+        assert!(stats_new.history_file_hint, "local cold-start agent must receive chat_history.md hint");
+        assert!(ctx_new.contains("chat_history.md"));
+        assert!(ctx_new.contains("严禁修改数据库旧字段"));
+        assert!(!ctx_new.contains("模拟报错噪音"));
+
+        // Remote cold-start agent must NOT receive local chat_history.md path!
+        let mut remote_new = local_new.clone();
+        remote_new.handle = "new-remote".into();
+        remote_new.adapter_config = json!({ "node_id": "remote-mac" });
+        let (ctx_remote, _, stats_remote) = hub.build_agent_context_with_stats(
+            &refreshed_room,
+            &remote_new,
+            None,
+            None,
+            "远端复查",
+        );
+        assert!(!stats_remote.history_file_hint);
+        assert!(!ctx_remote.contains("chat_history.md"));
+
+        // Warm agent offline for >= 25 messages must ALSO receive rolling_summary + chat_history.md hint!
+        for i in 1..=26 {
+            insert_msg(&format!("overflow-{i}"), "human", &format!("离线期间第 {i} 条讨论"));
+        }
+        let refreshed_room2 = hub.db.get_room(&room.id).unwrap().unwrap();
+        let (ctx_overflow, _, stats_overflow) = hub.build_agent_context_with_stats(
+            &refreshed_room2,
+            &refreshed_b,
+            None,
+            None,
+            "刚上线回来",
+        );
+        assert_eq!(stats_overflow.mode, "热游标");
+        assert!(stats_overflow.history_file_hint, "warm agent missing >=25 msgs must get chat_history.md hint");
+        assert!(ctx_overflow.contains("chat_history.md"));
+        assert!(ctx_overflow.contains("排查内存泄漏"));
+
+        // Clearing room messages must remove chat_history.md so no old transcript leaks
+        assert!(AgoraHub::room_history_file(&room.id).is_file());
+        hub.clear_room_messages(&room.id).unwrap();
+        assert!(!AgoraHub::room_history_file(&room.id).is_file());
     }
 }

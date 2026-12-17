@@ -27,6 +27,8 @@ export interface Room {
   max_auto_hops: number;
   anti_sycophancy: boolean;
   rolling_summary: string;
+  pinned_context?: string;
+  cold_start_context_limit?: number;
   worktree_env_files: string[];
   local_only: boolean;
   status: RoomStatus;
@@ -111,6 +113,16 @@ export interface BootstrapPayload {
   pending_count: number;
 }
 
+export interface QueuedMessageInfo {
+  id: string;
+  room_id: string;
+  target_handles: string[];
+  text: string;
+  image_path: string | null;
+  reply_to_id: string | null;
+  created_at: number;
+}
+
 export interface RoomSnapshot {
   room: Room;
   agents: Agent[];
@@ -119,6 +131,7 @@ export interface RoomSnapshot {
   pending_decisions: Message[];
   online_mcp_handles?: string[];
   mcp_states?: Record<string, "listening" | "working" | "offline" | string>;
+  queued_messages?: QueuedMessageInfo[];
 }
 
 export interface CheckpointInfo {
@@ -302,6 +315,21 @@ export interface McpGatewaySnapshot {
   remote_nodes: RemoteNodeMcpCatalog[];
 }
 
+export type LogLevel = "debug" | "info" | "warn" | "error";
+export type LogCategory = "action" | "system" | "error" | "debug";
+
+export interface LogEntry {
+  id: string;
+  ts: number;
+  level: LogLevel;
+  category: LogCategory;
+  source: string;
+  title: string;
+  detail?: string;
+  room_id?: string;
+  duration_ms?: number;
+}
+
 export type HubEvent =
   | { type: "room_updated"; room_id: string }
   | {
@@ -328,4 +356,5 @@ export type HubEvent =
     }
   | { type: "worktree_updated"; room_id: string }
   | { type: "usage_updated"; summary: UsageSummary }
-  | { type: "nodes_updated" };
+  | { type: "nodes_updated" }
+  | { type: "log_entry"; entry: LogEntry };

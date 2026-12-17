@@ -8,6 +8,7 @@ use agora_core::assets::{self, DetectedGuiIde, SkillCompareResult, SkillDiffItem
 use agora_core::db::{Db, McpServerRecord, SkillRecord};
 use agora_core::hub::{AgoraHub, HubEvent};
 use agora_core::ipc;
+use agora_core::log_bus::{LogBus, LogBusLayer, LogEntry};
 use agora_core::mcp_gateway::{
     LocalMcpServerStatus, McpToolSchema, RemoteMcpCatalogEntry, StatelessMcpTemplate,
 };
@@ -22,10 +23,14 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{Emitter, Manager, State};
+use tauri_plugin_opener::OpenerExt;
 use tracing::info;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 struct AppState {
     hub: Arc<AgoraHub>,
+    log_bus: Arc<LogBus>,
     pipe_name: String,
 }
 
@@ -38,6 +43,7 @@ struct RoomSnapshot {
     pending_decisions: Vec<Message>,
     online_mcp_handles: Vec<String>,
     mcp_states: std::collections::HashMap<String, String>,
+    queued_messages: Vec<QueuedMessageInfo>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -149,6 +155,7 @@ fn cmd_get_room_snapshot(
         .list_pending_decisions(Some(&room_id))
         .map_err(|e| e.to_string())?;
     let mcp_states = state.hub.mcp_presence_states(&agents);
+    let queued_messages = state.hub.list_queued_messages(&room_id);
     Ok(RoomSnapshot {
         room,
         agents,
@@ -157,6 +164,7 @@ fn cmd_get_room_snapshot(
         pending_decisions,
         online_mcp_handles: state.hub.list_online_mcp_handles(),
         mcp_states,
+        queued_messages,
     })
 }
 
@@ -334,15 +342,60 @@ fn cmd_set_agent_strict_review(
 }
 
 #[tauri::command]
-fn cmd_delete_room(state: State<'_, AppState>, room_id: String) -> Result<(), String> {
-    let _ = state.hub.stop_room(&room_id);
+fn cmd_update_room_context(
+    state: State<'_, AppState>,
+    room_id: String,
+    pinned_context: String,
+    rolling_summary: String,
+    cold_start_context_limit: i64,
+) -> Result<Room, String> {
+    let clamped = cold_start_context_limit.clamp(2, 30);
     state
         .hub
         .db
-        .delete_room(&room_id)
+        .update_room_context(&room_id, &pinned_context, &rolling_summary, clamped)
         .map_err(|e| e.to_string())?;
-    state.hub.emit(HubEvent::RoomUpdated { room_id });
-    Ok(())
+    info!(
+        "已更新房间 {room_id} 背景纪要配置（钉选 {} 字，自动纪要 {} 字，新成员冷启动上下文 {} 条）",
+        pinned_context.chars().count(),
+        rolling_summary.chars().count(),
+        clamped
+    );
+    state.hub.emit(agora_core::hub::HubEvent::RoomUpdated {
+        room_id: room_id.clone(),
+    });
+    state
+        .hub
+        .db
+        .get_room(&room_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "room not found".to_string())
+}
+
+#[tauri::command]
+fn cmd_stop_agent(
+    state: State<'_, AppState>,
+    room_id: String,
+    agent_handle: String,
+) -> Result<bool, String> {
+    state
+        .hub
+        .stop_agent(&room_id, &agent_handle)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cmd_cancel_queued_message(
+    state: State<'_, AppState>,
+    room_id: String,
+    queue_id: String,
+) -> Result<bool, String> {
+    Ok(state.hub.cancel_queued_message(&room_id, &queue_id))
+}
+
+#[tauri::command]
+fn cmd_delete_room(state: State<'_, AppState>, room_id: String) -> Result<(), String> {
+    state.hub.delete_room(&room_id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1342,29 +1395,124 @@ async fn cmd_read_image_data_url(path: String) -> Result<String, String> {
     .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+fn cmd_list_logs(state: State<'_, AppState>, limit: Option<usize>) -> Vec<LogEntry> {
+    state.log_bus.list(limit.unwrap_or(500))
+}
+
+#[tauri::command]
+fn cmd_clear_logs(state: State<'_, AppState>) -> Result<(), String> {
+    state.log_bus.clear();
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn cmd_record_client_log(
+    state: State<'_, AppState>,
+    id: Option<String>,
+    level: String,
+    category: String,
+    source: String,
+    title: String,
+    detail: Option<String>,
+    room_id: Option<String>,
+    duration_ms: Option<u64>,
+) -> Result<LogEntry, String> {
+    let bus = Arc::clone(&state.log_bus);
+    tokio::task::spawn_blocking(move || {
+        bus.record(
+            LogEntry {
+                id: id.filter(|s| !s.trim().is_empty()).unwrap_or_else(new_id),
+                ts: now_ms(),
+                level,
+                category,
+                source,
+                title,
+                detail,
+                room_id,
+                duration_ms,
+            },
+            false,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_open_log_dir(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<String, String> {
+    let dir = state.log_bus.log_dir().to_path_buf();
+    let dir_str = tokio::task::spawn_blocking(move || {
+        let _ = std::fs::create_dir_all(&dir);
+        dir.to_string_lossy().to_string()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    app.opener()
+        .open_path(&dir_str, None::<&str>)
+        .map_err(|e| format!("无法打开日志目录: {e}"))?;
+    Ok(dir_str)
+}
+
+#[tauri::command]
+async fn cmd_export_diagnostic_bundle(state: State<'_, AppState>) -> Result<String, String> {
+    let log_bus = Arc::clone(&state.log_bus);
+    let hub = Arc::clone(&state.hub);
+    let pipe = state.pipe_name.clone();
+    tokio::task::spawn_blocking(move || {
+        let rooms = hub.db.list_rooms().unwrap_or_default();
+        let mesh_nodes = hub.mesh.list_nodes();
+        let meta = serde_json::json!({
+            "app_version": env!("CARGO_PKG_VERSION"),
+            "pipe_name": pipe,
+            "rooms_count": rooms.len(),
+            "rooms": rooms.iter().map(|r| serde_json::json!({
+                "id": r.id,
+                "name": r.name,
+                "collab_mode": r.collab_mode.as_str(),
+                "status": r.status.as_str(),
+                "local_only": r.local_only,
+                "has_repo": !r.repo_path.is_empty(),
+            })).collect::<Vec<_>>(),
+            "mesh_bind_addr": hub.mesh.bind_addr,
+            "mesh_online_nodes": mesh_nodes.iter().filter(|n| n.online).count(),
+            "mesh_nodes": mesh_nodes.iter().map(|n| serde_json::json!({
+                "node_id": n.node_id,
+                "node_name": n.node_name,
+                "os": n.os,
+                "online": n.online,
+            })).collect::<Vec<_>>(),
+        });
+        let path = log_bus.export_diagnostic_bundle(meta)?;
+        Ok::<_, anyhow::Error>(path.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let db_path = default_db_path();
-    if let Some(log_dir) = db_path.parent() {
-        let _ = std::fs::create_dir_all(log_dir);
-        let log_path = log_dir.join("agora.log");
-        if let Ok(file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path)
-        {
-            let _ = tracing_subscriber::fmt()
-                .with_ansi(false)
-                .with_env_filter("info,agora_core=debug")
-                .with_writer(std::sync::Mutex::new(file))
-                .try_init();
-        }
-    }
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter("info,agora_core=debug")
+    let log_dir = db_path
+        .parent()
+        .map(|p| p.join("logs"))
+        .unwrap_or_else(|| PathBuf::from("logs"));
+    let _ = std::fs::create_dir_all(&log_dir);
+    let log_bus = LogBus::new(log_dir);
+
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,agora_core=debug"));
+    let _ = tracing_subscriber::registry()
+        .with(env_filter)
+        .with(LogBusLayer::new(Arc::clone(&log_bus)))
+        .with(tracing_subscriber::fmt::layer().with_ansi(false))
         .try_init();
+
     let db = Arc::new(Db::open(&db_path).expect("failed to open Agora SQLite DB"));
     let hub = AgoraHub::new(db);
+    log_bus.attach_events(hub.events.clone());
     let pipe = ipc::pipe_name();
 
     let hub_for_ipc = Arc::clone(&hub);
@@ -1377,6 +1525,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(AppState {
             hub,
+            log_bus,
             pipe_name: pipe,
         })
         .setup(move |app| {
@@ -1462,6 +1611,9 @@ pub fn run() {
             cmd_get_room_snapshot,
             cmd_list_messages_around,
             cmd_update_room_settings,
+            cmd_update_room_context,
+            cmd_stop_agent,
+            cmd_cancel_queued_message,
             cmd_add_agent,
             cmd_remove_agent,
             cmd_reorder_agents,
@@ -1517,6 +1669,11 @@ pub fn run() {
             cmd_save_pasted_image,
             cmd_read_image_data_url,
             cmd_cleanup_worktree,
+            cmd_list_logs,
+            cmd_clear_logs,
+            cmd_record_client_log,
+            cmd_open_log_dir,
+            cmd_export_diagnostic_bundle,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Agora");
@@ -1524,8 +1681,20 @@ pub fn run() {
 
 /// Run Agora in headless peer/server mode (`agora-desktop --headless`) without GUI.
 pub fn run_headless() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter("info,agora_core=debug")
+    let db_path = default_db_path();
+    let log_dir = db_path
+        .parent()
+        .map(|p| p.join("logs"))
+        .unwrap_or_else(|| PathBuf::from("logs"));
+    let _ = std::fs::create_dir_all(&log_dir);
+    let log_bus = LogBus::new(log_dir);
+
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,agora_core=debug"));
+    let _ = tracing_subscriber::registry()
+        .with(env_filter)
+        .with(LogBusLayer::new(Arc::clone(&log_bus)))
+        .with(tracing_subscriber::fmt::layer().with_ansi(false))
         .try_init();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1534,8 +1703,9 @@ pub fn run_headless() {
         .expect("tokio runtime");
 
     rt.block_on(async {
-        let db = Arc::new(Db::open(default_db_path()).expect("open Agora DB"));
+        let db = Arc::new(Db::open(db_path).expect("open Agora DB"));
         let hub = AgoraHub::new(db);
+        log_bus.attach_events(hub.events.clone());
         let pipe = ipc::pipe_name();
 
         let h_ipc = Arc::clone(&hub);

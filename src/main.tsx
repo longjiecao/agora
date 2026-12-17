@@ -6,7 +6,10 @@ import "@fontsource/jetbrains-mono/500.css";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import { installGlobalErrorHandlers, logUiError } from "./logStore";
 import "./index.css";
+
+installGlobalErrorHandlers();
 
 interface ErrorBoundaryState {
   error: Error | null;
@@ -23,6 +26,13 @@ class ErrorBoundary extends React.Component<
 
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
     return { error };
+  }
+
+  componentDidCatch(error: Error, info: React.ErrorInfo) {
+    logUiError(`界面渲染异常: ${error.message}`, info.componentStack || error.stack, {
+      source: "UI",
+      silentToast: true,
+    });
   }
 
   render() {

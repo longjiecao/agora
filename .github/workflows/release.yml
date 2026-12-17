@@ -59,7 +59,7 @@ jobs:
 
   publish-release:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: always() && startsWith(github.ref, 'refs/tags/v') && !cancelled()
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -76,6 +76,10 @@ jobs:
           mkdir -p dist-release
           find release-artifacts -type f \( -name "*.dmg" -o -name "agora-desktop.exe" \) -exec cp -v {} dist-release/ \;
           ls -lh dist-release/
+          if [ -z "$(ls -A dist-release 2>/dev/null)" ]; then
+            echo "No build artifacts collected; skipping release upload."
+            exit 1
+          fi
           if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "${GITHUB_REF_NAME}" dist-release/* --repo "${GITHUB_REPOSITORY}" --clobber
           else

@@ -7,6 +7,7 @@ import {
   GitBranch,
   GitMerge,
   Laptop,
+  PanelRightClose,
   Plug,
   RefreshCw,
   RotateCcw,
@@ -18,6 +19,7 @@ import {
 } from "lucide-react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { api } from "../api";
+import { logUiSuccess, logUiWarn } from "../logStore";
 import type {
   Agent,
   CheckpointInfo,
@@ -51,6 +53,7 @@ interface InspectorPaneProps {
   onSendInlineComment: (agentHandle: string, file: string, line: number, note: string) => void;
   onUseSkill: (skillName: string) => void;
   onBindRoomDirectory: () => void;
+  onCollapse?: () => void;
 }
 
 interface ParsedDiffLine {
@@ -118,6 +121,7 @@ export const InspectorPane = memo(function InspectorPane({
   onSendInlineComment,
   onUseSkill,
   onBindRoomDirectory,
+  onCollapse,
 }: InspectorPaneProps) {
   const [tab, setTab] = useState<"diff" | "assets">("diff");
   const [agentFilter, setAgentFilter] = useState<string>("all");
@@ -396,8 +400,13 @@ export const InspectorPane = memo(function InspectorPane({
     try {
       const res = await api.mergeWorktree(room.id, selectedWt.id, true, strategy);
       setStatusMsg(res.message);
-      if (!res.merged && res.main_dirty) {
-        setMainDirtyMerge(true);
+      if (res.merged) {
+        logUiSuccess(res.message || "Worktree 变更已合入主分支", { source: "Git" });
+      } else {
+        logUiWarn(res.message || "合入未完成，请检查冲突或主目录改动", { source: "Git" });
+        if (res.main_dirty) {
+          setMainDirtyMerge(true);
+        }
       }
       onRefreshRoom();
     } catch (e) {
@@ -414,6 +423,7 @@ export const InspectorPane = memo(function InspectorPane({
     try {
       const msg = await api.syncWorktreeFromMain(room.id, selectedWt.id);
       setStatusMsg(msg);
+      logUiSuccess(msg || "已同步主目录最新改动到 Worktree", { source: "Git" });
       const d = await api.inspectWorktree(room.id, selectedWt.id);
       setDiff(d);
       onRefreshRoom();
@@ -431,6 +441,7 @@ export const InspectorPane = memo(function InspectorPane({
     try {
       await api.verifyWorktree(room.id, selectedWt.id, true);
       setStatusMsg("Verify 执行完成");
+      logUiSuccess("Worktree Verify 执行完成", { source: "Git" });
       onRefreshRoom();
     } catch (e) {
       setStatusMsg(String(e));
@@ -441,11 +452,16 @@ export const InspectorPane = memo(function InspectorPane({
 
   async function handleSaveSkill() {
     if (!skillName.trim() || !skillBody.trim()) return;
-    await api.saveDistilledSkill(skillName.trim(), "shared", skillBody.trim());
-    setSkillModal(false);
-    setSkillName("");
-    setSkillBody("");
-    onSyncAssets();
+    try {
+      await api.saveDistilledSkill(skillName.trim(), "shared", skillBody.trim());
+      logUiSuccess(`已保存共享技能「${skillName.trim()}」`, { source: "Assets" });
+      setSkillModal(false);
+      setSkillName("");
+      setSkillBody("");
+      onSyncAssets();
+    } catch {
+      // Already logged & toasted by api.saveDistilledSkill
+    }
   }
 
   return (
@@ -475,6 +491,16 @@ export const InspectorPane = memo(function InspectorPane({
         >
           MCP 与技能
         </button>
+        {onCollapse && (
+          <button
+            type="button"
+            onClick={onCollapse}
+            title="折叠右侧审查栏"
+            className="ml-auto p-1 rounded-md text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--card)] transition"
+          >
+            <PanelRightClose className="w-3.5 h-3.5" />
+          </button>
+        )}
       </div>
 
       {tab === "diff" ? (

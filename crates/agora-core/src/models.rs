@@ -72,6 +72,10 @@ impl RoomStatus {
     }
 }
 
+fn default_cold_start_context_limit() -> i64 {
+    8
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Room {
     pub id: String,
@@ -84,12 +88,30 @@ pub struct Room {
     pub max_auto_hops: i64,
     pub anti_sycophancy: bool,
     pub rolling_summary: String,
+    /// User-pinned room background briefing (never overwritten by auto rolling_summary).
+    #[serde(default)]
+    pub pinned_context: String,
+    /// Number of recent substantive messages injected ONLY for newly-joined / cold-start agents.
+    #[serde(default = "default_cold_start_context_limit")]
+    pub cold_start_context_limit: i64,
     /// Ignored files copied from the main checkout into each new worktree.
     pub worktree_env_files: Vec<String>,
     /// Compliance lock: when true, no prompts/code/events may leave this machine.
     #[serde(default)]
     pub local_only: bool,
     pub status: RoomStatus,
+    pub created_at: i64,
+}
+
+/// Snapshot of a user follow-up waiting in the per-agent queue until the current turn finishes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueuedMessageInfo {
+    pub id: String,
+    pub room_id: String,
+    pub target_handles: Vec<String>,
+    pub text: String,
+    pub image_path: Option<String>,
+    pub reply_to_id: Option<String>,
     pub created_at: i64,
 }
 

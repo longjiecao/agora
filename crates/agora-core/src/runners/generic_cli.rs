@@ -572,6 +572,7 @@ impl AgentRunner for GenericCliRunner {
                     } else {
                         format!("{preset} 异常退出 (code: {:?}): {}", st.code(), detail)
                     };
+                    tracing::error!("@{} {msg}", req.agent.handle);
                     let _ = tx.send(AgentEvent::Error { message: msg });
                     return Ok(());
                 }

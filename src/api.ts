@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { logUiError, markErrorLogged, recordLog } from "./logStore";
 import type {
   Agent,
   BootstrapPayload,
@@ -8,6 +9,7 @@ import type {
   DetectedGuiIde,
   DetectedHarness,
   HubEvent,
+  LogEntry,
   McpGatewaySnapshot,
   McpServerRecord,
   McpToolSchema,
@@ -27,26 +29,132 @@ import type {
   WorktreeDiff,
 } from "./types";
 
+interface InvokeMeta {
+  /** Human-readable Chinese action title shown in LogDrawer */
+  label: string;
+  /** Logical module tag */
+  source?: string;
+  roomId?: string | null;
+  /** High-frequency background read/poll: logged under Debug (hidden by default) and won't pop error Toasts */
+  silent?: boolean;
+  /** Optional concise detail text (avoid leaking secrets) */
+  detail?: string;
+}
+
+async function invokeLogged<T>(
+  cmd: string,
+  args: Record<string, unknown> | undefined,
+  meta: InvokeMeta,
+): Promise<T> {
+  const start = performance.now();
+  const source = meta.source ?? "UI";
+  const roomId = meta.roomId ?? undefined;
+  try {
+    const res = args ? await invoke<T>(cmd, args) : await invoke<T>(cmd);
+    const durationMs = Math.max(0, Math.round(performance.now() - start));
+    if (meta.silent) {
+      recordLog({
+        level: "debug",
+        category: "debug",
+        source,
+        title: meta.label,
+        detail: meta.detail ?? `cmd=${cmd}`,
+        roomId,
+        durationMs,
+        persist: false,
+      });
+    } else {
+      recordLog({
+        level: "info",
+        category: "action",
+        source,
+        title: meta.label,
+        detail: meta.detail,
+        roomId,
+        durationMs,
+        persist: true,
+      });
+    }
+    return res;
+  } catch (err) {
+    const durationMs = Math.max(0, Math.round(performance.now() - start));
+    if (meta.silent) {
+      recordLog({
+        level: "warn",
+        category: "debug",
+        source,
+        title: `${meta.label} 失败`,
+        detail: `cmd=${cmd}\n${err instanceof Error ? err.message : String(err)}`,
+        roomId,
+        durationMs,
+        persist: false,
+      });
+    } else {
+      logUiError(`${meta.label}失败`, err, {
+        source,
+        roomId,
+        durationMs,
+      });
+      markErrorLogged(err);
+    }
+    throw err;
+  }
+}
+
 export const api = {
-  bootstrap: () => invoke<BootstrapPayload>("cmd_bootstrap"),
+  bootstrap: () =>
+    invokeLogged<BootstrapPayload>("cmd_bootstrap", undefined, {
+      label: "拉取初始化工作区列表",
+      source: "Hub",
+      silent: true,
+    }),
   createRoom: (name: string, repoPath: string) =>
-    invoke<Room>("cmd_create_room", { name, repoPath }),
+    invokeLogged<Room>(
+      "cmd_create_room",
+      { name, repoPath },
+      {
+        label: `创建工作区「${name}」`,
+        source: "Hub",
+        detail: repoPath ? `目录: ${repoPath}` : "模式: 自由讨论（无目录绑定）",
+      },
+    ),
   updateRoomRepoPath: (roomId: string, repoPath: string) =>
-    invoke<Room>("cmd_update_room_repo_path", { roomId, repoPath }),
+    invokeLogged<Room>(
+      "cmd_update_room_repo_path",
+      { roomId, repoPath },
+      {
+        label: "绑定工作区代码目录",
+        source: "Hub",
+        roomId,
+        detail: repoPath,
+      },
+    ),
   getRoomSnapshot: (roomId: string) =>
-    invoke<RoomSnapshot>("cmd_get_room_snapshot", { roomId }),
+    invokeLogged<RoomSnapshot>(
+      "cmd_get_room_snapshot",
+      { roomId },
+      {
+        label: "刷新房间快照",
+        source: "Hub",
+        roomId,
+        silent: true,
+      },
+    ),
   listMessagesAround: (
     roomId: string,
     targetMsgId: string,
     before = 30,
     after = 30,
   ) =>
-    invoke<Message[]>("cmd_list_messages_around", {
-      roomId,
-      targetMsgId,
-      before,
-      after,
-    }),
+    invokeLogged<Message[]>(
+      "cmd_list_messages_around",
+      { roomId, targetMsgId, before, after },
+      {
+        label: "定位历史消息上下文",
+        source: "Hub",
+        roomId,
+      },
+    ),
   updateRoomSettings: (args: {
     room_id: string;
     collab_mode: CollabMode;
@@ -54,168 +162,563 @@ export const api = {
     max_auto_hops: number;
     anti_sycophancy: boolean;
     worktree_env_files: string[];
-  }) => invoke<Room>("cmd_update_room_settings", { args }),
-  addAgent: (agent: Agent) => invoke<Agent>("cmd_add_agent", { agent }),
+  }) =>
+    invokeLogged<Room>(
+      "cmd_update_room_settings",
+      { args },
+      {
+        label: `更新协作设置（${args.collab_mode === "lead" ? "主导模式" : "平等协作"} · 自动轮数 ${args.max_auto_hops}）`,
+        source: "Hub",
+        roomId: args.room_id,
+      },
+    ),
+  updateRoomContext: (
+    roomId: string,
+    pinnedContext: string,
+    rollingSummary: string,
+    coldStartContextLimit: number,
+  ) =>
+    invokeLogged<Room>(
+      "cmd_update_room_context",
+      { roomId, pinnedContext, rollingSummary, coldStartContextLimit },
+      {
+        label: `更新房间背景纪要（新成员冷启动上下文 ${coldStartContextLimit} 条）`,
+        source: "Hub",
+        roomId,
+      },
+    ),
+  stopAgent: (roomId: string, agentHandle: string) =>
+    invokeLogged<boolean>(
+      "cmd_stop_agent",
+      { roomId, agentHandle },
+      {
+        label: `单独中止成员 @${agentHandle}`,
+        source: "Hub",
+        roomId,
+      },
+    ),
+  cancelQueuedMessage: (roomId: string, queueId: string) =>
+    invokeLogged<boolean>(
+      "cmd_cancel_queued_message",
+      { roomId, queueId },
+      {
+        label: "取消待续跑排队消息",
+        source: "Hub",
+        roomId,
+      },
+    ),
+  addAgent: (agent: Agent) =>
+    invokeLogged<Agent>(
+      "cmd_add_agent",
+      { agent },
+      {
+        label: `添加协作成员 @${agent.handle}`,
+        source: "Hub",
+        roomId: agent.room_id,
+        detail: `adapter=${agent.adapter_type}, write_mode=${agent.write_mode}`,
+      },
+    ),
   removeAgent: (roomId: string, agentId: string) =>
-    invoke<void>("cmd_remove_agent", { roomId, agentId }),
+    invokeLogged<void>(
+      "cmd_remove_agent",
+      { roomId, agentId },
+      {
+        label: "移出协作成员",
+        source: "Hub",
+        roomId,
+        detail: `agent_id=${agentId}`,
+      },
+    ),
   reorderAgents: (roomId: string, agentIds: string[]) =>
-    invoke<void>("cmd_reorder_agents", { roomId, agentIds }),
+    invokeLogged<void>(
+      "cmd_reorder_agents",
+      { roomId, agentIds },
+      {
+        label: "调整协作成员顺位",
+        source: "Hub",
+        roomId,
+      },
+    ),
   setAgentStrictReview: (roomId: string, agentId: string, strict: boolean) =>
-    invoke<void>("cmd_set_agent_strict_review", { roomId, agentId, strict }),
-  setAgentWriteMode: (roomId: string, agentId: string, writeMode: "read_only" | "direct" | "worktree") =>
-    invoke<void>("cmd_set_agent_write_mode", { roomId, agentId, writeMode }),
-  deleteRoom: (roomId: string) => invoke<void>("cmd_delete_room", { roomId }),
+    invokeLogged<void>(
+      "cmd_set_agent_strict_review",
+      { roomId, agentId, strict },
+      {
+        label: strict ? "开启成员严格审查" : "关闭成员严格审查",
+        source: "Hub",
+        roomId,
+      },
+    ),
+  setAgentWriteMode: (
+    roomId: string,
+    agentId: string,
+    writeMode: "read_only" | "direct" | "worktree",
+  ) =>
+    invokeLogged<void>(
+      "cmd_set_agent_write_mode",
+      { roomId, agentId, writeMode },
+      {
+        label: `切换成员写入模式为 ${writeMode === "worktree" ? "Worktree 隔离" : writeMode === "direct" ? "主目录协同" : "只读审查"}`,
+        source: "Hub",
+        roomId,
+      },
+    ),
+  deleteRoom: (roomId: string) =>
+    invokeLogged<void>(
+      "cmd_delete_room",
+      { roomId },
+      {
+        label: "删除工作区",
+        source: "Hub",
+        roomId,
+      },
+    ),
   clearRoomMessages: (roomId: string) =>
-    invoke<void>("cmd_clear_room_messages", { roomId }),
+    invokeLogged<void>(
+      "cmd_clear_room_messages",
+      { roomId },
+      {
+        label: "清空房间会话与上下文记忆",
+        source: "Hub",
+        roomId,
+      },
+    ),
   postMessage: (
     roomId: string,
     text: string,
     imagePath: string | null = null,
     replyToId: string | null = null,
-  ) => invoke<Message>("cmd_post_message", { roomId, text, imagePath, replyToId }),
+  ) =>
+    invokeLogged<Message>(
+      "cmd_post_message",
+      { roomId, text, imagePath, replyToId },
+      {
+        label: `发送消息（${text.replace(/\s+/g, " ").slice(0, 32)}${text.length > 32 ? "…" : ""}）`,
+        source: "Hub",
+        roomId,
+      },
+    ),
   approvePlan: (roomId: string, msgId: string) =>
-    invoke<void>("cmd_approve_plan", { roomId, msgId }),
+    invokeLogged<void>(
+      "cmd_approve_plan",
+      { roomId, msgId },
+      {
+        label: "批准派活执行计划",
+        source: "Hub",
+        roomId,
+      },
+    ),
   resolveDecision: (
     roomId: string,
     msgId: string,
     choiceId: string,
     customNote: string | null = null,
-  ) => invoke<void>("cmd_resolve_decision", { roomId, msgId, choiceId, customNote }),
+  ) =>
+    invokeLogged<void>(
+      "cmd_resolve_decision",
+      { roomId, msgId, choiceId, customNote },
+      {
+        label: `处理决策卡（${choiceId}）`,
+        source: "Hub",
+        roomId,
+      },
+    ),
   steerAgent: (roomId: string, agentHandle: string, instruction: string) =>
-    invoke<void>("cmd_steer_agent", { roomId, agentHandle, instruction }),
-  stopRoom: (roomId: string) => invoke<number>("cmd_stop_room", { roomId }),
+    invokeLogged<void>(
+      "cmd_steer_agent",
+      { roomId, agentHandle, instruction },
+      {
+        label: `纠偏运行中成员 @${agentHandle}`,
+        source: "Hub",
+        roomId,
+      },
+    ),
+  stopRoom: (roomId: string) =>
+    invokeLogged<number>(
+      "cmd_stop_room",
+      { roomId },
+      {
+        label: "中止当前房间运行中任务",
+        source: "Hub",
+        roomId,
+      },
+    ),
   inspectWorktree: (roomId: string, worktreeId: string) =>
-    invoke<WorktreeDiff>("cmd_inspect_worktree", { roomId, worktreeId }),
+    invokeLogged<WorktreeDiff>(
+      "cmd_inspect_worktree",
+      { roomId, worktreeId },
+      {
+        label: "检查 Worktree 变更",
+        source: "Git",
+        roomId,
+        silent: true,
+      },
+    ),
   inspectMainRepo: (roomId: string) =>
-    invoke<WorktreeDiff>("cmd_inspect_main_repo", { roomId }),
+    invokeLogged<WorktreeDiff>(
+      "cmd_inspect_main_repo",
+      { roomId },
+      {
+        label: "检查主目录变更",
+        source: "Git",
+        roomId,
+        silent: true,
+      },
+    ),
   listMainCheckpoints: (roomId: string) =>
-    invoke<CheckpointInfo[]>("cmd_list_main_checkpoints", { roomId }),
+    invokeLogged<CheckpointInfo[]>(
+      "cmd_list_main_checkpoints",
+      { roomId },
+      {
+        label: "获取主目录快照列表",
+        source: "Git",
+        roomId,
+        silent: true,
+      },
+    ),
   rollbackMainCheckpoint: (roomId: string, refName: string) =>
-    invoke<string>("cmd_rollback_main_checkpoint", { roomId, refName }),
+    invokeLogged<string>(
+      "cmd_rollback_main_checkpoint",
+      { roomId, refName },
+      {
+        label: "回滚主目录至历史快照",
+        source: "Git",
+        roomId,
+        detail: refName,
+      },
+    ),
   syncWorktreeFromMain: (roomId: string, worktreeId: string) =>
-    invoke<string>("cmd_sync_worktree_from_main", { roomId, worktreeId }),
+    invokeLogged<string>(
+      "cmd_sync_worktree_from_main",
+      { roomId, worktreeId },
+      {
+        label: "同步主目录最新改动到 Worktree",
+        source: "Git",
+        roomId,
+      },
+    ),
   cleanupWorktree: (roomId: string, worktreeId: string) =>
-    invoke<string>("cmd_cleanup_worktree", { roomId, worktreeId }),
+    invokeLogged<string>(
+      "cmd_cleanup_worktree",
+      { roomId, worktreeId },
+      {
+        label: "清理 Worktree 分支与目录",
+        source: "Git",
+        roomId,
+      },
+    ),
   precheckMerge: (roomId: string, worktreeId: string) =>
-    invoke<MergePrecheck>("cmd_precheck_merge", { roomId, worktreeId }),
+    invokeLogged<MergePrecheck>(
+      "cmd_precheck_merge",
+      { roomId, worktreeId },
+      {
+        label: "预检 Worktree 合并冲突",
+        source: "Git",
+        roomId,
+        silent: true,
+      },
+    ),
   mergeWorktree: (
     roomId: string,
     worktreeId: string,
     cleanupAfter: boolean,
     strategy: "clean_only" | "auto_stash" | "apply_patch" = "clean_only",
   ) =>
-    invoke<MergeOutcome>("cmd_merge_worktree", {
-      roomId,
-      worktreeId,
-      cleanupAfter,
-      strategy,
-    }),
+    invokeLogged<MergeOutcome>(
+      "cmd_merge_worktree",
+      { roomId, worktreeId, cleanupAfter, strategy },
+      {
+        label: `合入 Worktree 变更（${strategy}）`,
+        source: "Git",
+        roomId,
+      },
+    ),
   verifyWorktree: (roomId: string, worktreeId: string, skipStart = true) =>
-    invoke<Record<string, unknown>>("cmd_verify_worktree", {
-      roomId,
-      worktreeId,
-      skipStart,
+    invokeLogged<Record<string, unknown>>(
+      "cmd_verify_worktree",
+      { roomId, worktreeId, skipStart },
+      {
+        label: "执行 Worktree 质量校验",
+        source: "Git",
+        roomId,
+      },
+    ),
+  syncAssets: () =>
+    invokeLogged<[SkillRecord[], McpServerRecord[]]>("cmd_sync_assets", undefined, {
+      label: "同步本地技能与 MCP 资产",
+      source: "Assets",
+      silent: true,
     }),
-  syncAssets: () => invoke<[SkillRecord[], McpServerRecord[]]>("cmd_sync_assets"),
   promoteSkillToShared: (skillName: string, roomId: string | null = null) =>
-    invoke<SkillRecord>("cmd_promote_skill_to_shared", { skillName, roomId }),
+    invokeLogged<SkillRecord>(
+      "cmd_promote_skill_to_shared",
+      { skillName, roomId },
+      {
+        label: `将技能「${skillName}」提升为全局共享`,
+        source: "Assets",
+        roomId,
+      },
+    ),
   saveDistilledSkill: (name: string, scope: string, markdown: string) =>
-    invoke<SkillRecord>("cmd_save_distilled_skill", { name, scope, markdown }),
-  getMeshInfo: () => invoke<MeshInfoPayload>("cmd_mesh_info"),
-  detectHarnesses: () => invoke<DetectedHarness[]>("cmd_detect_harnesses"),
+    invokeLogged<SkillRecord>(
+      "cmd_save_distilled_skill",
+      { name, scope, markdown },
+      {
+        label: `保存沉淀技能「${name}」`,
+        source: "Assets",
+      },
+    ),
+  getMeshInfo: () =>
+    invokeLogged<MeshInfoPayload>("cmd_mesh_info", undefined, {
+      label: "获取跨机 Mesh 节点状态",
+      source: "Mesh",
+      silent: true,
+    }),
+  detectHarnesses: () =>
+    invokeLogged<DetectedHarness[]>("cmd_detect_harnesses", undefined, {
+      label: "扫描本机 CLI 工具",
+      source: "Assets",
+      silent: true,
+    }),
   generateIdeMcpConfig: (clientHandle: string) =>
-    invoke<string>("cmd_generate_ide_mcp_config", { clientHandle }),
+    invokeLogged<string>(
+      "cmd_generate_ide_mcp_config",
+      { clientHandle },
+      {
+        label: `生成 @${clientHandle} MCP 配置片段`,
+        source: "MCP",
+      },
+    ),
   setRoomLocalOnly: (roomId: string, localOnly: boolean) =>
-    invoke<Room>("cmd_set_room_local_only", { roomId, localOnly }),
-  createPairingCode: () => invoke<PairingCodeInfo>("cmd_create_pairing_code"),
+    invokeLogged<Room>(
+      "cmd_set_room_local_only",
+      { roomId, localOnly },
+      {
+        label: localOnly ? "开启房间仅本机合规锁" : "解除房间仅本机锁（允许跨机）",
+        source: "Mesh",
+        roomId,
+      },
+    ),
+  createPairingCode: () =>
+    invokeLogged<PairingCodeInfo>("cmd_create_pairing_code", undefined, {
+      label: "生成一次性跨机配对码",
+      source: "Mesh",
+    }),
   listRemoteNodeProfiles: () =>
-    invoke<RemoteNodeProfile[]>("cmd_list_remote_node_profiles"),
+    invokeLogged<RemoteNodeProfile[]>("cmd_list_remote_node_profiles", undefined, {
+      label: "读取远端节点配置",
+      source: "Mesh",
+      silent: true,
+    }),
   upsertRemoteNodeProfile: (profile: RemoteNodeProfile) =>
-    invoke<RemoteNodeProfile>("cmd_upsert_remote_node_profile", { profile }),
+    invokeLogged<RemoteNodeProfile>(
+      "cmd_upsert_remote_node_profile",
+      { profile },
+      {
+        label: `保存远端节点配置「${profile.node_name}」`,
+        source: "Mesh",
+      },
+    ),
   deleteRemoteNodeProfile: (nodeId: string) =>
-    invoke<void>("cmd_delete_remote_node_profile", { nodeId }),
+    invokeLogged<void>(
+      "cmd_delete_remote_node_profile",
+      { nodeId },
+      {
+        label: "删除远端节点配置",
+        source: "Mesh",
+        detail: `node_id=${nodeId}`,
+      },
+    ),
   connectPeer: (
     nodeId: string,
     pairCode: string | null = null,
     peerToken: string | null = null,
-  ) => invoke<void>("cmd_connect_peer", { nodeId, pairCode, peerToken }),
+  ) =>
+    invokeLogged<void>(
+      "cmd_connect_peer",
+      { nodeId, pairCode, peerToken },
+      {
+        label: `发起跨机节点连接（${nodeId}）`,
+        source: "Mesh",
+      },
+    ),
   listRemoteDiffs: (roomId: string) =>
-    invoke<RemoteDiffRecord[]>("cmd_list_remote_diffs", { roomId }),
+    invokeLogged<RemoteDiffRecord[]>(
+      "cmd_list_remote_diffs",
+      { roomId },
+      {
+        label: "获取远端补丁列表",
+        source: "Mesh",
+        roomId,
+        silent: true,
+      },
+    ),
   applyRemotePatch: (roomId: string, patchBundle: string) =>
-    invoke<string>("cmd_apply_remote_patch", { roomId, patchBundle }),
+    invokeLogged<string>(
+      "cmd_apply_remote_patch",
+      { roomId, patchBundle },
+      {
+        label: "应用远端节点补丁到本地仓库",
+        source: "Git",
+        roomId,
+      },
+    ),
   listCheckpoints: (roomId: string, worktreeId: string) =>
-    invoke<CheckpointInfo[]>("cmd_list_checkpoints", { roomId, worktreeId }),
+    invokeLogged<CheckpointInfo[]>(
+      "cmd_list_checkpoints",
+      { roomId, worktreeId },
+      {
+        label: "获取 Worktree 快照列表",
+        source: "Git",
+        roomId,
+        silent: true,
+      },
+    ),
   rollbackCheckpoint: (roomId: string, worktreeId: string, refName: string) =>
-    invoke<string>("cmd_rollback_checkpoint", { roomId, worktreeId, refName }),
+    invokeLogged<string>(
+      "cmd_rollback_checkpoint",
+      { roomId, worktreeId, refName },
+      {
+        label: "回滚 Worktree 至快照",
+        source: "Git",
+        roomId,
+        detail: refName,
+      },
+    ),
   rollbackFile: (
     roomId: string,
     worktreeId: string,
     refName: string,
     relPath: string,
-  ) => invoke<string>("cmd_rollback_file", { roomId, worktreeId, refName, relPath }),
+  ) =>
+    invokeLogged<string>(
+      "cmd_rollback_file",
+      { roomId, worktreeId, refName, relPath },
+      {
+        label: `单文件回滚（${relPath}）`,
+        source: "Git",
+        roomId,
+      },
+    ),
   requestAutoRebase: (
     roomId: string,
     agentHandle: string,
     baseBranch: string,
     conflictedFiles: string[],
   ) =>
-    invoke<Message>("cmd_request_auto_rebase", {
-      roomId,
-      agentHandle,
-      baseBranch,
-      conflictedFiles,
-    }),
+    invokeLogged<Message>(
+      "cmd_request_auto_rebase",
+      { roomId, agentHandle, baseBranch, conflictedFiles },
+      {
+        label: `派发 @${agentHandle} 自动 Rebase 解冲突`,
+        source: "Git",
+        roomId,
+      },
+    ),
   distillRoomSkill: (roomId: string) =>
-    invoke<[string, string]>("cmd_distill_room_skill", { roomId }),
+    invokeLogged<[string, string]>(
+      "cmd_distill_room_skill",
+      { roomId },
+      {
+        label: "从当前会话提炼复用技能",
+        source: "Assets",
+        roomId,
+      },
+    ),
   listCrossMachineSkillDiffs: (roomId: string | null = null) =>
-    invoke<SkillDiffItem[]>("cmd_list_cross_machine_skill_diffs", { roomId }),
+    invokeLogged<SkillDiffItem[]>(
+      "cmd_list_cross_machine_skill_diffs",
+      { roomId },
+      {
+        label: "对比跨机技能差异",
+        source: "Assets",
+        roomId,
+        silent: true,
+      },
+    ),
   compareRemoteSkill: (
     nodeId: string,
     skillName: string,
     roomId: string | null = null,
   ) =>
-    invoke<SkillCompareResult>("cmd_compare_remote_skill", {
-      nodeId,
-      skillName,
-      roomId,
-    }),
+    invokeLogged<SkillCompareResult>(
+      "cmd_compare_remote_skill",
+      { nodeId, skillName, roomId },
+      {
+        label: `对比远端技能「${skillName}」`,
+        source: "Assets",
+        roomId,
+      },
+    ),
   pullRemoteSkill: (
     nodeId: string,
     skillName: string,
     mergedContent: string | null = null,
     roomId: string | null = null,
   ) =>
-    invoke<SkillRecord>("cmd_pull_remote_skill", {
-      nodeId,
-      skillName,
-      mergedContent,
-      roomId,
-    }),
+    invokeLogged<SkillRecord>(
+      "cmd_pull_remote_skill",
+      { nodeId, skillName, mergedContent, roomId },
+      {
+        label: `拉取远端技能「${skillName}」`,
+        source: "Assets",
+        roomId,
+      },
+    ),
   pushLocalSkill: (
     nodeId: string,
     skillName: string,
     roomId: string | null = null,
   ) =>
-    invoke<string>("cmd_push_local_skill", {
-      nodeId,
-      skillName,
-      roomId,
-    }),
+    invokeLogged<string>(
+      "cmd_push_local_skill",
+      { nodeId, skillName, roomId },
+      {
+        label: `推送本地技能「${skillName}」到远端`,
+        source: "Assets",
+        roomId,
+      },
+    ),
   setSkillNodeScope: (
     skillName: string,
     roomId: string | null,
     nodeExclusive: boolean,
   ) =>
-    invoke<string>("cmd_set_skill_node_scope", {
-      skillName,
-      roomId,
-      nodeExclusive,
+    invokeLogged<string>(
+      "cmd_set_skill_node_scope",
+      { skillName, roomId, nodeExclusive },
+      {
+        label: nodeExclusive
+          ? `标记技能「${skillName}」为本机专属`
+          : `取消技能「${skillName}」本机专属限制`,
+        source: "Assets",
+        roomId,
+      },
+    ),
+  mcpGatewaySnapshot: () =>
+    invokeLogged<McpGatewaySnapshot>("cmd_mcp_gateway_snapshot", undefined, {
+      label: "读取 MCP 网关拓扑快照",
+      source: "MCP",
+      silent: true,
     }),
-  mcpGatewaySnapshot: () => invoke<McpGatewaySnapshot>("cmd_mcp_gateway_snapshot"),
   mcpToggleExpose: (serverId: string, exposed: boolean) =>
-    invoke<string>("cmd_mcp_toggle_expose", { serverId, exposed }),
+    invokeLogged<string>(
+      "cmd_mcp_toggle_expose",
+      { serverId, exposed },
+      {
+        label: exposed ? `对外开放 MCP「${serverId}」` : `停止对外开放 MCP「${serverId}」`,
+        source: "MCP",
+      },
+    ),
   mcpProbeServer: (serverId: string) =>
-    invoke<McpToolSchema[]>("cmd_mcp_probe_server", { serverId }),
+    invokeLogged<McpToolSchema[]>(
+      "cmd_mcp_probe_server",
+      { serverId },
+      {
+        label: `探测 MCP 工具列表（${serverId}）`,
+        source: "MCP",
+      },
+    ),
   mcpProxyCall: (
     targetNodeId: string,
     serverId: string,
@@ -223,26 +726,76 @@ export const api = {
     argumentsObj: Record<string, unknown>,
     roomId: string | null = null,
   ) =>
-    invoke<unknown>("cmd_mcp_proxy_call", {
-      targetNodeId,
-      serverId,
-      toolName,
-      arguments: argumentsObj,
-      roomId,
-    }),
+    invokeLogged<unknown>(
+      "cmd_mcp_proxy_call",
+      { targetNodeId, serverId, toolName, arguments: argumentsObj, roomId },
+      {
+        label: `远程调用 MCP 工具 ${serverId}.${toolName}`,
+        source: "MCP",
+        roomId,
+      },
+    ),
   mcpImportTemplate: (
     template: StatelessMcpTemplate,
     envValues: Record<string, string>,
-  ) => invoke<string>("cmd_mcp_import_template", { template, envValues }),
-  detectGuiIdes: () => invoke<DetectedGuiIde[]>("cmd_detect_gui_ides"),
+  ) =>
+    invokeLogged<string>(
+      "cmd_mcp_import_template",
+      { template, envValues },
+      {
+        label: `导入无状态 MCP 模板「${template.server_id}」`,
+        source: "MCP",
+      },
+    ),
+  detectGuiIdes: () =>
+    invokeLogged<DetectedGuiIde[]>("cmd_detect_gui_ides", undefined, {
+      label: "扫描本机外部 GUI IDE",
+      source: "Assets",
+      silent: true,
+    }),
   injectGuiIde: (ideId: string, roomId: string | null = null) =>
-    invoke<string>("cmd_inject_gui_ide", { ideId, roomId }),
+    invokeLogged<string>(
+      "cmd_inject_gui_ide",
+      { ideId, roomId },
+      {
+        label: `注入 Agora MCP 到 ${ideId}`,
+        source: "MCP",
+        roomId,
+      },
+    ),
   injectAllGuiIdes: (roomId: string | null = null) =>
-    invoke<string[]>("cmd_inject_all_gui_ides", { roomId }),
+    invokeLogged<string[]>(
+      "cmd_inject_all_gui_ides",
+      { roomId },
+      {
+        label: "一键批量注入本机 GUI IDE",
+        source: "MCP",
+        roomId,
+      },
+    ),
   savePastedImage: (bytes: number[]) =>
-    invoke<string>("cmd_save_pasted_image", { bytes }),
+    invokeLogged<string>(
+      "cmd_save_pasted_image",
+      { bytes },
+      {
+        label: "保存粘贴截图",
+        source: "UI",
+      },
+    ),
   readImageDataUrl: (path: string) =>
-    invoke<string>("cmd_read_image_data_url", { path }),
+    invokeLogged<string>(
+      "cmd_read_image_data_url",
+      { path },
+      {
+        label: "读取图片预览",
+        source: "UI",
+        silent: true,
+      },
+    ),
+  listLogs: (limit = 500) => invoke<LogEntry[]>("cmd_list_logs", { limit }),
+  clearLogs: () => invoke<void>("cmd_clear_logs"),
+  openLogDir: () => invoke<string>("cmd_open_log_dir"),
+  exportDiagnosticBundle: () => invoke<string>("cmd_export_diagnostic_bundle"),
   subscribeEvents: (cb: (ev: HubEvent) => void): Promise<UnlistenFn> =>
     listen<HubEvent>("agora://event", (e) => cb(e.payload)),
 };

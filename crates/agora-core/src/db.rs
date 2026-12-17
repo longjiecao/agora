@@ -46,8 +46,8 @@ pub struct McpServerRecord {
 
 // Column lists keep SELECT statements in sync with the row mappers below.
 const ROOM_COLS: &str = "id, name, repo_path, base_branch, collab_mode, lead_agent_id, \
-     max_auto_hops, anti_sycophancy, rolling_summary, worktree_env_files, local_only, status, \
-     created_at";
+     max_auto_hops, anti_sycophancy, rolling_summary, pinned_context, cold_start_context_limit, \
+     worktree_env_files, local_only, status, created_at";
 const AGENT_COLS: &str = "id, room_id, handle, display_name, adapter_type, model, reasoning, \
      write_mode, system_prompt, external_session_id, adapter_config_json, capabilities_json, status, \
      last_seen_seq";
@@ -90,6 +90,8 @@ fn room_from_row(row: &rusqlite::Row) -> rusqlite::Result<Room> {
         max_auto_hops: row.get("max_auto_hops")?,
         anti_sycophancy: row.get("anti_sycophancy")?,
         rolling_summary: row.get("rolling_summary")?,
+        pinned_context: row.get::<_, String>("pinned_context").unwrap_or_default(),
+        cold_start_context_limit: row.get::<_, i64>("cold_start_context_limit").unwrap_or(8),
         worktree_env_files: json_or_default(&env),
         local_only: row.get("local_only")?,
         status: RoomStatus::parse(&row.get::<_, String>("status")?),
@@ -400,6 +402,18 @@ impl Db {
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_rooms_repo_path_unique
              ON rooms(repo_path) WHERE repo_path != '';",
         )?;
+        Self::ensure_column(
+            &conn,
+            "rooms",
+            "pinned_context",
+            "ALTER TABLE rooms ADD COLUMN pinned_context TEXT NOT NULL DEFAULT ''",
+        )?;
+        Self::ensure_column(
+            &conn,
+            "rooms",
+            "cold_start_context_limit",
+            "ALTER TABLE rooms ADD COLUMN cold_start_context_limit INTEGER NOT NULL DEFAULT 8",
+        )?;
         Ok(())
     }
 
@@ -430,11 +444,13 @@ impl Db {
 impl Db {
     pub fn create_room(&self, room: &Room) -> Result<()> {
         let conn = self.conn()?;
+        let cold_limit = room.cold_start_context_limit.clamp(2, 30);
         conn.execute(
             "INSERT INTO rooms (id, name, repo_path, base_branch, collab_mode, lead_agent_id,
-                                max_auto_hops, anti_sycophancy, rolling_summary,
-                                worktree_env_files, local_only, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                                max_auto_hops, anti_sycophancy, rolling_summary, pinned_context,
+                                cold_start_context_limit, worktree_env_files, local_only, status,
+                                created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 room.id,
                 room.name,
@@ -445,6 +461,8 @@ impl Db {
                 room.max_auto_hops,
                 room.anti_sycophancy,
                 room.rolling_summary,
+                room.pinned_context,
+                cold_limit,
                 to_json(&room.worktree_env_files)?,
                 room.local_only,
                 room.status.as_str(),
@@ -541,6 +559,24 @@ impl Db {
         conn.execute(
             "UPDATE rooms SET rolling_summary = ?2 WHERE id = ?1",
             params![room_id, summary],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_room_context(
+        &self,
+        room_id: &str,
+        pinned_context: &str,
+        rolling_summary: &str,
+        cold_start_context_limit: i64,
+    ) -> Result<()> {
+        let conn = self.conn()?;
+        let clamped = cold_start_context_limit.clamp(2, 30);
+        conn.execute(
+            "UPDATE rooms
+             SET pinned_context = ?2, rolling_summary = ?3, cold_start_context_limit = ?4
+             WHERE id = ?1",
+            params![room_id, pinned_context, rolling_summary, clamped],
         )?;
         Ok(())
     }
@@ -1098,7 +1134,7 @@ impl Db {
         Ok(rows)
     }
 
-    /// Recent substantive messages (excluding `status_capsule`) in chronological order,
+    /// Recent substantive messages (excluding `status_capsule` and `@system` noise) in chronological order,
     /// used for cold-start or stateless API agents.
     pub fn list_recent_substantive_messages(
         &self,
@@ -1108,7 +1144,7 @@ impl Db {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(&format!(
             "SELECT rowid AS _seq, {MESSAGE_COLS} FROM messages
-             WHERE room_id = ?1 AND msg_type != 'status_capsule'
+             WHERE room_id = ?1 AND msg_type != 'status_capsule' AND sender_handle != 'system'
              ORDER BY rowid DESC LIMIT ?2"
         ))?;
         let mut rows = stmt
@@ -1129,6 +1165,18 @@ impl Db {
         before_n: usize,
         after_n: usize,
     ) -> Result<Vec<(i64, Message)>> {
+        self.list_messages_around_id_filtered(room_id, target_msg_id, before_n, after_n, false)
+    }
+
+    /// Anchor neighborhood window with optional exclusion of `@system` noise (used for prompt context).
+    pub fn list_messages_around_id_filtered(
+        &self,
+        room_id: &str,
+        target_msg_id: &str,
+        before_n: usize,
+        after_n: usize,
+        exclude_system: bool,
+    ) -> Result<Vec<(i64, Message)>> {
         let conn = self.conn()?;
         let anchor_seq: Option<i64> = conn
             .query_row(
@@ -1140,10 +1188,15 @@ impl Db {
         let Some(seq) = anchor_seq else {
             return Ok(Vec::new());
         };
+        let sys_clause = if exclude_system {
+            " AND sender_handle != 'system'"
+        } else {
+            ""
+        };
 
         let mut before_stmt = conn.prepare(&format!(
             "SELECT rowid AS _seq, {MESSAGE_COLS} FROM messages
-             WHERE room_id = ?1 AND rowid < ?2 AND msg_type != 'status_capsule'
+             WHERE room_id = ?1 AND rowid < ?2 AND msg_type != 'status_capsule'{sys_clause}
              ORDER BY rowid DESC LIMIT ?3"
         ))?;
         let mut before = before_stmt
@@ -1163,7 +1216,7 @@ impl Db {
 
         let mut after_stmt = conn.prepare(&format!(
             "SELECT rowid AS _seq, {MESSAGE_COLS} FROM messages
-             WHERE room_id = ?1 AND rowid > ?2 AND msg_type != 'status_capsule'
+             WHERE room_id = ?1 AND rowid > ?2 AND msg_type != 'status_capsule'{sys_clause}
              ORDER BY rowid ASC LIMIT ?3"
         ))?;
         let after = after_stmt
@@ -1485,6 +1538,8 @@ mod tests {
             max_auto_hops: 2,
             anti_sycophancy: true,
             rolling_summary: String::new(),
+            pinned_context: String::new(),
+            cold_start_context_limit: 8,
             worktree_env_files: vec![".env".to_string()],
             local_only: false,
             status: RoomStatus::Idle,

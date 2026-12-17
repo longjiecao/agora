@@ -346,6 +346,18 @@ export const MessageItem = React.memo(function MessageItem({
         <div className="flex items-center justify-between gap-2">
           <div className="inline-flex items-center gap-2 min-w-0">
             <span className="font-semibold">@{m.sender_handle}</span>
+            {m.detail?.interrupted === true && (
+              <span
+                title={
+                  typeof m.detail?.interrupt_reason === "string"
+                    ? m.detail.interrupt_reason
+                    : "任务已中断，已保留中断前产出的内容"
+                }
+                className="px-1.5 py-0 rounded border border-[#eab308]/45 bg-[#eab308]/12 text-[#eab308] text-[10px] font-medium leading-[16px] shrink-0"
+              >
+                已中断
+              </span>
+            )}
             <span className="text-[10px] text-[var(--muted)]/75 tabular-nums">
               {formatMsgTime(m.created_at)}
             </span>

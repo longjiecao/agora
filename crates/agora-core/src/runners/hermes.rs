@@ -241,6 +241,27 @@ pub fn extract_escalation(text: &str) -> Option<(String, Vec<DecisionOption>)> {
     Some((reason, options))
 }
 
+fn compose_hermes_full_prompt(req: &RunRequest, body: &str) -> String {
+    let mut full_prompt = String::new();
+    full_prompt.push_str(&format!(
+        "【群聊身份】你现在正参与 Agora 多人协作群聊，你在本群中的成员标识是 @{}。请直接以 @{} 身份与用户及其他群成员自然沟通，不要自称其他客户端名称，也不要把群里的其他成员误当成需要你派生的子代理。\n\n",
+        req.agent.handle, req.agent.handle
+    ));
+    if !req.agent.system_prompt.trim().is_empty() {
+        full_prompt.push_str("【角色定位】\n");
+        full_prompt.push_str(req.agent.system_prompt.trim());
+        full_prompt.push_str("\n\n");
+    }
+    if req.anti_sycophancy {
+        full_prompt.push_str(
+            "【严格审查模式】仅当你正在评审代码、架构方案或排查技术问题时：禁止空泛赞美，若发现边界条件、并发、性能或安全风险，请直接指出具体问题与改进建议；若仅为普通问候或简单确认，请自然简洁回复，无需强行挑刺。\n\n",
+        );
+    }
+    full_prompt.push_str(body);
+    full_prompt.push_str(crate::runner::GROUP_CHAT_MENTION_RULES);
+    full_prompt
+}
+
 impl AgentRunner for HermesCliRunner {
     fn adapter_type(&self) -> &'static str {
         adapter::CLI_HERMES
@@ -260,23 +281,7 @@ impl AgentRunner for HermesCliRunner {
             });
 
             // Build prompt with clear Agora group-chat identity & natural strict-review guardrails.
-            let mut full_prompt = String::new();
-            full_prompt.push_str(&format!(
-                "【群聊身份】你现在正参与 Agora 多人协作群聊，你在本群中的成员标识是 @{}。请直接以 @{} 身份与用户及其他群成员自然沟通，不要自称其他客户端名称，也不要把群里的其他成员误当成需要你派生的子代理。\n\n",
-                req.agent.handle, req.agent.handle
-            ));
-            if !req.agent.system_prompt.trim().is_empty() {
-                full_prompt.push_str("【角色定位】\n");
-                full_prompt.push_str(req.agent.system_prompt.trim());
-                full_prompt.push_str("\n\n");
-            }
-            if req.anti_sycophancy {
-                full_prompt.push_str(
-                    "【严格审查模式】仅当你正在评审代码、架构方案或排查技术问题时：禁止空泛赞美，若发现边界条件、并发、性能或安全风险，请直接指出具体问题与改进建议；若仅为普通问候或简单确认，请自然简洁回复，无需强行挑刺。\n\n",
-                );
-            }
-            full_prompt.push_str(&req.prompt);
-            full_prompt.push_str(crate::runner::GROUP_CHAT_MENTION_RULES);
+            let mut full_prompt = compose_hermes_full_prompt(&req, &req.prompt);
 
             // Write prompt to temp UTF-8 file (avoids Windows 8191-char limit & leading `-` bugs).
             let prompt_path: PathBuf = std::env::temp_dir()
@@ -540,26 +545,32 @@ impl AgentRunner for HermesCliRunner {
                     None => String::new(),
                 };
 
-                // Self-healing fallback: if resuming an old session failed because `--in` cwd changed
-                // or session policy/ID is invalid, automatically retry ONCE cleanly without `--resume`.
+                // Self-healing fallback: if resuming an old session failed because `--in` cwd changed,
+                // session policy/ID is invalid, or a previously killed run left the session in `paused`
+                // state (exit code 3), automatically retry ONCE cleanly without `--resume`.
                 let failed_resume = attempt == 0
                     && !loop_tripped
                     && resume_sid.is_some()
                     && final_text.is_none()
                     && accumulated.trim().is_empty()
                     && exit_status.as_ref().map(|s| !s.success()).unwrap_or(false)
-                    && {
-                        let low = stderr_tail.to_ascii_lowercase();
-                        low.contains("unsupported on resume")
-                            || low.contains("--in differs")
-                            || low.contains("session not found")
-                            || low.contains("cannot resume")
-                    };
+                    && is_recoverable_resume_error(&stderr_tail);
                 if failed_resume {
+                    tracing::warn!(
+                        "@{} Hermes 会话恢复失败（目录变更或中断锁定），自动切换冷启动上下文并开启新会话重试",
+                        req.agent.handle
+                    );
                     resume_sid = None;
+                    if let Some(ref fallback) = req.cold_start_fallback_prompt {
+                        full_prompt = compose_hermes_full_prompt(&req, fallback);
+                        let _ = tokio::fs::write(&prompt_path, full_prompt.as_bytes()).await;
+                    }
+                    let _ = tx.send(AgentEvent::SessionId {
+                        session_id: String::new(),
+                    });
                     let _ = tx.send(AgentEvent::ToolUse {
                         tool: "session".to_string(),
-                        summary: "工作目录变更，自动开启新会话重试".to_string(),
+                        summary: "会话中断锁定或目录变更，已自动切换冷启动上下文开启新会话重试".to_string(),
                     });
                     continue;
                 }
@@ -598,6 +609,7 @@ impl AgentRunner for HermesCliRunner {
                     } else {
                         format!("Hermes 异常退出 (code: {:?}): {}", st.code(), detail)
                     };
+                    tracing::error!("@{} {msg}", req.agent.handle);
                     let _ = tx.send(AgentEvent::Error { message: msg });
                     return Ok(());
                 }
@@ -637,6 +649,19 @@ impl AgentRunner for HermesCliRunner {
     }
 }
 
+/// Detect Hermes stderr patterns where `--resume` cannot continue (cwd change, missing session,
+/// or exit code 3 `This chat is paused` after an aborted/killed previous turn).
+pub fn is_recoverable_resume_error(stderr: &str) -> bool {
+    let low = stderr.to_ascii_lowercase();
+    low.contains("unsupported on resume")
+        || low.contains("--in differs")
+        || low.contains("session not found")
+        || low.contains("cannot resume")
+        || low.contains("this chat is paused")
+        || low.contains("sessions discard")
+        || low.contains("paused turn")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -673,5 +698,17 @@ mod tests {
         assert!(extract_escalation("一切正常 @agy").is_none());
         let esc = extract_escalation("@human 数据库迁移有破坏性风险，请确认");
         assert!(esc.is_some());
+    }
+
+    #[test]
+    fn recoverable_resume_error_catches_paused_and_cwd_changes() {
+        assert!(is_recoverable_resume_error(
+            "Session: local-abc\nThis chat is paused. Hermes couldn't confirm how the last turn ended. Run hermes sessions discard local-abc --yes"
+        ));
+        assert!(is_recoverable_resume_error(
+            "Error: Resume retains gateway session policy; --in differs from this session's launch"
+        ));
+        assert!(is_recoverable_resume_error("session not found: local-123"));
+        assert!(!is_recoverable_resume_error("HTTP 429 Too Many Requests"));
     }
 }

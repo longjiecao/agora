@@ -1,0 +1,467 @@
+import { invoke } from "@tauri-apps/api/core";
+import { useSyncExternalStore } from "react";
+import type { LogCategory, LogEntry, LogLevel } from "./types";
+
+export type ToastLevel = "info" | "success" | "warn" | "error";
+
+export interface ToastItem {
+  id: string;
+  level: ToastLevel;
+  title: string;
+  detail?: string;
+  logId?: string;
+  createdAt: number;
+}
+
+export type LogFilterCategory = "all" | "action" | "system" | "error";
+
+interface BadgeSnapshot {
+  drawerOpen: boolean;
+  unreadErrors: number;
+  unreadWarns: number;
+}
+
+interface DrawerSnapshot {
+  open: boolean;
+  height: number;
+  categoryFilter: LogFilterCategory;
+}
+
+const MAX_LOG_ENTRIES = 1000;
+const MAX_VISIBLE_TOASTS = 4;
+const DRAWER_HEIGHT_KEY = "agora-log-drawer-h";
+
+function readInitialHeight(): number {
+  try {
+    const n = Number(localStorage.getItem(DRAWER_HEIGHT_KEY));
+    if (Number.isFinite(n) && n >= 140 && n <= 540) return n;
+  } catch {
+    // ignore storage errors
+  }
+  return 240;
+}
+
+let entries: LogEntry[] = [];
+const seenIds = new Set<string>();
+let toasts: ToastItem[] = [];
+const toastTimers = new Map<string, number>();
+
+let drawerOpen = false;
+let drawerHeight = readInitialHeight();
+let drawerFilter: LogFilterCategory = "all";
+let unreadErrors = 0;
+let unreadWarns = 0;
+
+let badgeSnap: BadgeSnapshot = {
+  drawerOpen,
+  unreadErrors,
+  unreadWarns,
+};
+let drawerSnap: DrawerSnapshot = {
+  open: drawerOpen,
+  height: drawerHeight,
+  categoryFilter: drawerFilter,
+};
+
+const entryListeners = new Set<() => void>();
+const badgeListeners = new Set<() => void>();
+const drawerListeners = new Set<() => void>();
+const toastListeners = new Set<() => void>();
+
+function emitEntries() {
+  for (const fn of entryListeners) fn();
+}
+
+function emitBadge() {
+  if (
+    badgeSnap.drawerOpen === drawerOpen &&
+    badgeSnap.unreadErrors === unreadErrors &&
+    badgeSnap.unreadWarns === unreadWarns
+  ) {
+    return;
+  }
+  badgeSnap = {
+    drawerOpen,
+    unreadErrors,
+    unreadWarns,
+  };
+  for (const fn of badgeListeners) fn();
+}
+
+function emitDrawer() {
+  drawerSnap = {
+    open: drawerOpen,
+    height: drawerHeight,
+    categoryFilter: drawerFilter,
+  };
+  for (const fn of drawerListeners) fn();
+}
+
+function emitToasts() {
+  for (const fn of toastListeners) fn();
+}
+
+function makeId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `log-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function appendEntry(entry: LogEntry, countUnread: boolean) {
+  if (seenIds.has(entry.id)) return;
+  seenIds.add(entry.id);
+  const next = [...entries, entry];
+  if (next.length > MAX_LOG_ENTRIES) {
+    const removed = next.splice(0, next.length - MAX_LOG_ENTRIES);
+    for (const r of removed) seenIds.delete(r.id);
+  }
+  entries = next;
+
+  let badgeChanged = false;
+  if (countUnread && !drawerOpen && entry.category !== "debug") {
+    if (entry.level === "error" || entry.category === "error") {
+      unreadErrors += 1;
+      badgeChanged = true;
+    } else if (entry.level === "warn") {
+      unreadWarns += 1;
+      badgeChanged = true;
+    }
+  }
+  emitEntries();
+  if (badgeChanged) {
+    emitBadge();
+  }
+}
+
+function persistToBackend(entry: LogEntry) {
+  // Fire-and-forget persistence into daily rotating JSONL; emit=false on backend prevents echo duplicate.
+  void invoke("cmd_record_client_log", {
+    id: entry.id,
+    level: entry.level,
+    category: entry.category,
+    source: entry.source,
+    title: entry.title,
+    detail: entry.detail ?? null,
+    roomId: entry.room_id ?? null,
+    durationMs: entry.duration_ms ?? null,
+  }).catch(() => {
+    // Never recurse on logging transport failures
+  });
+}
+
+export function hydrateLogs(initial: LogEntry[]) {
+  if (!Array.isArray(initial) || initial.length === 0) return;
+  const merged: LogEntry[] = [];
+  const mergedIds = new Set<string>();
+  for (const e of [...initial, ...entries]) {
+    if (!mergedIds.has(e.id)) {
+      mergedIds.add(e.id);
+      merged.push(e);
+    }
+  }
+  merged.sort((a, b) => a.ts - b.ts);
+  const trimmed =
+    merged.length > MAX_LOG_ENTRIES
+      ? merged.slice(merged.length - MAX_LOG_ENTRIES)
+      : merged;
+  seenIds.clear();
+  for (const e of trimmed) seenIds.add(e.id);
+  entries = trimmed;
+  emitEntries();
+  emitBadge();
+}
+
+export function ingestBackendLog(entry: LogEntry) {
+  appendEntry(entry, true);
+}
+
+export function pushToast(opts: {
+  level: ToastLevel;
+  title: string;
+  detail?: string;
+  logId?: string;
+  durationMs?: number;
+}): string {
+  const id = makeId();
+  const item: ToastItem = {
+    id,
+    level: opts.level,
+    title: opts.title,
+    detail: opts.detail,
+    logId: opts.logId,
+    createdAt: Date.now(),
+  };
+  const next = [...toasts, item];
+  if (next.length > MAX_VISIBLE_TOASTS) {
+    const dropped = next.splice(0, next.length - MAX_VISIBLE_TOASTS);
+    for (const d of dropped) {
+      const t = toastTimers.get(d.id);
+      if (t !== undefined) {
+        window.clearTimeout(t);
+        toastTimers.delete(d.id);
+      }
+    }
+  }
+  toasts = next;
+  emitToasts();
+
+  const autoMs =
+    opts.durationMs !== undefined
+      ? opts.durationMs
+      : opts.level === "error"
+        ? 0 // Errors persist until manually dismissed or user clicks "查看日志"
+        : opts.level === "warn"
+          ? 5200
+          : 3200;
+
+  if (autoMs > 0) {
+    const timer = window.setTimeout(() => {
+      dismissToast(id);
+    }, autoMs);
+    toastTimers.set(id, timer);
+  }
+  return id;
+}
+
+export function dismissToast(id: string) {
+  const t = toastTimers.get(id);
+  if (t !== undefined) {
+    window.clearTimeout(t);
+    toastTimers.delete(id);
+  }
+  const next = toasts.filter((x) => x.id !== id);
+  if (next.length !== toasts.length) {
+    toasts = next;
+    emitToasts();
+  }
+}
+
+export function recordLog(opts: {
+  level?: LogLevel;
+  category: LogCategory;
+  source: string;
+  title: string;
+  detail?: string;
+  roomId?: string;
+  durationMs?: number;
+  persist?: boolean;
+  toast?: ToastLevel | false;
+}): LogEntry {
+  const level: LogLevel =
+    opts.level ??
+    (opts.category === "error"
+      ? "error"
+      : opts.category === "debug"
+        ? "debug"
+        : "info");
+  const entry: LogEntry = {
+    id: makeId(),
+    ts: Date.now(),
+    level,
+    category: opts.category,
+    source: opts.source,
+    title: opts.title,
+    detail: opts.detail,
+    room_id: opts.roomId,
+    duration_ms: opts.durationMs,
+  };
+  appendEntry(entry, true);
+  if (opts.persist) {
+    persistToBackend(entry);
+  }
+  if (opts.toast) {
+    pushToast({
+      level: opts.toast,
+      title: opts.title,
+      detail: opts.detail,
+      logId: entry.id,
+    });
+  }
+  return entry;
+}
+
+export function logUiSuccess(title: string, opts?: { detail?: string; source?: string }) {
+  return recordLog({
+    level: "info",
+    category: "action",
+    source: opts?.source ?? "UI",
+    title,
+    detail: opts?.detail,
+    persist: true,
+    toast: "success",
+  });
+}
+
+export function logUiWarn(title: string, opts?: { detail?: string; source?: string }) {
+  return recordLog({
+    level: "warn",
+    category: "system",
+    source: opts?.source ?? "UI",
+    title,
+    detail: opts?.detail,
+    persist: true,
+    toast: "warn",
+  });
+}
+
+export function logUiError(
+  title: string,
+  err: unknown,
+  opts?: { source?: string; roomId?: string; durationMs?: number; silentToast?: boolean },
+) {
+  const detail =
+    err instanceof Error ? err.stack || err.message : err !== undefined ? String(err) : undefined;
+  return recordLog({
+    level: "error",
+    category: "error",
+    source: opts?.source ?? "UI",
+    title,
+    detail,
+    roomId: opts?.roomId,
+    durationMs: opts?.durationMs,
+    persist: true,
+    toast: opts?.silentToast ? false : "error",
+  });
+}
+
+export function openLogDrawer(filter?: LogFilterCategory) {
+  let changed = false;
+  if (!drawerOpen) {
+    drawerOpen = true;
+    changed = true;
+  }
+  if (filter && drawerFilter !== filter) {
+    drawerFilter = filter;
+    changed = true;
+  }
+  if (unreadErrors > 0 || unreadWarns > 0) {
+    unreadErrors = 0;
+    unreadWarns = 0;
+    emitBadge();
+  } else if (changed) {
+    emitBadge();
+  }
+  if (changed) {
+    emitDrawer();
+  }
+}
+
+export function closeLogDrawer() {
+  if (!drawerOpen) return;
+  drawerOpen = false;
+  emitDrawer();
+  emitBadge();
+}
+
+export function toggleLogDrawer() {
+  if (drawerOpen) {
+    closeLogDrawer();
+  } else {
+    openLogDrawer();
+  }
+}
+
+export function setLogDrawerFilter(filter: LogFilterCategory) {
+  if (drawerFilter === filter) return;
+  drawerFilter = filter;
+  emitDrawer();
+}
+
+export function setLogDrawerHeight(height: number) {
+  const clamped = Math.max(140, Math.min(540, Math.round(height)));
+  if (drawerHeight === clamped) return;
+  drawerHeight = clamped;
+  try {
+    localStorage.setItem(DRAWER_HEIGHT_KEY, String(clamped));
+  } catch {
+    // ignore storage errors
+  }
+  emitDrawer();
+}
+
+export async function clearAllLogs() {
+  entries = [];
+  seenIds.clear();
+  unreadErrors = 0;
+  unreadWarns = 0;
+  emitEntries();
+  emitBadge();
+  try {
+    await invoke("cmd_clear_logs");
+  } catch {
+    // ignore
+  }
+}
+
+let globalHandlersInstalled = false;
+const loggedErrorTokens = new Set<string>();
+
+export function markErrorLogged(err: unknown) {
+  const key = err instanceof Error ? err.message : String(err);
+  if (!key) return;
+  loggedErrorTokens.add(key);
+  window.setTimeout(() => loggedErrorTokens.delete(key), 4000);
+}
+
+export function installGlobalErrorHandlers() {
+  if (globalHandlersInstalled || typeof window === "undefined") return;
+  globalHandlersInstalled = true;
+  window.addEventListener("error", (ev) => {
+    const msg = ev.message || "未捕获的前端运行异常";
+    const loc = ev.filename ? `${ev.filename}:${ev.lineno}:${ev.colno}` : "";
+    const detail = ev.error?.stack || loc || msg;
+    logUiError(`前端异常: ${msg}`, detail, { source: "UI" });
+  });
+  window.addEventListener("unhandledrejection", (ev) => {
+    const reason = ev.reason;
+    const text = reason instanceof Error ? reason.message : String(reason ?? "Promise rejection");
+    if (loggedErrorTokens.has(text)) {
+      ev.preventDefault();
+      return;
+    }
+    const detail = reason instanceof Error ? reason.stack || reason.message : text;
+    logUiError(`未处理的异步异常: ${text}`, detail, { source: "UI" });
+  });
+}
+
+// React subscriptions (each isolated so App.tsx chat canvas NEVER re-renders on log events)
+export function useLogEntries(): LogEntry[] {
+  return useSyncExternalStore(
+    (cb) => {
+      entryListeners.add(cb);
+      return () => entryListeners.delete(cb);
+    },
+    () => entries,
+  );
+}
+
+export function useLogBadge(): BadgeSnapshot {
+  return useSyncExternalStore(
+    (cb) => {
+      badgeListeners.add(cb);
+      return () => badgeListeners.delete(cb);
+    },
+    () => badgeSnap,
+  );
+}
+
+export function useLogDrawerState(): DrawerSnapshot {
+  return useSyncExternalStore(
+    (cb) => {
+      drawerListeners.add(cb);
+      return () => drawerListeners.delete(cb);
+    },
+    () => drawerSnap,
+  );
+}
+
+export function useToasts(): ToastItem[] {
+  return useSyncExternalStore(
+    (cb) => {
+      toastListeners.add(cb);
+      return () => toastListeners.delete(cb);
+    },
+    () => toasts,
+  );
+}

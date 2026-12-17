@@ -71,6 +71,9 @@ pub struct RunRequest {
     pub max_turns: u32,
     pub run_budget_secs: u64,
     pub anti_sycophancy: bool,
+    /// Full cold-start prompt used automatically if a stateful CLI `--resume` fails
+    /// and self-heals into a brand-new empty session.
+    pub cold_start_fallback_prompt: Option<String>,
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

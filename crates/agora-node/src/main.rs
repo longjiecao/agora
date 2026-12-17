@@ -465,6 +465,7 @@ async fn main() {
                                     max_turns,
                                     run_budget_secs,
                                     anti_sycophancy,
+                                    cold_start_fallback_prompt: None,
                                 };
                                 let h = Arc::clone(&hermes);
                                 let g = Arc::clone(&generic);
