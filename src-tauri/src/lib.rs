@@ -348,18 +348,27 @@ fn cmd_update_room_context(
     pinned_context: String,
     rolling_summary: String,
     cold_start_context_limit: i64,
+    run_budget_secs: Option<u64>,
 ) -> Result<Room, String> {
     let clamped = cold_start_context_limit.clamp(2, 30);
+    let clamped_budget = run_budget_secs.map(|v| v.clamp(120, 7200));
     state
         .hub
         .db
-        .update_room_context(&room_id, &pinned_context, &rolling_summary, clamped)
+        .update_room_context(
+            &room_id,
+            &pinned_context,
+            &rolling_summary,
+            clamped,
+            clamped_budget,
+        )
         .map_err(|e| e.to_string())?;
     info!(
-        "已更新房间 {room_id} 背景纪要配置（钉选 {} 字，自动纪要 {} 字，新成员冷启动上下文 {} 条）",
+        "已更新房间 {room_id} 背景纪要配置（钉选 {} 字，自动纪要 {} 字，新成员冷启动上下文 {} 条，总超时 {}s）",
         pinned_context.chars().count(),
         rolling_summary.chars().count(),
-        clamped
+        clamped,
+        clamped_budget.unwrap_or(agora_core::models::DEFAULT_RUN_BUDGET_SECS)
     );
     state.hub.emit(agora_core::hub::HubEvent::RoomUpdated {
         room_id: room_id.clone(),
@@ -391,6 +400,35 @@ fn cmd_cancel_queued_message(
     queue_id: String,
 ) -> Result<bool, String> {
     Ok(state.hub.cancel_queued_message(&room_id, &queue_id))
+}
+
+#[tauri::command]
+fn cmd_flush_queued_message(
+    state: State<'_, AppState>,
+    room_id: String,
+    queue_id: String,
+) -> Result<usize, String> {
+    Ok(state.hub.flush_queued_message(&room_id, &queue_id))
+}
+
+/// Total distinct queued user follow-ups across all rooms; used by the close-window guard.
+#[tauri::command]
+fn cmd_count_queued_messages(state: State<'_, AppState>) -> usize {
+    state.hub.count_all_queued_messages()
+}
+
+#[derive(Serialize)]
+struct CloseGuardCounts {
+    active_runs: usize,
+    queued_messages: usize,
+}
+
+#[tauri::command]
+fn cmd_close_guard_counts(state: State<'_, AppState>) -> CloseGuardCounts {
+    CloseGuardCounts {
+        active_runs: state.hub.count_active_runs(),
+        queued_messages: state.hub.count_all_queued_messages(),
+    }
 }
 
 #[tauri::command]
@@ -1595,13 +1633,12 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if matches!(event, tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed) {
+            // Only clean up child processes once the window is actually Destroyed (so cancelling
+            // the frontend close confirmation never aborts running tasks), and preserve persisted
+            // `queued_turns` rows across restarts.
+            if matches!(event, tauri::WindowEvent::Destroyed) {
                 let state = window.state::<AppState>();
-                if let Ok(rooms) = state.hub.db.list_rooms() {
-                    for r in rooms {
-                        let _ = state.hub.stop_room(&r.id);
-                    }
-                }
+                state.hub.shutdown_all_rooms();
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -1614,6 +1651,9 @@ pub fn run() {
             cmd_update_room_context,
             cmd_stop_agent,
             cmd_cancel_queued_message,
+            cmd_flush_queued_message,
+            cmd_count_queued_messages,
+            cmd_close_guard_counts,
             cmd_add_agent,
             cmd_remove_agent,
             cmd_reorder_agents,

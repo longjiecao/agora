@@ -29,6 +29,7 @@ export interface Room {
   rolling_summary: string;
   pinned_context?: string;
   cold_start_context_limit?: number;
+  run_budget_secs?: number;
   worktree_env_files: string[];
   local_only: boolean;
   status: RoomStatus;

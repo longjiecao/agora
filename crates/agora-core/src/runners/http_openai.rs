@@ -160,8 +160,10 @@ impl AgentRunner for HttpOpenAiRunner {
                 label: "正在等待模型响应".to_string(),
             });
 
+            let hard_budget_secs = req.run_budget_secs.max(1);
+            let started_at = tokio::time::Instant::now();
             let deadline =
-                tokio::time::sleep(std::time::Duration::from_secs(req.run_budget_secs.max(1)));
+                tokio::time::sleep(std::time::Duration::from_secs(hard_budget_secs));
             tokio::pin!(deadline);
 
             let fut = async {
@@ -177,9 +179,15 @@ impl AgentRunner for HttpOpenAiRunner {
 
             let (status, body) = tokio::select! {
                 _ = &mut deadline => {
-                    let _ = tx.send(AgentEvent::Error {
-                        message: format!("任务超过预算时长 ({}s)，已自动熔断", req.run_budget_secs),
-                    });
+                    let msg = crate::runner::format_timeout_error(
+                        false,
+                        hard_budget_secs,
+                        started_at.elapsed().as_secs(),
+                        0,
+                        Some(&format!("等待 HTTP API ({model}) 响应")),
+                        started_at.elapsed().as_secs(),
+                    );
+                    let _ = tx.send(AgentEvent::Error { message: msg });
                     return Ok(());
                 }
                 _ = crate::runner::wait_for_cancel(&mut cancel) => {

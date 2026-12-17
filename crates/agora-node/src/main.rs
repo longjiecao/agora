@@ -389,6 +389,7 @@ async fn main() {
                                 anti_sycophancy,
                                 max_turns,
                                 run_budget_secs,
+                                idle_timeout_secs,
                             } => {
                                 let effective_cwd = cwd
                                     .or_else(|| args.workdir.clone())
@@ -464,6 +465,7 @@ async fn main() {
                                     image_path: None,
                                     max_turns,
                                     run_budget_secs,
+                                    idle_timeout_secs,
                                     anti_sycophancy,
                                     cold_start_fallback_prompt: None,
                                 };

@@ -44,10 +44,28 @@ pub struct McpServerRecord {
     pub enabled: bool,
 }
 
+/// A persisted follow-up queued behind a busy agent (survives app restart).
+#[derive(Debug, Clone)]
+pub struct QueuedTurnRecord {
+    pub id: String,
+    pub room_id: String,
+    pub target_handle: String,
+    pub text: String,
+    pub image_path: Option<String>,
+    pub reply_to_id: Option<String>,
+    pub mentions: Vec<String>,
+    pub prompt_override: Option<String>,
+    pub is_handoff: bool,
+    /// Already-committed message id (Case B mixed busy+idle) reused on drain; None for Case A.
+    pub posted_msg_id: Option<String>,
+    pub chain_id: Option<String>,
+    pub created_at: i64,
+}
+
 // Column lists keep SELECT statements in sync with the row mappers below.
 const ROOM_COLS: &str = "id, name, repo_path, base_branch, collab_mode, lead_agent_id, \
      max_auto_hops, anti_sycophancy, rolling_summary, pinned_context, cold_start_context_limit, \
-     worktree_env_files, local_only, status, created_at";
+     run_budget_secs, worktree_env_files, local_only, status, created_at";
 const AGENT_COLS: &str = "id, room_id, handle, display_name, adapter_type, model, reasoning, \
      write_mode, system_prompt, external_session_id, adapter_config_json, capabilities_json, status, \
      last_seen_seq";
@@ -92,6 +110,12 @@ fn room_from_row(row: &rusqlite::Row) -> rusqlite::Result<Room> {
         rolling_summary: row.get("rolling_summary")?,
         pinned_context: row.get::<_, String>("pinned_context").unwrap_or_default(),
         cold_start_context_limit: row.get::<_, i64>("cold_start_context_limit").unwrap_or(8),
+        run_budget_secs: row
+            .get::<_, i64>("run_budget_secs")
+            .ok()
+            .filter(|v| *v > 0)
+            .map(|v| v as u64)
+            .unwrap_or(crate::models::DEFAULT_RUN_BUDGET_SECS),
         worktree_env_files: json_or_default(&env),
         local_only: row.get("local_only")?,
         status: RoomStatus::parse(&row.get::<_, String>("status")?),
@@ -163,6 +187,24 @@ fn message_from_row(row: &rusqlite::Row) -> rusqlite::Result<Message> {
         summary_text: row.get("summary_text")?,
         detail: opt_json(detail),
         is_resolved: row.get("is_resolved")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
+fn queued_turn_from_row(row: &rusqlite::Row) -> rusqlite::Result<QueuedTurnRecord> {
+    let mentions: String = row.get("mentions_json")?;
+    Ok(QueuedTurnRecord {
+        id: row.get("id")?,
+        room_id: row.get("room_id")?,
+        target_handle: row.get("target_handle")?,
+        text: row.get("text")?,
+        image_path: row.get("image_path")?,
+        reply_to_id: row.get("reply_to_id")?,
+        mentions: json_or_default(&mentions),
+        prompt_override: row.get("prompt_override")?,
+        is_handoff: row.get("is_handoff")?,
+        posted_msg_id: row.get("posted_msg_id")?,
+        chain_id: row.get("chain_id")?,
         created_at: row.get("created_at")?,
     })
 }
@@ -325,7 +367,25 @@ impl Db {
                 transport_mode TEXT NOT NULL DEFAULT 'auto',
                 enabled        INTEGER NOT NULL DEFAULT 1,
                 updated_at     INTEGER NOT NULL
-            );",
+            );
+
+            CREATE TABLE IF NOT EXISTS queued_turns (
+                id              TEXT NOT NULL,
+                room_id         TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+                target_handle   TEXT NOT NULL,
+                text            TEXT NOT NULL DEFAULT '',
+                image_path      TEXT,
+                reply_to_id     TEXT,
+                mentions_json   TEXT NOT NULL DEFAULT '[]',
+                prompt_override TEXT,
+                is_handoff      INTEGER NOT NULL DEFAULT 0,
+                posted_msg_id   TEXT,
+                chain_id        TEXT,
+                created_at      INTEGER NOT NULL,
+                PRIMARY KEY (id, target_handle)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_queued_turns_room ON queued_turns(room_id);",
         )?;
 
         Self::ensure_column(
@@ -414,6 +474,12 @@ impl Db {
             "cold_start_context_limit",
             "ALTER TABLE rooms ADD COLUMN cold_start_context_limit INTEGER NOT NULL DEFAULT 8",
         )?;
+        Self::ensure_column(
+            &conn,
+            "rooms",
+            "run_budget_secs",
+            "ALTER TABLE rooms ADD COLUMN run_budget_secs INTEGER NOT NULL DEFAULT 1800",
+        )?;
         Ok(())
     }
 
@@ -445,12 +511,17 @@ impl Db {
     pub fn create_room(&self, room: &Room) -> Result<()> {
         let conn = self.conn()?;
         let cold_limit = room.cold_start_context_limit.clamp(2, 30);
+        let budget = if room.run_budget_secs == 0 {
+            crate::models::DEFAULT_RUN_BUDGET_SECS
+        } else {
+            room.run_budget_secs.clamp(120, 7200)
+        } as i64;
         conn.execute(
             "INSERT INTO rooms (id, name, repo_path, base_branch, collab_mode, lead_agent_id,
                                 max_auto_hops, anti_sycophancy, rolling_summary, pinned_context,
-                                cold_start_context_limit, worktree_env_files, local_only, status,
-                                created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                                cold_start_context_limit, run_budget_secs, worktree_env_files,
+                                local_only, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 room.id,
                 room.name,
@@ -463,6 +534,7 @@ impl Db {
                 room.rolling_summary,
                 room.pinned_context,
                 cold_limit,
+                budget,
                 to_json(&room.worktree_env_files)?,
                 room.local_only,
                 room.status.as_str(),
@@ -569,15 +641,27 @@ impl Db {
         pinned_context: &str,
         rolling_summary: &str,
         cold_start_context_limit: i64,
+        run_budget_secs: Option<u64>,
     ) -> Result<()> {
         let conn = self.conn()?;
         let clamped = cold_start_context_limit.clamp(2, 30);
-        conn.execute(
-            "UPDATE rooms
-             SET pinned_context = ?2, rolling_summary = ?3, cold_start_context_limit = ?4
-             WHERE id = ?1",
-            params![room_id, pinned_context, rolling_summary, clamped],
-        )?;
+        if let Some(budget) = run_budget_secs {
+            let clamped_budget = budget.clamp(120, 7200) as i64;
+            conn.execute(
+                "UPDATE rooms
+                 SET pinned_context = ?2, rolling_summary = ?3,
+                     cold_start_context_limit = ?4, run_budget_secs = ?5
+                 WHERE id = ?1",
+                params![room_id, pinned_context, rolling_summary, clamped, clamped_budget],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE rooms
+                 SET pinned_context = ?2, rolling_summary = ?3, cold_start_context_limit = ?4
+                 WHERE id = ?1",
+                params![room_id, pinned_context, rolling_summary, clamped],
+            )?;
+        }
         Ok(())
     }
 
@@ -1518,6 +1602,81 @@ impl Db {
 }
 
 // ---------------------------------------------------------------------------
+// Queued follow-ups (persistent per-agent queue)
+// ---------------------------------------------------------------------------
+
+impl Db {
+    pub fn insert_queued_turn(&self, q: &QueuedTurnRecord) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO queued_turns (id, room_id, target_handle, text, image_path,
+                                                  reply_to_id, mentions_json, prompt_override,
+                                                  is_handoff, posted_msg_id, chain_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                q.id,
+                q.room_id,
+                q.target_handle,
+                q.text,
+                q.image_path.as_deref(),
+                q.reply_to_id.as_deref(),
+                to_json(&q.mentions)?,
+                q.prompt_override.as_deref(),
+                q.is_handoff,
+                q.posted_msg_id.as_deref(),
+                q.chain_id.as_deref(),
+                q.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// All persisted queued turns across every room, in insertion (`rowid`) order.
+    pub fn list_all_queued_turns(&self) -> Result<Vec<QueuedTurnRecord>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, room_id, target_handle, text, image_path, reply_to_id, mentions_json,
+                    prompt_override, is_handoff, posted_msg_id, chain_id, created_at
+             FROM queued_turns ORDER BY rowid ASC",
+        )?;
+        let rows = stmt
+            .query_map([], queued_turn_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_queued_turn(&self, id: &str, target_handle: &str) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "DELETE FROM queued_turns WHERE id = ?1 AND target_handle = ?2",
+            params![id, target_handle],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_queued_turn_by_id(&self, id: &str) -> Result<usize> {
+        let conn = self.conn()?;
+        Ok(conn.execute("DELETE FROM queued_turns WHERE id = ?1", params![id])?)
+    }
+
+    pub fn delete_queued_turns_for_agent(&self, room_id: &str, target_handle: &str) -> Result<usize> {
+        let conn = self.conn()?;
+        Ok(conn.execute(
+            "DELETE FROM queued_turns WHERE room_id = ?1 AND target_handle = ?2",
+            params![room_id, target_handle],
+        )?)
+    }
+
+    pub fn delete_queued_turns_for_room(&self, room_id: &str) -> Result<usize> {
+        let conn = self.conn()?;
+        Ok(conn.execute(
+            "DELETE FROM queued_turns WHERE room_id = ?1",
+            params![room_id],
+        )?)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -1540,6 +1699,7 @@ mod tests {
             rolling_summary: String::new(),
             pinned_context: String::new(),
             cold_start_context_limit: 8,
+            run_budget_secs: crate::models::DEFAULT_RUN_BUDGET_SECS,
             worktree_env_files: vec![".env".to_string()],
             local_only: false,
             status: RoomStatus::Idle,

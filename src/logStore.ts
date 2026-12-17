@@ -108,6 +108,132 @@ function makeId(): string {
   return `log-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+// ---------------------------------------------------------------------------
+// Frontend secret redaction — mirrors the backend `log_bus::redact_sensitive`
+// pipeline so the LogDrawer, toasts and "复制报错" never expose raw secrets
+// (API keys, Bearer/Basic tokens, pairing codes, key=value credentials).
+// ---------------------------------------------------------------------------
+
+function isKeyChar(c: string): boolean {
+  return /^[A-Za-z0-9_\-]$/.test(c);
+}
+
+function redactPrefixedTokens(input: string): string {
+  return input.replace(
+    /(?<![A-Za-z0-9_\-])(sk-proj-|sk-ant-|github_pat_|sk-|ghp_|gho_|ghu_|ghs_|xoxb-|xoxp-|AIza)([A-Za-z0-9_\-\.\+\/=]{12,})/g,
+    "$1***",
+  );
+}
+
+function redactAuthSchemes(input: string): string {
+  return input.replace(/(?<![A-Za-z])(Bearer |Basic )([A-Za-z0-9_\-\.\+\/=]{4,})/gi, "$1***");
+}
+
+function redactCliFlags(input: string): string {
+  return input.replace(/(--token|--api-key|--pair-code|--peer-token)\s+(\S+)/gi, "$1 ***");
+}
+
+const SENSITIVE_KEYS = new Set([
+  "token",
+  "peer_token",
+  "auth_token",
+  "access_token",
+  "refresh_token",
+  "pair_code",
+  "pairing_code",
+  "api_key",
+  "apikey",
+  "openai_api_key",
+  "anthropic_api_key",
+  "deepseek_api_key",
+  "secret",
+  "client_secret",
+  "password",
+  "passwd",
+  "authorization",
+  "access_key",
+  "private_key",
+]);
+
+function isSensitiveKey(k: string): boolean {
+  if (SENSITIVE_KEYS.has(k)) return true;
+  return (
+    k.endsWith("_api_key") ||
+    k.endsWith("_token") ||
+    k.endsWith("_secret") ||
+    k.endsWith("_password")
+  );
+}
+
+function redactKvSecrets(input: string): string {
+  let out = "";
+  let i = 0;
+  const n = input.length;
+  while (i < n) {
+    const c = input[i];
+    if (/[A-Za-z_]/.test(c)) {
+      const keyStart = i;
+      const boundaryOk = keyStart === 0 || !isKeyChar(input[keyStart - 1]);
+      let keyEnd = keyStart;
+      while (keyEnd < n && isKeyChar(input[keyEnd])) keyEnd += 1;
+      if (boundaryOk && keyEnd > keyStart) {
+        const keyLower = input.slice(keyStart, keyEnd).toLowerCase();
+        if (isSensitiveKey(keyLower)) {
+          let p = keyEnd;
+          if (p < n && (input[p] === '"' || input[p] === "'")) p += 1;
+          while (p < n && input[p] === " ") p += 1;
+          if (p < n && (input[p] === "=" || input[p] === ":")) {
+            p += 1;
+            while (p < n && input[p] === " ") p += 1;
+            if (p < n && (input[p] === '"' || input[p] === "'")) {
+              const quote = input[p];
+              const valStart = p + 1;
+              let valEnd = valStart;
+              while (valEnd < n && input[valEnd] !== quote) {
+                if (input[valEnd] === "\\" && valEnd + 1 < n) valEnd += 2;
+                else valEnd += 1;
+              }
+              if (valEnd > valStart && valEnd < n) {
+                out += input.slice(keyStart, valStart) + "***" + quote;
+                i = valEnd + 1;
+                continue;
+              }
+            } else {
+              const valStart = p;
+              let valEnd = valStart;
+              while (valEnd < n && !/[\s&,;)\]}"']/.test(input[valEnd])) valEnd += 1;
+              if (valEnd > valStart) {
+                const rawVal = input.slice(valStart, valEnd);
+                if (
+                  rawVal !== "null" &&
+                  rawVal !== "true" &&
+                  rawVal !== "false" &&
+                  rawVal !== "None" &&
+                  rawVal !== "***" &&
+                  rawVal.toLowerCase() !== "bearer" &&
+                  rawVal.toLowerCase() !== "basic"
+                ) {
+                  out += input.slice(keyStart, valStart) + "***";
+                  i = valEnd;
+                  continue;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    out += input[i];
+    i += 1;
+  }
+  return out;
+}
+
+export function sanitizeSecrets(input: string): string {
+  if (!input) return "";
+  return redactKvSecrets(redactCliFlags(redactAuthSchemes(redactPrefixedTokens(input))));
+}
+
 function appendEntry(entry: LogEntry, countUnread: boolean) {
   if (seenIds.has(entry.id)) return;
   seenIds.add(entry.id);
@@ -255,14 +381,16 @@ export function recordLog(opts: {
       : opts.category === "debug"
         ? "debug"
         : "info");
+  const title = sanitizeSecrets(opts.title);
+  const detail = opts.detail !== undefined ? sanitizeSecrets(opts.detail) : undefined;
   const entry: LogEntry = {
     id: makeId(),
     ts: Date.now(),
     level,
     category: opts.category,
     source: opts.source,
-    title: opts.title,
-    detail: opts.detail,
+    title,
+    detail,
     room_id: opts.roomId,
     duration_ms: opts.durationMs,
   };
@@ -273,8 +401,8 @@ export function recordLog(opts: {
   if (opts.toast) {
     pushToast({
       level: opts.toast,
-      title: opts.title,
-      detail: opts.detail,
+      title,
+      detail,
       logId: entry.id,
     });
   }

@@ -18,6 +18,15 @@ pub fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
+/// Local timezone offset in seconds from UTC, defaulting to UTC+8 (中国标准时间).
+/// Override via `AGORA_TZ_OFFSET_SECONDS` (e.g. `-18000` for EST, `0` for UTC).
+pub fn local_tz_offset_secs() -> i64 {
+    std::env::var("AGORA_TZ_OFFSET_SECONDS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(8 * 3600)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CollabMode {
@@ -72,8 +81,15 @@ impl RoomStatus {
     }
 }
 
+pub const DEFAULT_RUN_BUDGET_SECS: u64 = 1800;
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
+
 fn default_cold_start_context_limit() -> i64 {
     8
+}
+
+fn default_run_budget_secs() -> u64 {
+    DEFAULT_RUN_BUDGET_SECS
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +110,9 @@ pub struct Room {
     /// Number of recent substantive messages injected ONLY for newly-joined / cold-start agents.
     #[serde(default = "default_cold_start_context_limit")]
     pub cold_start_context_limit: i64,
+    /// Hard total runtime budget per agent turn in seconds (default 1800s = 30m; configurable 120..=7200).
+    #[serde(default = "default_run_budget_secs")]
+    pub run_budget_secs: u64,
     /// Ignored files copied from the main checkout into each new worktree.
     pub worktree_env_files: Vec<String>,
     /// Compliance lock: when true, no prompts/code/events may leave this machine.

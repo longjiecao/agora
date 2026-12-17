@@ -3,7 +3,7 @@
 //! Hermes CLI workers, Git Worktree lifecycle, and real-time UI broadcasts.
 
 use crate::assets;
-use crate::db::{Db, McpServerRecord, SkillRecord};
+use crate::db::{Db, McpServerRecord, QueuedTurnRecord, SkillRecord};
 use crate::mesh::{MeshFrame, MeshRegistry};
 use crate::models::*;
 use crate::proc::hidden_tokio_command;
@@ -195,7 +195,7 @@ impl AgoraHub {
             }
         }
 
-        Arc::new(Self {
+        let hub = Arc::new(Self {
             db,
             hermes: Arc::new(HermesCliRunner::default()),
             generic_cli: Arc::new(GenericCliRunner),
@@ -210,7 +210,62 @@ impl AgoraHub {
             agent_chains: Mutex::new(HashMap::new()),
             pending_followups: Mutex::new(HashMap::new()),
             daily_cost_limit: limit,
-        })
+        });
+        hub.restore_persisted_queues();
+        hub
+    }
+
+    /// Rebuild the in-memory follow-up queue from persisted rows on startup so a crash or
+    /// normal close never silently drops a user message that was waiting behind a busy agent.
+    fn restore_persisted_queues(&self) {
+        let rows = match self.db.list_all_queued_turns() {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("读取持久化待续跑队列失败: {e}");
+                return;
+            }
+        };
+        if rows.is_empty() {
+            return;
+        }
+        let mut map = self.pending_followups.lock().unwrap();
+        // Re-share ONE payload Arc per message id so the single-commit guarantee survives restart.
+        let mut shared_by_id: HashMap<String, Arc<SharedQueuedPayload>> = HashMap::new();
+        let mut restored = 0usize;
+        for row in rows {
+            // AI-to-AI handoffs are transient routing: their originating run is dead after
+            // restart, so skip them and restore only user follow-ups.
+            if row.is_handoff {
+                continue;
+            }
+            let shared = shared_by_id
+                .entry(row.id.clone())
+                .or_insert_with(|| {
+                    Arc::new(SharedQueuedPayload {
+                        id: row.id.clone(),
+                        room_id: row.room_id.clone(),
+                        text: row.text.clone(),
+                        image_path: row.image_path.clone(),
+                        reply_to_id: row.reply_to_id.clone(),
+                        mentions: row.mentions.clone(),
+                        posted_msg_id: Mutex::new(row.posted_msg_id.clone()),
+                        chain_id: Mutex::new(row.chain_id.clone()),
+                        created_at: row.created_at,
+                    })
+                })
+                .clone();
+            let key = format!("{}:{}", row.room_id, row.target_handle);
+            map.entry(key).or_default().push_back(QueuedTurn {
+                shared,
+                target_handle: row.target_handle,
+                prompt_override: row.prompt_override,
+                is_handoff: false,
+            });
+            restored += 1;
+        }
+        if restored > 0 {
+            info!("已恢复 {restored} 条待续跑排队消息（跨重启不丢失）");
+        }
     }
 
     pub fn emit(&self, ev: HubEvent) {
@@ -218,12 +273,13 @@ impl AgoraHub {
     }
 
     pub fn today_str() -> String {
-        // Simple UTC+8 local date approximation without extra chrono dependency
+        // Local date approximation without extra chrono dependency; offset defaults to UTC+8
+        // and is configurable via `AGORA_TZ_OFFSET_SECONDS`.
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0)
-            + 8 * 3600;
+            + local_tz_offset_secs();
         let days = secs.div_euclid(86400);
         // Civil date from days since 1970-01-01 (Howard Hinnant algorithm)
         let z = days + 719468;
@@ -262,6 +318,7 @@ impl AgoraHub {
             rolling_summary: String::new(),
             pinned_context: String::new(),
             cold_start_context_limit: 8,
+            run_budget_secs: DEFAULT_RUN_BUDGET_SECS,
             worktree_env_files: vec![".env".to_string(), ".env.local".to_string()],
             local_only: false,
             status: RoomStatus::Idle,
@@ -375,7 +432,7 @@ impl AgoraHub {
         }
         let seq = self.db.get_message_seq(&msg.id).ok().flatten().unwrap_or(0);
         let path = Self::room_history_file(room_id);
-        let secs = (msg.created_at / 1000) + 8 * 3600;
+        let secs = (msg.created_at / 1000) + local_tz_offset_secs();
         let rem = secs.rem_euclid(86_400);
         let hh = rem / 3600;
         let mm = (rem % 3600) / 60;
@@ -911,6 +968,66 @@ impl AgoraHub {
         out
     }
 
+    /// Total distinct queued user follow-ups across ALL rooms (deduplicated by payload id).
+    /// Used by the close-window guard so the UI can warn before closing with pending messages.
+    pub fn count_all_queued_messages(&self) -> usize {
+        let map = self.pending_followups.lock().unwrap();
+        let mut ids: HashSet<String> = HashSet::new();
+        for q in map.values() {
+            for t in q.iter() {
+                if !t.is_handoff {
+                    ids.insert(t.shared.id.clone());
+                }
+            }
+        }
+        ids.len()
+    }
+
+    /// Total actively running agent tasks across ALL rooms (used by close-window guard).
+    pub fn count_active_runs(&self) -> usize {
+        self.cancels.lock().unwrap().len()
+    }
+
+    /// Flush a specific queued message immediately for any of its targets that are currently idle
+    /// (for example, messages restored from SQLite after an app restart).
+    pub fn flush_queued_message(self: &Arc<Self>, room_id: &str, queue_id: &str) -> usize {
+        let prefix = format!("{room_id}:");
+        let mut to_dispatch: Vec<(String, QueuedTurn)> = Vec::new();
+        {
+            let mut map = self.pending_followups.lock().unwrap();
+            let keys: Vec<String> = map
+                .keys()
+                .filter(|k| k.starts_with(&prefix))
+                .cloned()
+                .collect();
+            for key in keys {
+                let handle = key.strip_prefix(&prefix).unwrap_or("").to_string();
+                if self.is_cli_agent_busy(room_id, &handle) {
+                    continue;
+                }
+                if let Some(q) = map.get_mut(&key) {
+                    if let Some(pos) = q.iter().position(|t| t.shared.id == queue_id) {
+                        if let Some(turn) = q.remove(pos) {
+                            to_dispatch.push((handle, turn));
+                        }
+                    }
+                }
+            }
+            map.retain(|_, q| !q.is_empty());
+        }
+        let flushed = to_dispatch.len();
+        for (handle, turn) in to_dispatch {
+            let _ = self.db.delete_queued_turn(&turn.shared.id, &turn.target_handle);
+            self.dispatch_queued_turn(room_id, &handle, turn, "手动立即发送已恢复的排队消息");
+        }
+        if flushed > 0 {
+            self.emit(HubEvent::RoomUpdated {
+                room_id: room_id.to_string(),
+            });
+        }
+        flushed
+    }
+
     /// Cancel a specific queued follow-up message by its queue ID before it runs.
     pub fn cancel_queued_message(&self, room_id: &str, queue_id: &str) -> bool {
         let prefix = format!("{room_id}:");
@@ -929,6 +1046,7 @@ impl AgoraHub {
             }
             map.retain(|_, q| !q.is_empty());
         }
+        let _ = self.db.delete_queued_turn_by_id(queue_id);
         if removed {
             info!("已取消房间 {room_id} 中的待续跑排队消息 ({queue_id})");
             self.emit(HubEvent::RoomUpdated {
@@ -947,6 +1065,7 @@ impl AgoraHub {
             .remove(&key)
             .map(|q| q.len())
             .unwrap_or(0);
+        let _ = self.db.delete_queued_turns_for_agent(room_id, agent_handle);
         if removed > 0 {
             self.emit(HubEvent::RoomUpdated {
                 room_id: room_id.to_string(),
@@ -969,6 +1088,7 @@ impl AgoraHub {
                 removed += q.len();
             }
         }
+        let _ = self.db.delete_queued_turns_for_room(room_id);
         removed
     }
 
@@ -988,6 +1108,28 @@ impl AgoraHub {
     }
 
     fn enqueue_turn(&self, room_id: &str, turn: QueuedTurn) {
+        // Persist user follow-ups BEFORE touching the in-memory queue so an app restart never
+        // silently drops a queued message. AI-to-AI handoffs are transient routing and are
+        // intentionally NOT persisted (their originating run is dead after restart).
+        if !turn.is_handoff {
+            let rec = QueuedTurnRecord {
+                id: turn.shared.id.clone(),
+                room_id: turn.shared.room_id.clone(),
+                target_handle: turn.target_handle.clone(),
+                text: turn.shared.text.clone(),
+                image_path: turn.shared.image_path.clone(),
+                reply_to_id: turn.shared.reply_to_id.clone(),
+                mentions: turn.shared.mentions.clone(),
+                prompt_override: turn.prompt_override.clone(),
+                is_handoff: false,
+                posted_msg_id: turn.shared.posted_msg_id.lock().unwrap().clone(),
+                chain_id: turn.shared.chain_id.lock().unwrap().clone(),
+                created_at: turn.shared.created_at,
+            };
+            if let Err(e) = self.db.insert_queued_turn(&rec) {
+                error!("持久化待续跑队列消息失败: {e}");
+            }
+        }
         let key = format!("{room_id}:{}", turn.target_handle);
         self.pending_followups
             .lock()
@@ -1015,6 +1157,19 @@ impl AgoraHub {
             return;
         };
 
+        // Remove the persisted row once this agent's turn is actually popped.
+        let _ = self.db.delete_queued_turn(&turn.shared.id, &turn.target_handle);
+        self.dispatch_queued_turn(room_id, agent_handle, turn, "本轮完成，自动出队续跑排队消息");
+    }
+
+    /// Commit (once across shared targets) and dispatch a popped `QueuedTurn`.
+    fn dispatch_queued_turn(
+        self: &Arc<Self>,
+        room_id: &str,
+        agent_handle: &str,
+        turn: QueuedTurn,
+        reason: &str,
+    ) {
         let Ok(Some(room)) = self.db.get_room(room_id) else {
             return;
         };
@@ -1092,7 +1247,7 @@ impl AgoraHub {
             .as_deref()
             .unwrap_or(&turn.shared.text);
         info!(
-            "@{agent_handle} 本轮完成，自动出队续跑排队消息 ({})",
+            "@{agent_handle} {reason} ({})",
             dispatch_prompt.chars().take(48).collect::<String>()
         );
         self.emit(HubEvent::RoomUpdated {
@@ -1811,6 +1966,11 @@ impl AgoraHub {
                 None
             };
 
+            let effective_budget_secs = if room_clone.run_budget_secs == 0 {
+                DEFAULT_RUN_BUDGET_SECS
+            } else {
+                room_clone.run_budget_secs.clamp(120, 7200)
+            };
             let req = RunRequest {
                 agent: agent.clone(),
                 room_id: room_clone.id.clone(),
@@ -1819,7 +1979,8 @@ impl AgoraHub {
                 prompt: context_prompt,
                 image_path,
                 max_turns: 24,
-                run_budget_secs: 600,
+                run_budget_secs: effective_budget_secs,
+                idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
                 anti_sycophancy: strict_for_agent,
                 cold_start_fallback_prompt,
             };
@@ -1930,6 +2091,7 @@ impl AgoraHub {
                     anti_sycophancy: req.anti_sycophancy,
                     max_turns: req.max_turns,
                     run_budget_secs: req.run_budget_secs,
+                    idle_timeout_secs: req.idle_timeout_secs,
                 };
                 tokio::spawn(async move {
                     if let Err(e) = mesh.send_to_node(&remote_node_id, frame) {
@@ -2820,6 +2982,38 @@ impl AgoraHub {
         Ok(count)
     }
 
+    /// Graceful app-exit shutdown: terminate all running child processes across every room
+    /// WITHOUT deleting persisted `queued_turns` rows so pending user follow-ups survive restart.
+    pub fn shutdown_all_rooms(&self) -> usize {
+        let mut count = 0usize;
+        {
+            let mut map = self.cancels.lock().unwrap();
+            for (_, handle) in map.drain() {
+                let _ = handle.cancel_tx.send(true);
+                count += 1;
+            }
+        }
+        if let Ok(rooms) = self.db.list_rooms() {
+            for r in rooms {
+                if let Ok(agents) = self.db.list_agents(&r.id) {
+                    for a in agents {
+                        if matches!(a.status, AgentStatus::Working | AgentStatus::Thinking) {
+                            if a.adapter_type == adapter::CLI_HERMES {
+                                let _ = self.db.update_agent_session(&a.id, None);
+                            }
+                            let _ = self.db.update_agent_status(&a.id, AgentStatus::Idle);
+                        }
+                    }
+                }
+                let _ = self.db.update_room_status(&r.id, RoomStatus::Idle);
+            }
+        }
+        if count > 0 {
+            info!("应用退出：已安全终止 {count} 个运行中任务（待发送队列已持久化保留）");
+        }
+        count
+    }
+
     /// Clear all messages & chains for a room AND purge in-memory transient state
     /// (`mcp_inbox`, `pending_followups`, `active_chains`, `agent_chains`, `chat_history.md`)
     /// to prevent stale FK 787 errors or old transcript leakage.
@@ -3149,6 +3343,7 @@ impl AgoraHub {
                 anti_sycophancy,
                 max_turns,
                 run_budget_secs,
+                idle_timeout_secs,
             } => {
                 let effective_cwd = cwd.unwrap_or_else(|| {
                     std::env::current_dir()
@@ -3231,6 +3426,7 @@ impl AgoraHub {
                     image_path: None,
                     max_turns,
                     run_budget_secs,
+                    idle_timeout_secs,
                     anti_sycophancy,
                     cold_start_fallback_prompt: None,
                 };
@@ -4837,7 +5033,13 @@ mod tests {
         let hub = AgoraHub::new(db);
         let room = hub.create_room_with_defaults("cursor-cold-test", "").unwrap();
         hub.db
-            .update_room_context(&room.id, "严禁修改数据库旧字段", "- [需求] @human: 排查内存泄漏", 4)
+            .update_room_context(
+                &room.id,
+                "严禁修改数据库旧字段",
+                "- [需求] @human: 排查内存泄漏",
+                4,
+                None,
+            )
             .unwrap();
 
         let cid = new_id();
@@ -4988,5 +5190,160 @@ mod tests {
         assert!(AgoraHub::room_history_file(&room.id).is_file());
         hub.clear_room_messages(&room.id).unwrap();
         assert!(!AgoraHub::room_history_file(&room.id).is_file());
+    }
+
+    #[tokio::test]
+    async fn persisted_queue_survives_shutdown_restores_and_flushes_while_explicit_stop_clears() {
+        let db_path = std::env::temp_dir().join(format!("agora-queue-persist-{}.db", new_id()));
+        let db1 = Arc::new(Db::open(&db_path).unwrap());
+        let hub1 = AgoraHub::new(Arc::clone(&db1));
+
+        let room = hub1.create_room_with_defaults("persist-test", "").unwrap();
+        let hermes = Agent {
+            id: new_id(),
+            room_id: room.id.clone(),
+            handle: "hermes".into(),
+            display_name: "Hermes".into(),
+            adapter_type: adapter::CLI_HERMES.into(),
+            model: None,
+            reasoning: None,
+            write_mode: WriteMode::Direct,
+            system_prompt: String::new(),
+            external_session_id: None,
+            adapter_config: json!({ "bin_path": "nonexistent-hermes-test-bin" }),
+            capabilities: json!({}),
+            status: AgentStatus::Working,
+            last_seen_seq: 0,
+        };
+        db1.upsert_agent(&hermes).unwrap();
+
+        // Simulate active busy run for @hermes
+        let (tx, _rx) = watch::channel(false);
+        hub1.cancels.lock().unwrap().insert(
+            format!("{}:hermes", room.id),
+            ActiveRunHandle {
+                run_id: new_id(),
+                cancel_tx: tx,
+                steered: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        assert_eq!(hub1.count_active_runs(), 1);
+
+        // User sends follow-up while busy -> queued + persisted in SQLite
+        let queued = hub1
+            .post_human_message_with_reply(&room.id, "重启后千万别丢这条", None, None)
+            .unwrap();
+        assert_eq!(hub1.count_all_queued_messages(), 1);
+        assert_eq!(db1.list_all_queued_turns().unwrap().len(), 1);
+
+        // 1. App exit calls shutdown_all_rooms(): kills active runs, resets Idle, PRESERVES DB queue!
+        let stopped = hub1.shutdown_all_rooms();
+        assert_eq!(stopped, 1);
+        assert_eq!(hub1.count_active_runs(), 0);
+        assert_eq!(
+            db1.list_all_queued_turns().unwrap().len(),
+            1,
+            "app-exit shutdown must NOT wipe persisted queued_turns"
+        );
+        drop(hub1);
+        drop(db1);
+
+        // 2. Restart: new AgoraHub restores persisted queue into memory
+        let db2 = Arc::new(Db::open(&db_path).unwrap());
+        let hub2 = AgoraHub::new(Arc::clone(&db2));
+        assert_eq!(hub2.count_all_queued_messages(), 1);
+        let restored = hub2.list_queued_messages(&room.id);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].id, queued.id);
+        assert_eq!(restored[0].text, "重启后千万别丢这条");
+
+        // 3. Flush restored idle queue item -> commits ONE human bubble and removes DB row
+        let flushed = hub2.flush_queued_message(&room.id, &queued.id);
+        assert_eq!(flushed, 1);
+        assert_eq!(hub2.count_all_queued_messages(), 0);
+        assert_eq!(db2.list_all_queued_turns().unwrap().len(), 0);
+        let msgs = db2.list_messages(&room.id, 20, None).unwrap();
+        assert_eq!(
+            msgs.iter()
+                .filter(|m| m.sender_handle == SENDER_HUMAN && m.summary_text == "重启后千万别丢这条")
+                .count(),
+            1,
+            "flushing restored queue must commit exactly one human bubble"
+        );
+
+        // 4. Explicit stop_room() MUST clear persisted queued_turns (unlike shutdown_all_rooms)
+        let (tx2, _rx2) = watch::channel(false);
+        hub2.cancels.lock().unwrap().insert(
+            format!("{}:hermes", room.id),
+            ActiveRunHandle {
+                run_id: new_id(),
+                cancel_tx: tx2,
+                steered: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        let _ = hub2
+            .post_human_message_with_reply(&room.id, "点中止应该清理这条", None, None)
+            .unwrap();
+        assert_eq!(db2.list_all_queued_turns().unwrap().len(), 1);
+        let _ = hub2.stop_room(&room.id).unwrap();
+        assert_eq!(hub2.count_all_queued_messages(), 0);
+        assert_eq!(
+            db2.list_all_queued_turns().unwrap().len(),
+            0,
+            "explicit stop_room must clear persisted queued_turns"
+        );
+
+        let _ = hub2.delete_room(&room.id);
+        drop(hub2);
+        drop(db2);
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn dual_timeout_format_and_room_budget_persistence_work() {
+        let idle_msg = crate::runner::format_timeout_error(
+            true,
+            300,
+            420,
+            7,
+            Some("[terminal] cargo test"),
+            300,
+        );
+        assert!(idle_msg.contains("连续无响应超时 (300s)"));
+        assert!(idle_msg.contains("已执行 7 步"));
+        assert!(idle_msg.contains("[terminal] cargo test"));
+        assert!(idle_msg.contains("已静默 300s"));
+
+        let hard_msg = crate::runner::format_timeout_error(
+            false,
+            1800,
+            1800,
+            42,
+            None,
+            12,
+        );
+        assert!(hard_msg.contains("任务总耗时超过上限 (1800s)"));
+        assert!(hard_msg.contains("等待模型首个响应"));
+        assert!(hard_msg.contains("背景纪要"));
+
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let hub = AgoraHub::new(Arc::clone(&db));
+        let room = hub.create_room_with_defaults("budget-test", "").unwrap();
+        assert_eq!(room.run_budget_secs, DEFAULT_RUN_BUDGET_SECS);
+
+        // Update budget to 3600s (60 min) and verify persistence + clamping
+        db.update_room_context(&room.id, "pin", "sum", 12, Some(3600))
+            .unwrap();
+        let reloaded = db.get_room(&room.id).unwrap().unwrap();
+        assert_eq!(reloaded.run_budget_secs, 3600);
+        assert_eq!(reloaded.cold_start_context_limit, 12);
+
+        db.update_room_context(&room.id, "pin", "sum", 12, Some(99_999))
+            .unwrap();
+        assert_eq!(db.get_room(&room.id).unwrap().unwrap().run_budget_secs, 7200);
+
+        db.update_room_context(&room.id, "pin", "sum", 12, Some(10))
+            .unwrap();
+        assert_eq!(db.get_room(&room.id).unwrap().unwrap().run_budget_secs, 120);
     }
 }

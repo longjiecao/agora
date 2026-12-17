@@ -353,7 +353,8 @@ impl AgentRunner for HermesCliRunner {
                     cmd.arg("--resume").arg(sid);
                 }
 
-                cmd.stdout(std::process::Stdio::piped())
+                cmd.stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped());
 
                 #[cfg(unix)]
@@ -410,18 +411,67 @@ impl AgentRunner for HermesCliRunner {
                 let mut error_counts: HashMap<String, usize> = HashMap::new();
                 loop_tripped = false;
 
-                let deadline = tokio::time::sleep(std::time::Duration::from_secs(
-                    req.run_budget_secs.max(1),
-                ));
-                tokio::pin!(deadline);
+                let hard_budget_secs = req.run_budget_secs.max(1);
+                let idle_limit_secs = if req.idle_timeout_secs == 0 {
+                    crate::models::DEFAULT_IDLE_TIMEOUT_SECS
+                } else {
+                    req.idle_timeout_secs
+                }
+                .max(1)
+                .min(hard_budget_secs);
+                let started_at = tokio::time::Instant::now();
+                let mut last_activity_at = started_at;
+                let mut tool_steps: usize = 0;
+                let mut last_activity_label: Option<String> = None;
+
+                let hard_deadline =
+                    tokio::time::sleep(std::time::Duration::from_secs(hard_budget_secs));
+                tokio::pin!(hard_deadline);
+                let idle_deadline =
+                    tokio::time::sleep(std::time::Duration::from_secs(idle_limit_secs));
+                tokio::pin!(idle_deadline);
 
                 loop {
                     tokio::select! {
-                        _ = &mut deadline => {
+                        _ = &mut hard_deadline => {
                             let _ = child.kill().await;
-                            let _ = tx.send(AgentEvent::Error {
-                                message: format!("任务超过预算时长 ({}s)，已自动熔断", req.run_budget_secs),
-                            });
+                            let msg = crate::runner::format_timeout_error(
+                                false,
+                                hard_budget_secs,
+                                started_at.elapsed().as_secs(),
+                                tool_steps,
+                                last_activity_label.as_deref(),
+                                last_activity_at.elapsed().as_secs(),
+                            );
+                            tracing::error!(
+                                agent = %req.agent.handle,
+                                hard_budget_secs,
+                                tool_steps,
+                                last_activity = %last_activity_label.as_deref().unwrap_or("等待模型首个响应"),
+                                "{msg}"
+                            );
+                            let _ = tx.send(AgentEvent::Error { message: msg });
+                            let _ = tokio::fs::remove_file(&prompt_path).await;
+                            return Ok(());
+                        }
+                        _ = &mut idle_deadline => {
+                            let _ = child.kill().await;
+                            let msg = crate::runner::format_timeout_error(
+                                true,
+                                idle_limit_secs,
+                                started_at.elapsed().as_secs(),
+                                tool_steps,
+                                last_activity_label.as_deref(),
+                                last_activity_at.elapsed().as_secs(),
+                            );
+                            tracing::error!(
+                                agent = %req.agent.handle,
+                                idle_limit_secs,
+                                tool_steps,
+                                last_activity = %last_activity_label.as_deref().unwrap_or("等待模型首个响应"),
+                                "{msg}"
+                            );
+                            let _ = tx.send(AgentEvent::Error { message: msg });
                             let _ = tokio::fs::remove_file(&prompt_path).await;
                             return Ok(());
                         }
@@ -436,14 +486,27 @@ impl AgentRunner for HermesCliRunner {
                         next = lines.next_line() => {
                             match next {
                                 Ok(Some(line)) => {
+                                    if !line.trim().is_empty() {
+                                        last_activity_at = tokio::time::Instant::now();
+                                        idle_deadline.as_mut().reset(
+                                            last_activity_at
+                                                + std::time::Duration::from_secs(idle_limit_secs),
+                                        );
+                                    }
                                     match parse_stream_json_line(&line) {
                                         StreamLine::SessionId(sid) => {
                                             let _ = tx.send(AgentEvent::SessionId { session_id: sid });
                                         }
                                         StreamLine::ToolUse { tool, summary } => {
+                                            tool_steps += 1;
+                                            let short: String = summary.chars().take(60).collect();
+                                            last_activity_label = Some(format!("[{tool}] {short}"));
                                             let _ = tx.send(AgentEvent::ToolUse { tool, summary });
                                         }
                                         StreamLine::ToolError { key, message } => {
+                                            tool_steps += 1;
+                                            let short: String = message.chars().take(60).collect();
+                                            last_activity_label = Some(format!("[error] {short}"));
                                             let count = error_counts.entry(key).or_insert(0);
                                             *count += 1;
                                             let _ = tx.send(AgentEvent::ToolUse {
@@ -479,6 +542,9 @@ impl AgentRunner for HermesCliRunner {
                                             }
                                         }
                                         StreamLine::TextDelta(t) => {
+                                            if last_activity_label.is_none() {
+                                                last_activity_label = Some("流式输出文本中".to_string());
+                                            }
                                             accumulated.push_str(&t);
                                             let _ = tx.send(AgentEvent::TextDelta { text: t });
                                         }

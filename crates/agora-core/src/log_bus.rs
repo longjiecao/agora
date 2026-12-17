@@ -6,7 +6,7 @@
 //! - Redacted diagnostic bundle export for fast troubleshooting
 
 use crate::hub::HubEvent;
-use crate::models::{new_id, now_ms};
+use crate::models::{local_tz_offset_secs, new_id, now_ms};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -72,13 +72,14 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe as i64 - 719_468
 }
 
-/// Current local date string (`YYYY-MM-DD`, UTC+8 aligned with AgoraHub::today_str) and day number.
+/// Current local date string (`YYYY-MM-DD`, local-timezone aligned with `AgoraHub::today_str`)
+/// and day number. Offset defaults to UTC+8 and is configurable via `AGORA_TZ_OFFSET_SECONDS`.
 fn current_local_date_parts() -> (String, String, i64) {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
-        + 8 * 3600;
+        + local_tz_offset_secs();
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let hh = rem / 3600;

@@ -26,7 +26,8 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, confirm } from "@tauri-apps/plugin-dialog";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api } from "./api";
 import { InspectorPane } from "./components/InspectorPane";
 import { LogDrawer, LogStatusButton } from "./components/LogDrawer";
@@ -128,6 +129,7 @@ export default function App() {
   const [draftPinned, setDraftPinned] = useState("");
   const [draftSummary, setDraftSummary] = useState("");
   const [draftColdLimit, setDraftColdLimit] = useState(8);
+  const [draftRunBudgetSecs, setDraftRunBudgetSecs] = useState(1800);
   const [workingTick, setWorkingTick] = useState(0);
   const workingSinceRef = useRef<Record<string, number>>({});
   const [leftCollapsed, setLeftCollapsed] = useState(false);
@@ -159,7 +161,7 @@ export default function App() {
     } catch {
       // ignore invalid storage
     }
-    return { w: 460, h: 470 };
+    return { w: 460, h: 540 };
   });
   const [activeMsgId, setActiveMsgId] = useState<string | null>(null);
   const activeMsgIdRef = useRef<string | null>(null);
@@ -187,6 +189,64 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem("agora-ctx-size", JSON.stringify(ctxSize));
   }, [ctxSize]);
+
+  // Close-window guard: warn before exiting if any agent is actively running or queued
+  // messages exist (persisted queues survive restart; running tasks will be terminated).
+  const closeConfirmInFlightRef = useRef(false);
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+    const win = getCurrentWindow();
+    win
+      .onCloseRequested(async (event) => {
+        if (closeConfirmInFlightRef.current) {
+          event.preventDefault();
+          return;
+        }
+        event.preventDefault();
+        closeConfirmInFlightRef.current = true;
+        try {
+          const { active_runs, queued_messages } = await api.getCloseGuardCounts();
+          if (active_runs === 0 && queued_messages === 0) {
+            await win.destroy();
+            return;
+          }
+          const parts: string[] = [];
+          if (active_runs > 0) parts.push(`${active_runs} 个正在执行的任务`);
+          if (queued_messages > 0) parts.push(`${queued_messages} 条待发送消息`);
+          const note =
+            active_runs > 0 && queued_messages > 0
+              ? "关闭后正在执行的任务将被中止，待发送消息已持久化，下次启动可继续发送。"
+              : active_runs > 0
+                ? "关闭后正在执行的任务将被中止。"
+                : "待发送消息已持久化，下次启动后可手动立即发送或取消。";
+          const ok = await confirm(`当前还有 ${parts.join("、")}。\n\n${note}\n\n确认退出 Agora 吗？`, {
+            title: "确认退出 Agora",
+            kind: "warning",
+            okLabel: "确认退出",
+            cancelLabel: "留在此处",
+          });
+          if (ok) {
+            await win.destroy();
+          }
+        } catch {
+          await win.destroy();
+        } finally {
+          closeConfirmInFlightRef.current = false;
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {
+        // Non-Tauri browser preview fallback
+      });
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
 
   // Global click-outside & Esc dismissal for all floating popovers and modals
   useEffect(() => {
@@ -1960,6 +2020,7 @@ export default function App() {
                         setDraftPinned(room.pinned_context ?? "");
                         setDraftSummary(room.rolling_summary ?? "");
                         setDraftColdLimit(room.cold_start_context_limit ?? 8);
+                        setDraftRunBudgetSecs(room.run_budget_secs ?? 1800);
                       }
                       setContextMenuOpen((v) => !v);
                     }}
@@ -2008,7 +2069,7 @@ export default function App() {
                           e.preventDefault();
                           startContextResize("bottom-left", e.clientX, e.clientY);
                         }}
-                        onDoubleClick={() => setCtxSize({ w: 460, h: 470 })}
+                        onDoubleClick={() => setCtxSize({ w: 460, h: 540 })}
                         title="拖动左下角调整窗口大小 · 双击恢复默认"
                         className="absolute left-0 bottom-0 w-4 h-4 cursor-nesw-resize flex items-end justify-start p-1 text-[var(--muted)]/60 hover:text-[var(--primary)] transition-colors"
                       >
@@ -2113,6 +2174,40 @@ export default function App() {
                         </p>
                       </div>
 
+                      <div className="space-y-1.5 pt-1 border-t border-[var(--border)]/70 shrink-0">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-[var(--fg)] font-medium">
+                            单次任务总时长上限（双超时保护）
+                          </span>
+                          <span className="text-[var(--muted)] tabular-nums">
+                            {Math.round(draftRunBudgetSecs / 60)} 分钟
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1">
+                          {[
+                            { secs: 600, label: "10 分钟" },
+                            { secs: 1800, label: "30 分钟" },
+                            { secs: 3600, label: "60 分钟" },
+                          ].map((opt) => (
+                            <button
+                              key={opt.secs}
+                              type="button"
+                              onClick={() => setDraftRunBudgetSecs(opt.secs)}
+                              className={`flex-1 py-1 rounded-md border text-[11px] tabular-nums transition ${
+                                draftRunBudgetSecs === opt.secs
+                                  ? "border-[var(--primary)] bg-[var(--primary)]/15 text-[var(--primary)] font-semibold"
+                                  : "border-[var(--border)] bg-[var(--bg)] text-[var(--muted)] hover:text-[var(--fg)]"
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                        <p className="text-[10px] text-[var(--muted)] leading-relaxed">
+                          连续 5 分钟无任何输出将提前判定假死熔断；有工具或文本输出时自动续命，直至达到总时长上限。
+                        </p>
+                      </div>
+
                       <div className="flex justify-end gap-1.5 pt-1 shrink-0">
                         <button
                           type="button"
@@ -2130,10 +2225,11 @@ export default function App() {
                                 draftPinned,
                                 draftSummary,
                                 draftColdLimit,
+                                draftRunBudgetSecs,
                               );
                               await loadSnapshot(room.id);
                               setContextMenuOpen(false);
-                              logUiSuccess("已保存房间背景纪要与新成员上下文配置", {
+                              logUiSuccess("已保存房间背景纪要与双超时配置", {
                                 source: "Hub",
                               });
                             } catch {
@@ -2446,40 +2542,70 @@ export default function App() {
                   <span className="text-[10px] opacity-75">当前轮完成后按序自动发出</span>
                 </div>
                 <div className="divide-y divide-[var(--border)]/45">
-                  {queuedMessages.map((q) => (
-                    <div
-                      key={q.id}
-                      className="group flex items-center justify-between gap-2 px-2.5 py-1 text-[11px] hover:bg-[var(--card)]/70 transition-colors"
-                    >
-                      <span className="inline-flex items-center gap-1.5 min-w-0">
-                        <span className="font-medium text-[var(--primary)] shrink-0">
-                          {q.target_handles.map((h) => `@${h}`).join(" ")}
-                        </span>
-                        {q.reply_to_id && (
-                          <CornerUpLeft className="w-3 h-3 text-[var(--muted)] shrink-0" />
-                        )}
-                        <span className="truncate text-[var(--fg)]/90">
-                          {q.text.replace(/\s+/g, " ")}
-                        </span>
-                      </span>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          try {
-                            await api.cancelQueuedMessage(room.id, q.id);
-                            await loadSnapshot(room.id);
-                            logUiSuccess("已取消该条待发送消息", { source: "Hub" });
-                          } catch {
-                            // Logged by api.cancelQueuedMessage
-                          }
-                        }}
-                        title="取消此条待发送消息"
-                        className="p-0.5 rounded text-[var(--muted)] hover:text-[#ef4444] shrink-0 transition"
+                  {queuedMessages.map((q) => {
+                    const hasIdleTarget = q.target_handles.some((h) => {
+                      const targetAgent = agents.find(
+                        (a) => a.handle.toLowerCase() === h.toLowerCase(),
+                      );
+                      return targetAgent ? !isAgentBusy(targetAgent, mcpStates) : false;
+                    });
+                    return (
+                      <div
+                        key={q.id}
+                        className="group flex items-center justify-between gap-2 px-2.5 py-1 text-[11px] hover:bg-[var(--card)]/70 transition-colors"
                       >
-                        <X className="w-3 h-3" />
-                      </button>
-                    </div>
-                  ))}
+                        <span className="inline-flex items-center gap-1.5 min-w-0">
+                          <span className="font-medium text-[var(--primary)] shrink-0">
+                            {q.target_handles.map((h) => `@${h}`).join(" ")}
+                          </span>
+                          {q.reply_to_id && (
+                            <CornerUpLeft className="w-3 h-3 text-[var(--muted)] shrink-0" />
+                          )}
+                          <span className="truncate text-[var(--fg)]/90">
+                            {q.text.replace(/\s+/g, " ")}
+                          </span>
+                        </span>
+                        <div className="inline-flex items-center gap-1 shrink-0">
+                          {hasIdleTarget && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  const n = await api.flushQueuedMessage(room.id, q.id);
+                                  await loadSnapshot(room.id);
+                                  if (n > 0) {
+                                    logUiSuccess("已立即发送恢复的待发送消息", { source: "Hub" });
+                                  }
+                                } catch {
+                                  // Logged by api.flushQueuedMessage
+                                }
+                              }}
+                              title="目标成员当前已空闲，点击立即发出此消息"
+                              className="px-1.5 py-0.5 rounded bg-[var(--primary)]/12 text-[var(--primary)] hover:bg-[var(--primary)]/20 text-[10px] font-medium transition"
+                            >
+                              立即发送
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                await api.cancelQueuedMessage(room.id, q.id);
+                                await loadSnapshot(room.id);
+                                logUiSuccess("已取消该条待发送消息", { source: "Hub" });
+                              } catch {
+                                // Logged by api.cancelQueuedMessage
+                              }
+                            }}
+                            title="取消此条待发送消息"
+                            className="p-0.5 rounded text-[var(--muted)] hover:text-[#ef4444] shrink-0 transition"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}

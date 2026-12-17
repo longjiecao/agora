@@ -69,11 +69,40 @@ pub struct RunRequest {
     /// Optional local image path (`--image`).
     pub image_path: Option<String>,
     pub max_turns: u32,
+    /// Hard total wall-clock cap for a single turn (default 1800s = 30m).
     pub run_budget_secs: u64,
+    /// Idle-hang timeout (default 300s = 5m): resets on every tool call or streamed output line.
+    pub idle_timeout_secs: u64,
     pub anti_sycophancy: bool,
     /// Full cold-start prompt used automatically if a stateful CLI `--resume` fails
     /// and self-heals into a brand-new empty session.
     pub cold_start_fallback_prompt: Option<String>,
+}
+
+/// Format a rich, actionable timeout error message including the "death scene"
+/// (distinguishing silent-hang idle timeout vs total-budget cap, elapsed runtime,
+/// tool steps completed, last observed activity, and silent duration).
+pub fn format_timeout_error(
+    is_idle: bool,
+    limit_secs: u64,
+    elapsed_secs: u64,
+    tool_steps: usize,
+    last_activity: Option<&str>,
+    silent_secs: u64,
+) -> String {
+    let last = last_activity
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("等待模型首个响应");
+    if is_idle {
+        format!(
+            "连续无响应超时 ({limit_secs}s)，已自动熔断（总耗时 {elapsed_secs}s · 已执行 {tool_steps} 步 · 最后活动：{last} · 已静默 {silent_secs}s）"
+        )
+    } else {
+        format!(
+            "任务总耗时超过上限 ({limit_secs}s)，已自动熔断（总耗时 {elapsed_secs}s · 已执行 {tool_steps} 步 · 最后活动：{last}；可在「背景纪要」调高单次预算时长）"
+        )
+    }
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

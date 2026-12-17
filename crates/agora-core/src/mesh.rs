@@ -69,6 +69,10 @@ pub struct RemoteDiffRecord {
     pub received_at: i64,
 }
 
+fn default_mesh_idle_timeout_secs() -> u64 {
+    crate::models::DEFAULT_IDLE_TIMEOUT_SECS
+}
+
 /// Wire frames exchanged symmetrically between two Agora peers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -127,6 +131,8 @@ pub enum MeshFrame {
         anti_sycophancy: bool,
         max_turns: u32,
         run_budget_secs: u64,
+        #[serde(default = "default_mesh_idle_timeout_secs")]
+        idle_timeout_secs: u64,
     },
     CancelTask {
         task_id: String,

@@ -177,12 +177,19 @@ export const api = {
     pinnedContext: string,
     rollingSummary: string,
     coldStartContextLimit: number,
+    runBudgetSecs?: number,
   ) =>
     invokeLogged<Room>(
       "cmd_update_room_context",
-      { roomId, pinnedContext, rollingSummary, coldStartContextLimit },
       {
-        label: `更新房间背景纪要（新成员冷启动上下文 ${coldStartContextLimit} 条）`,
+        roomId,
+        pinnedContext,
+        rollingSummary,
+        coldStartContextLimit,
+        runBudgetSecs: runBudgetSecs ?? null,
+      },
+      {
+        label: `更新房间背景与超时配置（冷启动 ${coldStartContextLimit} 条 · 上限 ${Math.round((runBudgetSecs ?? 1800) / 60)} 分钟）`,
         source: "Hub",
         roomId,
       },
@@ -207,6 +214,19 @@ export const api = {
         roomId,
       },
     ),
+  flushQueuedMessage: (roomId: string, queueId: string) =>
+    invokeLogged<number>(
+      "cmd_flush_queued_message",
+      { roomId, queueId },
+      {
+        label: "立即发送已恢复的排队消息",
+        source: "Hub",
+        roomId,
+      },
+    ),
+  countQueuedMessages: () => invoke<number>("cmd_count_queued_messages"),
+  getCloseGuardCounts: () =>
+    invoke<{ active_runs: number; queued_messages: number }>("cmd_close_guard_counts"),
   addAgent: (agent: Agent) =>
     invokeLogged<Agent>(
       "cmd_add_agent",
