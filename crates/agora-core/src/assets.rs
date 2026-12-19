@@ -54,6 +54,10 @@ pub struct DetectedGuiIde {
     pub config_path: String,
     pub detected: bool,
     pub already_injected: bool,
+    #[serde(default)]
+    pub path_stale: bool,
+    #[serde(default)]
+    pub configured_command: Option<String>,
 }
 
 pub fn default_agy_skills_dir() -> Option<PathBuf> {
@@ -871,33 +875,82 @@ fn resolve_gui_ide(spec: &GuiIdeSpec) -> Option<(PathBuf, bool)> {
     Some((chosen_cfg, detected))
 }
 
-pub fn config_file_has_agora(path: &Path) -> bool {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return false;
+fn normalize_exe_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix("//?/"))
+        .unwrap_or(trimmed);
+    let norm = stripped.replace('\\', "/");
+    if cfg!(windows) {
+        norm.to_ascii_lowercase()
+    } else {
+        norm
+    }
+}
+
+/// Inspect whether `path` already has `mcpServers.agora` and whether its configured
+/// executable command no longer matches `current_exe`, is disabled, or misses `--mcp-bridge`.
+pub fn inspect_agora_mcp_entry(path: &Path, current_exe: Option<&str>) -> (bool, bool, Option<String>) {
+    let Ok(val) = read_json_object_safe(path) else {
+        return (false, false, None);
     };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return false;
-    };
-    val.get("mcpServers")
+    let Some(entry) = val
+        .get("mcpServers")
         .and_then(|v| v.as_object())
-        .map(|m| m.contains_key("agora"))
-        .unwrap_or(false)
+        .and_then(|m| m.get("agora"))
+    else {
+        return (false, false, None);
+    };
+    let configured_cmd = entry
+        .get("command")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let disabled = entry.get("disabled").and_then(|v| v.as_bool()) == Some(true)
+        || entry.get("enabled").and_then(|v| v.as_bool()) == Some(false);
+    let missing_bridge_arg = entry
+        .get("args")
+        .and_then(|v| v.as_array())
+        .map(|arr| !arr.iter().any(|x| x.as_str() == Some("--mcp-bridge")))
+        .unwrap_or(true);
+    let cmd_mismatch = match (&configured_cmd, current_exe) {
+        (Some(cfg_cmd), Some(cur)) if !cur.trim().is_empty() => {
+            normalize_exe_path(cfg_cmd) != normalize_exe_path(cur)
+        }
+        _ => false,
+    };
+    let path_stale = cmd_mismatch || disabled || missing_bridge_arg;
+    (true, path_stale, configured_cmd)
+}
+
+pub fn config_file_has_agora(path: &Path) -> bool {
+    inspect_agora_mcp_entry(path, None).0
 }
 
 /// Detect installed external GUI IDEs on the current machine (Windows / macOS / Linux)
 /// using real install signature markers (no empty-folder false positives, catches WorkBuddy etc.).
 pub fn detect_gui_ides() -> Vec<DetectedGuiIde> {
+    let current_exe = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
     gui_ide_candidates()
         .into_iter()
         .filter_map(|spec| {
             let (path, detected) = resolve_gui_ide(&spec)?;
-            let already_injected = path.is_file() && config_file_has_agora(&path);
+            let (already_injected, path_stale, configured_command) = if path.is_file() {
+                inspect_agora_mcp_entry(&path, current_exe.as_deref())
+            } else {
+                (false, false, None)
+            };
             Some(DetectedGuiIde {
                 id: spec.id.to_string(),
                 display_name: spec.display_name.to_string(),
                 config_path: path.to_string_lossy().to_string(),
                 detected,
                 already_injected,
+                path_stale,
+                configured_command,
             })
         })
         .collect()
@@ -1050,11 +1103,26 @@ pub fn inject_mcp_into_config_file(path: &Path, ide_id: &str, exe_path: &str) ->
     if root.get("mcpServers").and_then(|v| v.as_object()).is_none() {
         root["mcpServers"] = serde_json::json!({});
     }
-    let normalized_exe = exe_path.replace('\\', "/");
-    root["mcpServers"]["agora"] = serde_json::json!({
-        "command": normalized_exe,
-        "args": ["--mcp-bridge", "--handle", ide_id]
-    });
+    let normalized_exe = exe_path
+        .trim()
+        .strip_prefix(r"\\?\")
+        .or_else(|| exe_path.trim().strip_prefix("//?/"))
+        .unwrap_or(exe_path.trim())
+        .replace('\\', "/");
+    // Preserve any user-customized fields (e.g. `env`) inside existing `mcpServers.agora`.
+    let mut entry = root["mcpServers"]
+        .get("agora")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    entry.insert("command".to_string(), serde_json::json!(normalized_exe));
+    entry.insert(
+        "args".to_string(),
+        serde_json::json!(["--mcp-bridge", "--handle", ide_id]),
+    );
+    entry.insert("disabled".to_string(), serde_json::json!(false));
+    entry.remove("enabled");
+    root["mcpServers"]["agora"] = serde_json::Value::Object(entry);
 
     write_json_atomic(path, &root)
 }
@@ -1209,5 +1277,41 @@ mod tests {
         std::fs::write(&broken_cfg, original).unwrap();
         assert!(inject_mcp_into_config_file(&broken_cfg, "cursor", "C:/agora.exe").is_err());
         assert_eq!(std::fs::read_to_string(&broken_cfg).unwrap(), original);
+    }
+
+    #[test]
+    fn detects_stale_agora_mcp_command_path() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg = dir.path().join("mcp.json");
+        inject_mcp_into_config_file(&cfg, "workbuddy", "D:/old/agora-desktop.exe").unwrap();
+
+        let (inj_same, stale_same, cmd_same) =
+            inspect_agora_mcp_entry(&cfg, Some("D:/old/agora-desktop.exe"));
+        assert!(inj_same);
+        assert!(!stale_same);
+        assert_eq!(cmd_same.as_deref(), Some("D:/old/agora-desktop.exe"));
+
+        let (inj_diff, stale_diff, _) =
+            inspect_agora_mcp_entry(&cfg, Some("D:/new/agora-desktop.exe"));
+        assert!(inj_diff);
+        assert!(stale_diff);
+
+        let raw = std::fs::read_to_string(&cfg).unwrap();
+        assert!(raw.contains("\"disabled\": false"));
+
+        // Preserves custom env fields when re-injecting and normalizes Windows verbatim prefix.
+        let mut val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        val["mcpServers"]["agora"]["env"] = serde_json::json!({"AGORA_IPC_PIPE": "custom"});
+        val["mcpServers"]["agora"]["disabled"] = serde_json::json!(true);
+        std::fs::write(&cfg, serde_json::to_string_pretty(&val).unwrap()).unwrap();
+        assert!(inspect_agora_mcp_entry(&cfg, Some(r"\\?\D:\old\agora-desktop.exe")).1);
+
+        inject_mcp_into_config_file(&cfg, "workbuddy", r"\\?\D:\old\agora-desktop.exe").unwrap();
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(after["mcpServers"]["agora"]["env"]["AGORA_IPC_PIPE"], "custom");
+        assert_eq!(after["mcpServers"]["agora"]["disabled"], false);
+        assert_eq!(after["mcpServers"]["agora"]["command"], "D:/old/agora-desktop.exe");
+        assert!(!inspect_agora_mcp_entry(&cfg, Some("D:/old/agora-desktop.exe")).1);
     }
 }

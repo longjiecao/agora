@@ -248,6 +248,20 @@ impl Drop for UnixProcessGroupGuard {
     }
 }
 
+/// Append a line into a bounded rolling tail buffer (keeping the LAST `max_bytes`
+/// cleanly sliced on a UTF-8 char boundary so the actual trailing error is never lost).
+pub fn append_rolling_tail(buf: &mut String, line: &str, max_bytes: usize) {
+    buf.push_str(line);
+    buf.push('\n');
+    if buf.len() > max_bytes {
+        let mut drop_from = buf.len() - max_bytes;
+        while drop_from < buf.len() && !buf.is_char_boundary(drop_from) {
+            drop_from += 1;
+        }
+        buf.drain(..drop_from);
+    }
+}
+
 /// Wait until cancellation is triggered (`true` sent) or the watch sender is dropped.
 /// Treating a dropped `watch::Sender` as immediate cancellation avoids 100% CPU busy-loops
 /// if a runner handle is replaced or dropped before sending `true`.

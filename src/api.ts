@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { logUiError, markErrorLogged, recordLog } from "./logStore";
+import { logUiError, markErrorLogged, recordLog, sanitizeSecrets } from "./logStore";
 import type {
   Agent,
   BootstrapPayload,
@@ -308,16 +308,19 @@ export const api = {
     text: string,
     imagePath: string | null = null,
     replyToId: string | null = null,
-  ) =>
-    invokeLogged<Message>(
+  ) => {
+    const previewFull = sanitizeSecrets(text.replace(/\s+/g, " "));
+    const preview = `${previewFull.slice(0, 32)}${previewFull.length > 32 ? "…" : ""}`;
+    return invokeLogged<Message>(
       "cmd_post_message",
       { roomId, text, imagePath, replyToId },
       {
-        label: `发送消息（${text.replace(/\s+/g, " ").slice(0, 32)}${text.length > 32 ? "…" : ""}）`,
+        label: `发送消息（${preview}）`,
         source: "Hub",
         roomId,
       },
-    ),
+    );
+  },
   approvePlan: (roomId: string, msgId: string) =>
     invokeLogged<void>(
       "cmd_approve_plan",

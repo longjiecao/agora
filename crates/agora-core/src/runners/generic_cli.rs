@@ -434,11 +434,16 @@ impl AgentRunner for GenericCliRunner {
             let _job_guard = match crate::runner::WindowsJobGuard::new() {
                 Ok(g) => {
                     if let Some(pid) = child.id() {
-                        let _ = g.assign_pid(pid);
+                        if let Err(e) = g.assign_pid(pid) {
+                            tracing::warn!("CLI 子进程绑定 Job Object 失败 (pid={pid}): {e}");
+                        }
                     }
                     Some(g)
                 }
-                Err(_) => None,
+                Err(e) => {
+                    tracing::warn!("创建 Windows Job Object 失败: {e}");
+                    None
+                }
             };
             #[cfg(unix)]
             let _pgid_guard = child.id().map(crate::runner::UnixProcessGroupGuard::new);
@@ -449,16 +454,13 @@ impl AgentRunner for GenericCliRunner {
             });
 
             let stdout = child.stdout.take().expect("piped stdout");
-            // Drain stderr concurrently so the OS pipe buffer can never fill and deadlock.
+            // Drain stderr concurrently, keeping a rolling tail of the last 4096 bytes.
             let stderr_task = child.stderr.take().map(|stderr| {
                 tokio::spawn(async move {
                     let mut lines = BufReader::new(stderr).lines();
                     let mut buf = String::new();
                     while let Ok(Some(l)) = lines.next_line().await {
-                        if buf.len() < 2048 {
-                            buf.push_str(&l);
-                            buf.push('\n');
-                        }
+                        crate::runner::append_rolling_tail(&mut buf, &l, 4096);
                     }
                     buf
                 })
@@ -491,7 +493,9 @@ impl AgentRunner for GenericCliRunner {
 
             loop {
                 tokio::select! {
+                    biased;
                     _ = &mut hard_deadline => {
+                        if let Some(h) = stderr_task.as_ref() { h.abort(); }
                         let _ = child.kill().await;
                         let msg = crate::runner::format_timeout_error(
                             false,
@@ -514,10 +518,13 @@ impl AgentRunner for GenericCliRunner {
                         return Ok(());
                     }
                     _ = &mut idle_deadline => {
+                        if let Some(h) = stderr_task.as_ref() { h.abort(); }
                         let _ = child.kill().await;
+                        let is_idle = started_at.elapsed()
+                            < std::time::Duration::from_secs(hard_budget_secs);
                         let msg = crate::runner::format_timeout_error(
-                            true,
-                            idle_limit_secs,
+                            is_idle,
+                            if is_idle { idle_limit_secs } else { hard_budget_secs },
                             started_at.elapsed().as_secs(),
                             tool_steps,
                             last_activity_label.as_deref(),
@@ -527,6 +534,7 @@ impl AgentRunner for GenericCliRunner {
                             agent = %req.agent.handle,
                             preset,
                             idle_limit_secs,
+                            hard_budget_secs,
                             tool_steps,
                             last_activity = %last_activity_label.as_deref().unwrap_or("等待模型首个响应"),
                             "{msg}"
@@ -536,6 +544,7 @@ impl AgentRunner for GenericCliRunner {
                         return Ok(());
                     }
                     _ = crate::runner::wait_for_cancel(&mut cancel) => {
+                        if let Some(h) = stderr_task.as_ref() { h.abort(); }
                         let _ = child.kill().await;
                         let _ = tx.send(AgentEvent::Error {
                             message: "任务已被用户中止".to_string(),
@@ -611,7 +620,11 @@ impl AgentRunner for GenericCliRunner {
 
             let status = child.wait().await;
             let stderr_tail = match stderr_task {
-                Some(h) => h.await.unwrap_or_default(),
+                Some(h) => tokio::time::timeout(std::time::Duration::from_secs(3), h)
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or_default(),
                 None => String::new(),
             };
             let _ = remove_prompt(prompt_path.as_ref()).await;

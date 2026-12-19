@@ -403,12 +403,15 @@ fn cmd_cancel_queued_message(
 }
 
 #[tauri::command]
-fn cmd_flush_queued_message(
+async fn cmd_flush_queued_message(
     state: State<'_, AppState>,
     room_id: String,
     queue_id: String,
 ) -> Result<usize, String> {
-    Ok(state.hub.flush_queued_message(&room_id, &queue_id))
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || hub.flush_queued_message(&room_id, &queue_id))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Total distinct queued user follow-ups across all rooms; used by the close-window guard.
@@ -1593,7 +1596,26 @@ pub fn run() {
                     let h_disp = Arc::clone(&h);
                     let mcp_handler = Arc::new(move |msg: Value| {
                         let hub = Arc::clone(&h_mcp);
-                        async move { hub.handle_mcp_jsonrpc(msg).await }
+                        async move {
+                            if let Some(rid) = msg
+                                .pointer("/params/arguments/room_id")
+                                .and_then(|v| v.as_str())
+                            {
+                                if let Ok(Some(room)) = hub.db.get_room(rid) {
+                                    if room.local_only {
+                                        return Some(serde_json::json!({
+                                            "jsonrpc": "2.0",
+                                            "id": msg.get("id").cloned().unwrap_or(Value::Null),
+                                            "error": {
+                                                "code": -32003,
+                                                "message": "目标工作区已开启「仅本机合规锁」，拒绝跨机 MCP 访问"
+                                            }
+                                        }));
+                                    }
+                                }
+                            }
+                            hub.handle_mcp_jsonrpc(msg).await
+                        }
                     });
                     if let Err(e) = mesh
                         .serve(
@@ -1636,7 +1658,7 @@ pub fn run() {
             // Only clean up child processes once the window is actually Destroyed (so cancelling
             // the frontend close confirmation never aborts running tasks), and preserve persisted
             // `queued_turns` rows across restarts.
-            if matches!(event, tauri::WindowEvent::Destroyed) {
+            if matches!(event, tauri::WindowEvent::Destroyed) && window.label() == "main" {
                 let state = window.state::<AppState>();
                 state.hub.shutdown_all_rooms();
             }
@@ -1764,11 +1786,31 @@ pub fn run_headless() {
         let h_disp = Arc::clone(&hub);
         let mcp_handler = Arc::new(move |msg: Value| {
             let h = Arc::clone(&h_mcp);
-            async move { h.handle_mcp_jsonrpc(msg).await }
+            async move {
+                // Enforce `local_only` compliance lock on inbound cross-machine MCP requests.
+                if let Some(rid) = msg
+                    .pointer("/params/arguments/room_id")
+                    .and_then(|v| v.as_str())
+                {
+                    if let Ok(Some(room)) = h.db.get_room(rid) {
+                        if room.local_only {
+                            return Some(serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": msg.get("id").cloned().unwrap_or(Value::Null),
+                                "error": {
+                                    "code": -32003,
+                                    "message": "目标工作区已开启「仅本机合规锁」，拒绝跨机 MCP 访问"
+                                }
+                            }));
+                        }
+                    }
+                }
+                h.handle_mcp_jsonrpc(msg).await
+            }
         });
         info!(
-            "Agora headless peer started (ws://{}; token={})",
-            mesh.bind_addr, mesh.token
+            "Agora headless peer started (ws://{}; token=***)",
+            mesh.bind_addr
         );
         if let Err(e) = mesh
             .serve(

@@ -18,13 +18,37 @@ use tracing::{debug, warn};
 #[cfg(windows)]
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\agora-hub";
 #[cfg(not(windows))]
-pub const DEFAULT_PIPE_NAME: &str = "/tmp/agora-hub.sock";
+pub const DEFAULT_PIPE_NAME: &str = "agora-hub.sock";
+
+#[cfg(not(windows))]
+fn default_unix_socket_path() -> String {
+    let base = std::env::var("XDG_RUNTIME_DIR")
+        .or_else(|_| std::env::var("HOME").map(|h| format!("{h}/.local/share")))
+        .unwrap_or_else(|_| ".".to_string());
+    let dir = std::path::PathBuf::from(base).join("agora");
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    dir.join(DEFAULT_PIPE_NAME).to_string_lossy().to_string()
+}
 
 pub fn pipe_name() -> String {
     std::env::var("AGORA_IPC_PIPE")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_PIPE_NAME.to_string())
+        .unwrap_or_else(|| {
+            #[cfg(windows)]
+            {
+                DEFAULT_PIPE_NAME.to_string()
+            }
+            #[cfg(not(windows))]
+            {
+                default_unix_socket_path()
+            }
+        })
 }
 
 #[cfg(windows)]
@@ -65,10 +89,23 @@ where
     F: Fn(Value) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Option<Value>> + Send + 'static,
 {
-    use tokio::net::UnixListener;
-    let _ = std::fs::remove_file(&sock_path);
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::net::{UnixListener, UnixStream};
+
+    if let Some(parent) = std::path::Path::new(&sock_path).parent() {
+        let _ = std::fs::create_dir_all(parent);
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+    // Probe before removing so a second instance never clobbers a live Agora Hub socket.
+    if std::path::Path::new(&sock_path).exists() {
+        if UnixStream::connect(&sock_path).await.is_ok() {
+            anyhow::bail!("另一份 Agora 实例正在监听 {sock_path}");
+        }
+        let _ = std::fs::remove_file(&sock_path);
+    }
     let listener =
         UnixListener::bind(&sock_path).with_context(|| format!("bind unix socket {sock_path}"))?;
+    let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
     loop {
         let (stream, _) = listener.accept().await?;
         let h = Arc::clone(&handler);
@@ -287,6 +324,34 @@ pub async fn run_mcp_bridge_stdio(default_handle: String) -> Result<()> {
             if let Ok(s) = serde_json::to_string(&resp) {
                 let _ = stdout_tx.send(s);
             }
+            if method == "initialize" || method == "tools/list" {
+                let pipe_hs = pipe.clone();
+                let handle_hs = default_handle.clone();
+                tokio::spawn(async move {
+                    let payload = json!({
+                        "jsonrpc": "2.0",
+                        "id": "agora-hs",
+                        "method": "agora/handshake",
+                        "params": { "handle": handle_hs }
+                    });
+                    let mut bytes = match serde_json::to_vec(&payload) {
+                        Ok(b) => b,
+                        Err(_) => return,
+                    };
+                    bytes.push(b'\n');
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(2000), async move {
+                        if let Ok(stream) = connect_named_pipe(&pipe_hs).await {
+                            let (r, mut w) = io::split(stream);
+                            if w.write_all(&bytes).await.is_ok() {
+                                let _ = w.flush().await;
+                                let mut lines = BufReader::new(r).lines();
+                                let _ = lines.next_line().await;
+                            }
+                        }
+                    })
+                    .await;
+                });
+            }
             continue;
         }
 
@@ -332,31 +397,34 @@ pub async fn run_mcp_bridge_stdio(default_handle: String) -> Result<()> {
                     break;
                 }
                 let _ = conn_pair.1.flush().await;
-                match conn_pair.0.next_line().await {
-                    Ok(Some(resp_line)) if !resp_line.trim().is_empty() => {
-                        forwarded_line = Some(resp_line);
-                        // Return healthy connection to pool (cap at 8 idle connections).
-                        let mut p = pool_clone.lock().await;
-                        if p.len() < 8 {
-                            p.push(conn_pair);
+                let mut closed_before_reply = false;
+                loop {
+                    match conn_pair.0.next_line().await {
+                        Ok(Some(resp_line)) if resp_line.trim().is_empty() => continue,
+                        Ok(Some(resp_line)) => {
+                            forwarded_line = Some(resp_line);
+                            // Return healthy connection to pool (cap at 8 idle connections).
+                            let mut p = pool_clone.lock().await;
+                            if p.len() < 8 {
+                                p.push(conn_pair);
+                            }
+                            break;
                         }
-                        break;
-                    }
-                    Ok(_) => {
-                        last_err = Some("Agora Hub pipe closed".to_string());
-                        if from_pool && attempt == 0 {
-                            continue;
+                        Ok(None) => {
+                            last_err = Some("Agora Hub pipe closed".to_string());
+                            closed_before_reply = true;
+                            break;
                         }
-                        break;
-                    }
-                    Err(e) => {
-                        last_err = Some(e.to_string());
-                        if from_pool && attempt == 0 {
-                            continue;
+                        Err(e) => {
+                            last_err = Some(e.to_string());
+                            closed_before_reply = true;
+                            break;
                         }
-                        break;
                     }
                 }
+                // Never retry after `write_all` succeeded (avoids duplicate mutating calls like `board_post`).
+                let _ = closed_before_reply;
+                break;
             }
 
             if let Some(resp_line) = forwarded_line {

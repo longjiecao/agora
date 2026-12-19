@@ -447,6 +447,13 @@ pub fn build_http_client_with_proxy(proxy_url: Option<&str>) -> Result<reqwest::
     builder.build().context("build reqwest client")
 }
 
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Apply a remote `git format-patch` / unified patch bundle into a local repo cleanly.
 pub fn apply_remote_patch(repo_path: impl AsRef<Path>, patch_bundle: &str) -> Result<String> {
     if patch_bundle.trim().is_empty() {
@@ -454,13 +461,13 @@ pub fn apply_remote_patch(repo_path: impl AsRef<Path>, patch_bundle: &str) -> Re
     }
     let tmp = std::env::temp_dir().join(format!("agora_remote_{}.patch", uuid::Uuid::new_v4()));
     std::fs::write(&tmp, patch_bundle.as_bytes())?;
+    let _guard = TempFileGuard(tmp.clone());
 
     let check = hidden_command("git")
         .current_dir(repo_path.as_ref())
         .args(["apply", "--check", &tmp.to_string_lossy()])
         .output()?;
     if !check.status.success() {
-        let _ = std::fs::remove_file(&tmp);
         bail!(
             "补丁预检冲突，未修改本地仓库: {}",
             String::from_utf8_lossy(&check.stderr).trim()
@@ -471,7 +478,6 @@ pub fn apply_remote_patch(repo_path: impl AsRef<Path>, patch_bundle: &str) -> Re
         .current_dir(repo_path.as_ref())
         .args(["apply", "--3way", &tmp.to_string_lossy()])
         .output()?;
-    let _ = std::fs::remove_file(&tmp);
     if !apply.status.success() {
         bail!(
             "应用远端补丁失败: {}",
@@ -479,6 +485,16 @@ pub fn apply_remote_patch(repo_path: impl AsRef<Path>, patch_bundle: &str) -> Re
         );
     }
     Ok("已将远端节点补丁安全应用至本地工作区".to_string())
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut diff: u8 = (ab.len() ^ bb.len()) as u8;
+    for i in 0..ab.len().min(bb.len()) {
+        diff |= ab[i] ^ bb[i];
+    }
+    diff == 0 && ab.len() == bb.len()
 }
 
 pub fn local_machine_name() -> String {
@@ -511,7 +527,23 @@ pub fn load_or_create_mesh_token() -> String {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(&path, &token);
+    #[cfg(unix)]
+    let write_res = {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .and_then(|mut f| f.write_all(token.as_bytes()))
+    };
+    #[cfg(not(unix))]
+    let write_res = std::fs::write(&path, &token);
+    if let Err(e) = write_res {
+        warn!("写入 mesh_token.txt 失败 ({}): {e}", path.display());
+    }
     token
 }
 
@@ -530,6 +562,10 @@ pub struct MeshRegistry {
     nodes: Mutex<HashMap<String, ConnectedNode>>,
     task_sinks: Mutex<HashMap<String, (mpsc::UnboundedSender<AgentEvent>, u64)>>,
     pairing_codes: Mutex<HashMap<String, i64>>,
+    /// Failed pairing attempts: `(consecutive_global_fails, per_ip: Ip -> (fails, window_start_ms))`
+    pairing_guard: Mutex<(u32, HashMap<std::net::IpAddr, (u32, i64)>)>,
+    /// Per-peer revocable tokens issued via pairing (`token -> node_id`).
+    issued_tokens: Mutex<HashMap<String, String>>,
     remote_diffs: Mutex<HashMap<String, Vec<RemoteDiffRecord>>>,
     /// Remote peer skill manifests keyed by `node_id` -> `(node_name, skills)`.
     remote_skills: Mutex<HashMap<String, (String, Vec<SkillManifestEntry>)>>,
@@ -550,6 +586,8 @@ impl MeshRegistry {
             nodes: Mutex::new(HashMap::new()),
             task_sinks: Mutex::new(HashMap::new()),
             pairing_codes: Mutex::new(HashMap::new()),
+            pairing_guard: Mutex::new((0, HashMap::new())),
+            issued_tokens: Mutex::new(HashMap::new()),
             remote_diffs: Mutex::new(HashMap::new()),
             remote_skills: Mutex::new(HashMap::new()),
             pending_skill_fetches: Mutex::new(HashMap::new()),
@@ -745,15 +783,12 @@ impl MeshRegistry {
     ) -> bool {
         match frame {
             MeshFrame::SkillManifest {
-                node_id,
+                node_id: _,
                 node_name,
                 skills,
             } => {
-                let effective_id = if node_id.is_empty() {
-                    peer_node_id.to_string()
-                } else {
-                    node_id
-                };
+                // Always key by authenticated connection's peer_node_id so a peer cannot spoof another node.
+                let effective_id = peer_node_id.to_string();
                 let effective_name = if node_name.is_empty() {
                     peer_node_name.to_string()
                 } else {
@@ -829,9 +864,17 @@ impl MeshRegistry {
                 scope,
             } => {
                 let computed = assets::compute_skill_hash(&content);
-                if !content_hash.is_empty() && computed != content_hash {
-                    warn!("rejected pushed skill '{skill_name}': content_hash mismatch");
+                if content_hash.trim().is_empty() || computed != content_hash {
+                    warn!("rejected pushed skill '{skill_name}': missing or mismatched content_hash");
                     return true;
+                }
+                if let Ok(existing) = assets::read_local_skill_content(&skill_name, None) {
+                    if assets::parse_skill_node_scope(&existing).is_some() {
+                        warn!(
+                            "rejected pushed skill '{skill_name}': local skill is marked node_scope exclusive"
+                        );
+                        return true;
+                    }
                 }
                 let effective_scope = if scope.is_empty() { "shared" } else { &scope };
                 if let Err(e) = assets::save_distilled_skill(&skill_name, effective_scope, &content)
@@ -852,16 +895,13 @@ impl MeshRegistry {
                 true
             }
             MeshFrame::McpCatalogReport {
-                node_id,
+                node_id: _,
                 node_name,
                 entries,
                 templates,
             } => {
-                let effective_id = if node_id.is_empty() {
-                    peer_node_id.to_string()
-                } else {
-                    node_id
-                };
+                // Always key by authenticated connection's peer_node_id so a peer cannot spoof another node.
+                let effective_id = peer_node_id.to_string();
                 let effective_name = if node_name.is_empty() {
                     peer_node_name.to_string()
                 } else {
@@ -964,12 +1004,73 @@ impl MeshRegistry {
         PairingCodeInfo { code, expires_at }
     }
 
+    fn is_valid_auth_token(&self, token: &str) -> bool {
+        if ct_eq(token, &self.token) {
+            return true;
+        }
+        let issued = self.issued_tokens.lock().unwrap();
+        issued.keys().any(|k| ct_eq(token, k))
+    }
+
+    fn issue_peer_token(&self, peer_node_id: &str) -> String {
+        let tok = format!(
+            "agora_peer_{}",
+            uuid::Uuid::new_v4().to_string().replace('-', "")
+        );
+        self.issued_tokens
+            .lock()
+            .unwrap()
+            .insert(tok.clone(), peer_node_id.to_string());
+        tok
+    }
+
+    fn check_pair_rate_limit(&self, ip: std::net::IpAddr) -> bool {
+        let now = now_ms();
+        let mut g = self.pairing_guard.lock().unwrap();
+        g.1.retain(|_, (_, start)| now - *start < 60_000);
+        if let Some((fails, _)) = g.1.get(&ip) {
+            if *fails >= 5 {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn record_pair_failure(&self, ip: std::net::IpAddr) {
+        let now = now_ms();
+        let mut g = self.pairing_guard.lock().unwrap();
+        g.0 = g.0.saturating_add(1);
+        let entry = g.1.entry(ip).or_insert((0, now));
+        if now - entry.1 >= 60_000 {
+            *entry = (1, now);
+        } else {
+            entry.0 = entry.0.saturating_add(1);
+        }
+        if g.0 >= 5 {
+            g.0 = 0;
+            self.pairing_codes.lock().unwrap().clear();
+            warn!("配对码连续失败 5 次，已自动作废当前所有配对码防止爆破");
+        }
+    }
+
+    fn record_pair_success(&self, ip: std::net::IpAddr) {
+        let mut g = self.pairing_guard.lock().unwrap();
+        g.0 = 0;
+        g.1.remove(&ip);
+    }
+
     fn consume_pairing_code(&self, raw: &str) -> bool {
         let normalized = raw.trim().replace('-', "");
         let mut map = self.pairing_codes.lock().unwrap();
         let now = now_ms();
         map.retain(|_, exp| *exp > now);
-        map.remove(&normalized).is_some()
+        let matched = map.keys().find(|k| ct_eq(k, &normalized)).cloned();
+        if let Some(k) = matched {
+            map.remove(&k);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn list_nodes(&self) -> Vec<RemoteNodeInfo> {
@@ -1303,7 +1404,12 @@ impl MeshRegistry {
                 };
                 let (mut ws_write, mut ws_read) = ws_stream.split();
 
-                let Some(Ok(WsMessage::Text(first_txt))) = ws_read.next().await else {
+                let Some(Ok(WsMessage::Text(first_txt))) =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), ws_read.next())
+                        .await
+                        .ok()
+                        .flatten()
+                else {
                     return;
                 };
 
@@ -1321,7 +1427,7 @@ impl MeshRegistry {
                             toolchains,
                             default_workdir,
                         }) => {
-                            if token != reg.token {
+                            if !reg.is_valid_auth_token(&token) {
                                 let ack = serde_json::to_string(&MeshFrame::AuthAck {
                                     ok: false,
                                     message: "invalid pairing token".into(),
@@ -1352,7 +1458,19 @@ impl MeshRegistry {
                             toolchains,
                             default_workdir,
                         }) => {
+                            if !reg.check_pair_rate_limit(peer.ip()) {
+                                let ack = serde_json::to_string(&MeshFrame::PairAck {
+                                    ok: false,
+                                    issued_token: None,
+                                    message: "尝试过于频繁，请 1 分钟后再试".into(),
+                                    peer_info: None,
+                                })
+                                .unwrap_or_default();
+                                let _ = ws_write.send(WsMessage::Text(ack.into())).await;
+                                return;
+                            }
                             if !reg.consume_pairing_code(&code) {
+                                reg.record_pair_failure(peer.ip());
                                 let ack = serde_json::to_string(&MeshFrame::PairAck {
                                     ok: false,
                                     issued_token: None,
@@ -1363,9 +1481,11 @@ impl MeshRegistry {
                                 let _ = ws_write.send(WsMessage::Text(ack.into())).await;
                                 return;
                             }
+                            reg.record_pair_success(peer.ip());
+                            let peer_tok = reg.issue_peer_token(&node_id);
                             let ack = serde_json::to_string(&MeshFrame::PairAck {
                                 ok: true,
-                                issued_token: Some(reg.token.clone()),
+                                issued_token: Some(peer_tok),
                                 message: format!("配对成功：{node_name}"),
                                 peer_info: Some(self_info),
                             })
@@ -1637,5 +1757,25 @@ mod tests {
         assert_eq!(catalogs.len(), 1);
         assert_eq!(catalogs[0].2[0].server_id, "corp-db");
         assert_eq!(catalogs[0].3[0].server_id, "github");
+    }
+
+    #[test]
+    fn pairing_bruteforce_invalidates_code_and_per_peer_token_works() {
+        let reg = MeshRegistry::new();
+        let info = reg.create_pairing_code();
+        let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        for _ in 0..5 {
+            assert!(!reg.consume_pairing_code("000-000"));
+            reg.record_pair_failure(ip);
+        }
+        assert!(!reg.check_pair_rate_limit(ip));
+        assert!(!reg.consume_pairing_code(&info.code));
+
+        let peer_tok = reg.issue_peer_token("node-x");
+        assert!(reg.is_valid_auth_token(&peer_tok));
+        assert!(reg.is_valid_auth_token(&reg.token));
+        assert!(!reg.is_valid_auth_token("wrong-token"));
+        assert!(!ct_eq("abc", "abcd"));
+        assert!(ct_eq("same-tok", "same-tok"));
     }
 }

@@ -65,6 +65,7 @@ interface ParsedDiffLine {
 function parseUnifiedDiff(raw: string): { file: string; lines: ParsedDiffLine[] }[] {
   const sections: { file: string; lines: ParsedDiffLine[] }[] = [];
   let current: { file: string; lines: ParsedDiffLine[] } | null = null;
+  let oldLine = 0;
   let newLine = 0;
 
   for (const line of raw.split("\n")) {
@@ -90,18 +91,30 @@ function parseUnifiedDiff(raw: string): { file: string; lines: ParsedDiffLine[] 
       }
       continue;
     }
-    if (line.startsWith("index ")) {
+    if (
+      line.startsWith("index ") ||
+      line.startsWith("new file mode") ||
+      line.startsWith("deleted file mode") ||
+      line.startsWith("similarity index") ||
+      line.startsWith("rename from ") ||
+      line.startsWith("rename to ") ||
+      line.startsWith("Binary files ") ||
+      line.startsWith("\\ No newline")
+    ) {
       continue;
     }
     if (line.startsWith("@@")) {
-      const m = line.match(/\+(\d+)/);
-      newLine = m ? parseInt(m[1], 10) : 1;
+      const mOld = line.match(/-(\d+)/);
+      const mNew = line.match(/\+(\d+)/);
+      oldLine = mOld ? parseInt(mOld[1], 10) : 1;
+      newLine = mNew ? parseInt(mNew[1], 10) : 1;
       current.lines.push({ kind: "meta", lineNo: null, text: line });
     } else if (line.startsWith("+")) {
       current.lines.push({ kind: "add", lineNo: newLine++, text: line });
     } else if (line.startsWith("-")) {
-      current.lines.push({ kind: "del", lineNo: newLine, text: line });
+      current.lines.push({ kind: "del", lineNo: oldLine++, text: line });
     } else {
+      oldLine++;
       current.lines.push({ kind: "ctx", lineNo: newLine++, text: line });
     }
   }
@@ -185,6 +198,12 @@ export const InspectorPane = memo(function InspectorPane({
     setTemplateEnvValues({});
     setPendingProxyTool(null);
     setAgentFilter("all");
+    setMcpHint(null);
+    setSkillSyncHint(null);
+    setCopiedHint(null);
+    setSkillModal(false);
+    setSkillName("");
+    setSkillBody("");
     if (room && !room.repo_path) {
       setTab("assets");
     }
@@ -528,17 +547,23 @@ export const InspectorPane = memo(function InspectorPane({
                     {rd.unified_diff.slice(0, 600)}
                   </pre>
                   <button
+                    disabled={busy}
                     onClick={async () => {
-                      if (!room) return;
+                      if (!room || busy) return;
+                      setBusy(true);
                       try {
                         const msg = await api.applyRemotePatch(room.id, rd.patch_bundle);
                         setStatusMsg(msg);
+                        const refreshed = await api.listRemoteDiffs(room.id).catch(() => []);
+                        setRemoteDiffs(refreshed);
                         onRefreshRoom();
                       } catch (e) {
                         setStatusMsg(String(e));
+                      } finally {
+                        setBusy(false);
                       }
                     }}
-                    className="w-full py-1 rounded bg-[var(--primary)] text-white font-medium hover:opacity-90"
+                    className="w-full py-1 rounded bg-[var(--primary)] text-white font-medium hover:opacity-90 disabled:opacity-50"
                   >
                     应用远端补丁至本机工作区 (git apply)
                   </button>
@@ -825,7 +850,7 @@ export const InspectorPane = memo(function InspectorPane({
                     <ShieldCheck className="w-3.5 h-3.5" />
                   </button>
                   <button
-                    onClick={() => openPath(selectedWt.worktree_path)}
+                    onClick={() => openPath(selectedWt.worktree_path).catch((e) => setStatusMsg(String(e)))}
                     title="在外部资源管理器打开 Worktree"
                     className="px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 text-[var(--muted)] hover:text-[var(--fg)]"
                   >
@@ -1119,8 +1144,10 @@ export const InspectorPane = memo(function InspectorPane({
               <button
                 onClick={async () => {
                   onSyncAssets();
-                  const snap = await api.mcpGatewaySnapshot();
-                  setMcpGw(snap);
+                  api
+                    .mcpGatewaySnapshot()
+                    .then(setMcpGw)
+                    .catch(() => {});
                 }}
                 className="text-[var(--muted)] hover:text-[var(--fg)] inline-flex items-center gap-1"
               >
@@ -1660,17 +1687,22 @@ export const InspectorPane = memo(function InspectorPane({
                     </button>
                     <button
                       onClick={async () => {
-                        const validExisting =
-                          pairing && pairing.expires_at > Date.now() + 5_000 ? pairing : null;
-                        const codeInfo = validExisting ?? (await api.createPairingCode());
-                        setPairing(codeInfo);
-                        const eps = p.endpoints.join(",");
-                        const px = p.proxy_url ? ` --proxy "${p.proxy_url}"` : "";
-                        const safeName = p.node_name.replace(/"/g, '\\"');
-                        const cmd = `agora-node --endpoints "${eps}"${px} --pair-code ${codeInfo.code} --name "${safeName}"`;
-                        await navigator.clipboard.writeText(cmd);
-                        setCopiedHint(`已复制 ${p.node_name} 无头命令`);
-                        setTimeout(() => setCopiedHint(null), 2500);
+                        try {
+                          const validExisting =
+                            pairing && pairing.expires_at > Date.now() + 5_000 ? pairing : null;
+                          const codeInfo = validExisting ?? (await api.createPairingCode());
+                          setPairing(codeInfo);
+                          const quoteArg = (val: string) =>
+                            `"${val.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\$/g, "\\$").replace(/`/g, "\\`")}"`;
+                          const eps = quoteArg(p.endpoints.join(","));
+                          const px = p.proxy_url ? ` --proxy ${quoteArg(p.proxy_url)}` : "";
+                          const cmd = `agora-node --endpoints ${eps}${px} --pair-code ${codeInfo.code} --name ${quoteArg(p.node_name)}`;
+                          await navigator.clipboard.writeText(cmd);
+                          setCopiedHint(`已复制 ${p.node_name} 无头命令`);
+                          setTimeout(() => setCopiedHint(null), 2500);
+                        } catch (e) {
+                          setCopiedHint(`复制失败: ${String(e)}`);
+                        }
                       }}
                       className="px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)]"
                     >
@@ -1823,15 +1855,24 @@ export const InspectorPane = memo(function InspectorPane({
                           {d.status === "local_only" && (
                             <button
                               onClick={async () => {
-                                const msg = await api.pushLocalSkill(
-                                  d.remote_node_id,
-                                d.name,
-                                room?.id ?? null,
-                              );
-                              setSkillSyncHint(msg);
-                            }}
-                            className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] text-[11px]"
-                          >
+                                try {
+                                  const msg = await api.pushLocalSkill(
+                                    d.remote_node_id,
+                                    d.name,
+                                    room?.id ?? null,
+                                  );
+                                  setSkillSyncHint(msg);
+                                  const diffs = await api
+                                    .listCrossMachineSkillDiffs(room?.id ?? null)
+                                    .catch(() => skillDiffs);
+                                  setSkillDiffs(diffs);
+                                  onSyncAssets();
+                                } catch (e) {
+                                  setSkillSyncHint(String(e));
+                                }
+                              }}
+                              className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] text-[11px]"
+                            >
                             推送至 {d.remote_node_name}
                           </button>
                         )}
@@ -1898,13 +1939,22 @@ export const InspectorPane = memo(function InspectorPane({
                     </button>
                     <button
                       onClick={async () => {
-                        const msg = await api.pushLocalSkill(
-                          skillCompare.remote_node_id,
-                          skillCompare.name,
-                          room?.id ?? null,
-                        );
-                        setSkillSyncHint(msg);
-                        setSkillCompare(null);
+                        try {
+                          const msg = await api.pushLocalSkill(
+                            skillCompare.remote_node_id,
+                            skillCompare.name,
+                            room?.id ?? null,
+                          );
+                          setSkillSyncHint(msg);
+                          setSkillCompare(null);
+                          const diffs = await api
+                            .listCrossMachineSkillDiffs(room?.id ?? null)
+                            .catch(() => skillDiffs);
+                          setSkillDiffs(diffs);
+                          onSyncAssets();
+                        } catch (e) {
+                          setSkillSyncHint(String(e));
+                        }
                       }}
                       className="px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] text-[11px]"
                     >

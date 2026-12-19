@@ -93,10 +93,13 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
         <span className="font-mono">{lang || "code"}</span>
         <button
           onClick={() => {
-            navigator.clipboard.writeText(code).then(() => {
-              setCopied(true);
-              setTimeout(() => setCopied(false), 1800);
-            });
+            navigator.clipboard
+              .writeText(code)
+              .then(() => {
+                setCopied(true);
+                setTimeout(() => setCopied(false), 1800);
+              })
+              .catch(() => {});
           }}
           className="inline-flex items-center gap-1 hover:text-[var(--fg)] transition"
         >
@@ -367,10 +370,13 @@ export const MessageItem = React.memo(function MessageItem({
               <>
                 <button
                   onClick={() => {
-                    navigator.clipboard.writeText(m.summary_text).then(() => {
-                      setMsgCopied(true);
-                      setTimeout(() => setMsgCopied(false), 1600);
-                    });
+                    navigator.clipboard
+                      .writeText(m.summary_text)
+                      .then(() => {
+                        setMsgCopied(true);
+                        setTimeout(() => setMsgCopied(false), 1600);
+                      })
+                      .catch(() => {});
                   }}
                   title="复制整条消息"
                   className="hidden group-hover:inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[10px] text-[var(--muted)] hover:text-[var(--fg)] hover:border-[var(--primary)]"

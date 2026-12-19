@@ -146,6 +146,10 @@ async fn main() {
         .try_init();
 
     let mut args = parse_args();
+    if args.endpoints.is_empty() {
+        eprintln!("Error: --endpoints must contain at least one valid ws:// or wss:// URL.");
+        std::process::exit(2);
+    }
     if args.token.trim().is_empty() && args.pair_code.is_none() {
         eprintln!(
             "Usage: agora-node --endpoints ws://<LAN>:19420,ws://<TAILSCALE>:19420 [--pair-code 123-456 | --token agora_xxx] [--proxy http://127.0.0.1:7890|socks5://...|direct] [--name <NAME>] [--workdir <DIR>]"
@@ -399,10 +403,13 @@ async fn main() {
                                             .unwrap_or_else(|_| ".".into())
                                     });
                                 let (cancel_tx, cancel_rx) = watch::channel(false);
-                                cancels
+                                if let Some(prev_tx) = cancels
                                     .lock()
                                     .unwrap()
-                                    .insert(task_id.clone(), cancel_tx);
+                                    .insert(task_id.clone(), cancel_tx)
+                                {
+                                    let _ = prev_tx.send(true);
+                                }
 
                                 let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
                                 let hub_tx_live = Arc::clone(&live_hub_tx);
@@ -426,10 +433,17 @@ async fn main() {
                                         };
                                         {
                                             let mut c = cache_ref.lock().unwrap();
-                                            let entry = c.entry(tid_fwd.clone()).or_default();
-                                            if entry.len() < 200 {
-                                                entry.push((seq, wrapped.clone()));
+                                            // Bound cached task entries so long-lived nodes never leak memory.
+                                            if c.len() >= 100 && !c.contains_key(&tid_fwd) {
+                                                if let Some(evict_key) = c.keys().next().cloned() {
+                                                    c.remove(&evict_key);
+                                                }
                                             }
+                                            let entry = c.entry(tid_fwd.clone()).or_default();
+                                            if entry.len() >= 200 {
+                                                entry.remove(0);
+                                            }
+                                            entry.push((seq, wrapped.clone()));
                                         }
                                         if let Some(tx) = hub_tx_live.lock().unwrap().clone() {
                                             let _ = tx.send(wrapped);
@@ -439,17 +453,26 @@ async fn main() {
                                             if let Ok(Some((branch, diff))) =
                                                 tokio::task::spawn_blocking(move || capture_git_diff(&cwd_clone)).await
                                             {
+                                                let diff_frame = MeshFrame::TaskDiff {
+                                                    task_id: tid_fwd.clone(),
+                                                    room_id: rid_fwd.clone(),
+                                                    agent_handle: handle_fwd.clone(),
+                                                    branch_name: branch,
+                                                    unified_diff: diff.clone(),
+                                                    patch_bundle: diff,
+                                                };
+                                                {
+                                                    let mut c = cache_ref.lock().unwrap();
+                                                    let entry = c.entry(tid_fwd.clone()).or_default();
+                                                    if entry.len() >= 200 {
+                                                        entry.remove(0);
+                                                    }
+                                                    entry.push((seq + 1, diff_frame.clone()));
+                                                }
                                                 if let Some(tx) =
                                                     hub_tx_live.lock().unwrap().clone()
                                                 {
-                                                    let _ = tx.send(MeshFrame::TaskDiff {
-                                                        task_id: tid_fwd.clone(),
-                                                        room_id: rid_fwd.clone(),
-                                                        agent_handle: handle_fwd.clone(),
-                                                        branch_name: branch,
-                                                        unified_diff: diff.clone(),
-                                                        patch_bundle: diff,
-                                                    });
+                                                    let _ = tx.send(diff_frame);
                                                 }
                                             }
                                         }

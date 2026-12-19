@@ -682,6 +682,7 @@ impl Db {
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM messages WHERE room_id = ?1", params![room_id])?;
         tx.execute("DELETE FROM turn_chains WHERE room_id = ?1", params![room_id])?;
+        tx.execute("DELETE FROM queued_turns WHERE room_id = ?1", params![room_id])?;
         tx.execute(
             "UPDATE rooms SET rolling_summary = '', status = 'idle' WHERE id = ?1",
             params![room_id],
@@ -1657,6 +1658,21 @@ impl Db {
     pub fn delete_queued_turn_by_id(&self, id: &str) -> Result<usize> {
         let conn = self.conn()?;
         Ok(conn.execute("DELETE FROM queued_turns WHERE id = ?1", params![id])?)
+    }
+
+    /// Persist `posted_msg_id` and `chain_id` on all sibling rows sharing the same queued
+    /// follow-up ID via `UPDATE` (never `INSERT OR REPLACE`, which would alter `rowid` FIFO order).
+    pub fn update_queued_turn_posted(
+        &self,
+        id: &str,
+        posted_msg_id: &str,
+        chain_id: &str,
+    ) -> Result<usize> {
+        let conn = self.conn()?;
+        Ok(conn.execute(
+            "UPDATE queued_turns SET posted_msg_id = ?2, chain_id = ?3 WHERE id = ?1",
+            params![id, posted_msg_id, chain_id],
+        )?)
     }
 
     pub fn delete_queued_turns_for_agent(&self, room_id: &str, target_handle: &str) -> Result<usize> {

@@ -94,16 +94,20 @@ fn current_local_date_parts() -> (String, String, i64) {
 }
 
 fn parse_log_file_days(file_name: &str) -> Option<i64> {
-    // Matches `agora-YYYY-MM-DD.jsonl` or `agora-YYYY-MM-DD.prev.jsonl`
+    // Matches `agora-YYYY-MM-DD.jsonl` or `agora-YYYY-MM-DD.prev.jsonl` without slicing UTF-8 boundaries.
     let rest = file_name.strip_prefix("agora-")?;
-    if !file_name.ends_with(".jsonl") || rest.len() < 10 {
+    if !file_name.ends_with(".jsonl") {
         return None;
     }
-    let date_part = &rest[..10];
-    let bytes = date_part.as_bytes();
-    if bytes[4] != b'-' || bytes[7] != b'-' {
+    let bytes = rest.as_bytes();
+    if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return None;
     }
+    let digit_indices = [0usize, 1, 2, 3, 5, 6, 8, 9];
+    if !digit_indices.iter().all(|&idx| bytes[idx].is_ascii_digit()) {
+        return None;
+    }
+    let date_part = std::str::from_utf8(&bytes[..10]).ok()?;
     let y: i64 = date_part[0..4].parse().ok()?;
     let m: u32 = date_part[5..7].parse().ok()?;
     let d: u32 = date_part[8..10].parse().ok()?;
@@ -190,7 +194,7 @@ fn redact_prefixed_tokens(input: &str) -> String {
 }
 
 fn redact_auth_schemes(input: &str) -> String {
-    const SCHEMES: &[&str] = &["Bearer ", "Basic "];
+    const SCHEMES: &[&str] = &["Bearer", "Basic"];
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
@@ -201,8 +205,12 @@ fn redact_auth_schemes(input: &str) -> String {
             for &scheme in SCHEMES {
                 if bytes.len() - i > scheme.len()
                     && bytes[i..i + scheme.len()].eq_ignore_ascii_case(scheme.as_bytes())
+                    && matches!(bytes[i + scheme.len()], b' ' | b'\t')
                 {
-                    let val_start = i + scheme.len();
+                    let mut val_start = i + scheme.len();
+                    while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+                        val_start += 1;
+                    }
                     let mut end = val_start;
                     while end < bytes.len() && is_token_char(bytes[end]) {
                         end += 1;
@@ -227,7 +235,7 @@ fn redact_auth_schemes(input: &str) -> String {
 }
 
 fn redact_cli_flags(input: &str) -> String {
-    const FLAGS: &[&str] = &["--pair-code ", "--token ", "--api-key ", "--peer-token "];
+    const FLAGS: &[&str] = &["--pair-code", "--token", "--api-key", "--peer-token"];
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
@@ -236,22 +244,45 @@ fn redact_cli_flags(input: &str) -> String {
         for &flag in FLAGS {
             if bytes.len() - i > flag.len()
                 && bytes[i..i + flag.len()].eq_ignore_ascii_case(flag.as_bytes())
+                && matches!(bytes[i + flag.len()], b' ' | b'\t' | b'=')
             {
                 let mut val_start = i + flag.len();
-                while val_start < bytes.len() && bytes[val_start] == b' ' {
+                while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t' | b'=') {
                     val_start += 1;
                 }
+                let quote = if val_start < bytes.len() && matches!(bytes[val_start], b'"' | b'\'') {
+                    let q = bytes[val_start];
+                    val_start += 1;
+                    Some(q)
+                } else {
+                    None
+                };
                 let mut end = val_start;
-                while end < bytes.len()
-                    && !bytes[end].is_ascii_whitespace()
-                    && !matches!(bytes[end], b'"' | b'\'' | b',' | b')' | b']')
-                {
+                while end < bytes.len() {
+                    if let Some(q) = quote {
+                        if bytes[end] == q {
+                            break;
+                        }
+                    } else if bytes[end].is_ascii_whitespace()
+                        || matches!(bytes[end], b'"' | b'\'' | b',' | b')' | b']')
+                    {
+                        break;
+                    }
                     end += 1;
                 }
                 if end > val_start {
                     out.push_str(&input[i..val_start]);
                     out.push_str("***");
-                    i = end;
+                    if let Some(q) = quote {
+                        if end < bytes.len() && bytes[end] == q {
+                            out.push(q as char);
+                            i = end + 1;
+                        } else {
+                            i = end;
+                        }
+                    } else {
+                        i = end;
+                    }
                     matched = true;
                     break;
                 }
@@ -266,7 +297,9 @@ fn redact_cli_flags(input: &str) -> String {
     out
 }
 
-fn is_sensitive_key(key_lower: &str) -> bool {
+fn is_sensitive_key(key_raw_lower: &str) -> bool {
+    let key_norm = key_raw_lower.replace('-', "_");
+    let key_lower = key_norm.as_str();
     matches!(
         key_lower,
         "token"
@@ -278,6 +311,7 @@ fn is_sensitive_key(key_lower: &str) -> bool {
             | "pairing_code"
             | "api_key"
             | "apikey"
+            | "x_api_key"
             | "openai_api_key"
             | "anthropic_api_key"
             | "deepseek_api_key"
@@ -299,7 +333,7 @@ fn redact_kv_secrets(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while i < bytes.len() {
-        // Detect an identifier token potentially followed by optional quote, `=` or `:`
+        // Detect an identifier token potentially followed by optional quote (or escaped `\"`), `=` or `:`
         if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
             let key_start = i;
             let boundary_ok = key_start == 0 || !is_key_char(bytes[key_start - 1]);
@@ -311,19 +345,51 @@ fn redact_kv_secrets(input: &str) -> String {
                 let key_lower = input[key_start..key_end].to_ascii_lowercase();
                 if is_sensitive_key(&key_lower) {
                     let mut p = key_end;
-                    // Optional closing quote of JSON key `"api_key": "..."`
-                    if p < bytes.len() && (bytes[p] == b'"' || bytes[p] == b'\'') {
+                    if p + 1 < bytes.len()
+                        && bytes[p] == b'\\'
+                        && matches!(bytes[p + 1], b'"' | b'\'')
+                    {
+                        p += 2;
+                    } else if p < bytes.len() && matches!(bytes[p], b'"' | b'\'') {
                         p += 1;
                     }
-                    while p < bytes.len() && bytes[p] == b' ' {
+                    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
                         p += 1;
                     }
                     if p < bytes.len() && (bytes[p] == b'=' || bytes[p] == b':') {
                         p += 1;
-                        while p < bytes.len() && bytes[p] == b' ' {
+                        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
                             p += 1;
                         }
-                        if p < bytes.len() && (bytes[p] == b'"' || bytes[p] == b'\'') {
+                        let escaped_quote = p + 1 < bytes.len()
+                            && bytes[p] == b'\\'
+                            && matches!(bytes[p + 1], b'"' | b'\'');
+                        if escaped_quote {
+                            let quote = bytes[p + 1];
+                            let val_start = p + 2;
+                            let mut val_end = val_start;
+                            while val_end < bytes.len() {
+                                if val_end + 1 < bytes.len()
+                                    && bytes[val_end] == b'\\'
+                                    && bytes[val_end + 1] == quote
+                                {
+                                    break;
+                                }
+                                val_end += 1;
+                            }
+                            if val_end > val_start {
+                                out.push_str(&input[key_start..val_start]);
+                                out.push_str("***");
+                                if val_end + 1 < bytes.len() {
+                                    out.push('\\');
+                                    out.push(quote as char);
+                                    i = val_end + 2;
+                                } else {
+                                    i = val_end;
+                                }
+                                continue;
+                            }
+                        } else if p < bytes.len() && (bytes[p] == b'"' || bytes[p] == b'\'') {
                             let quote = bytes[p];
                             let val_start = p + 1;
                             let mut val_end = val_start;
@@ -334,11 +400,15 @@ fn redact_kv_secrets(input: &str) -> String {
                                     val_end += 1;
                                 }
                             }
-                            if val_end > val_start && val_end < bytes.len() {
+                            if val_end > val_start {
                                 out.push_str(&input[key_start..val_start]);
                                 out.push_str("***");
-                                out.push(quote as char);
-                                i = val_end + 1;
+                                if val_end < bytes.len() {
+                                    out.push(quote as char);
+                                    i = val_end + 1;
+                                } else {
+                                    i = val_end;
+                                }
                                 continue;
                             }
                         } else {
@@ -409,6 +479,7 @@ struct DailyJsonlWriter {
     current_date: String,
     current_size: u64,
     file: Option<File>,
+    rotate_backoff_until: Option<std::time::Instant>,
 }
 
 impl DailyJsonlWriter {
@@ -422,6 +493,7 @@ impl DailyJsonlWriter {
             current_date: date,
             current_size: 0,
             file: None,
+            rotate_backoff_until: None,
         };
         w.prune_old_files(today_days);
         w.open_current();
@@ -472,13 +544,29 @@ impl DailyJsonlWriter {
         };
         let bytes_needed = line.len() as u64 + 1;
         if self.current_size + bytes_needed > self.max_file_bytes {
-            // Rotate current file -> .prev.jsonl (bounded disk cap per day)
-            self.file = None;
-            let cur = self.current_path();
-            let prev = self.prev_path();
-            let _ = fs::remove_file(&prev);
-            let _ = fs::rename(&cur, &prev);
-            self.open_current();
+            let can_rotate = self
+                .rotate_backoff_until
+                .map(|t| std::time::Instant::now() >= t)
+                .unwrap_or(true);
+            if can_rotate {
+                // Rotate current file -> .prev.jsonl (bounded disk cap per day)
+                self.file = None;
+                let cur = self.current_path();
+                let prev = self.prev_path();
+                let _ = fs::remove_file(&prev);
+                match fs::rename(&cur, &prev) {
+                    Ok(()) => {
+                        self.rotate_backoff_until = None;
+                        self.open_current();
+                    }
+                    Err(_) => {
+                        // Windows file lock / AV scan: back off 60s instead of thrashing every write
+                        self.rotate_backoff_until =
+                            Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+                        self.open_current();
+                    }
+                }
+            }
         }
         if let Some(f) = self.file.as_mut() {
             if f.write_all(line.as_bytes()).is_ok() && f.write_all(b"\n").is_ok() {
@@ -909,5 +997,28 @@ mod tests {
         assert_eq!(entries[1].source, "Git");
         assert_eq!(entries[1].category, "error");
         assert_eq!(entries[1].title, "git merge failed");
+    }
+
+    #[test]
+    fn redact_handles_eq_flags_hyphens_escaped_json_and_utf8_filename() {
+        assert_eq!(parse_log_file_days("agora-a测b测试.jsonl"), None);
+        assert!(parse_log_file_days("agora-2026-12-19.jsonl").is_some());
+
+        let r1 = redact_sensitive("--token=SECRET_TOK --pair-code=123456 --api-key=\"abc123\"");
+        assert!(!r1.contains("SECRET_TOK"));
+        assert!(!r1.contains("123456"));
+        assert!(!r1.contains("abc123"));
+
+        let r2 = redact_sensitive("x-api-key:\tMY_HYPHEN_KEY");
+        assert!(!r2.contains("MY_HYPHEN_KEY"));
+
+        let r3 = redact_sensitive(r#"{\"peer_token\": \"ESC_SECRET_99\"}"#);
+        assert!(!r3.contains("ESC_SECRET_99"));
+
+        let r4 = redact_sensitive("api_key=\"UNCLOSED_SECRET");
+        assert!(!r4.contains("UNCLOSED_SECRET"));
+
+        let r5 = redact_sensitive("Bearer  MULTI_SPACE_JWT");
+        assert!(!r5.contains("MULTI_SPACE_JWT"));
     }
 }

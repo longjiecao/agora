@@ -131,7 +131,7 @@ export interface RoomSnapshot {
   worktrees: WorktreeRecord[];
   pending_decisions: Message[];
   online_mcp_handles?: string[];
-  mcp_states?: Record<string, "listening" | "working" | "offline" | string>;
+  mcp_states?: Record<string, "listening" | "working" | "connected" | "offline" | string>;
   queued_messages?: QueuedMessageInfo[];
 }
 
@@ -246,6 +246,8 @@ export interface DetectedGuiIde {
   config_path: string;
   detected: boolean;
   already_injected: boolean;
+  path_stale?: boolean;
+  configured_command?: string | null;
 }
 
 export type ThemeMode = "dark" | "light" | "warm" | "dopamine";

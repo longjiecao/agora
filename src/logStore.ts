@@ -126,11 +126,18 @@ function redactPrefixedTokens(input: string): string {
 }
 
 function redactAuthSchemes(input: string): string {
-  return input.replace(/(?<![A-Za-z])(Bearer |Basic )([A-Za-z0-9_\-\.\+\/=]{4,})/gi, "$1***");
+  return input.replace(/(?<![A-Za-z])(Bearer|Basic)([ \t]+)([A-Za-z0-9_\-\.\+\/=]{4,})/gi, "$1$2***");
 }
 
 function redactCliFlags(input: string): string {
-  return input.replace(/(--token|--api-key|--pair-code|--peer-token)\s+(\S+)/gi, "$1 ***");
+  return input.replace(
+    /(--token|--api-key|--pair-code|--peer-token)(\s+|=)("([^"]*)"|'([^']*)'|[^\s"',)\]]+)/gi,
+    (_m, flag: string, sep: string, _val: string, dq?: string, sq?: string) => {
+      if (dq !== undefined) return `${flag}${sep}"***"`;
+      if (sq !== undefined) return `${flag}${sep}'***'`;
+      return `${flag}${sep}***`;
+    },
+  );
 }
 
 const SENSITIVE_KEYS = new Set([
@@ -155,8 +162,9 @@ const SENSITIVE_KEYS = new Set([
   "private_key",
 ]);
 
-function isSensitiveKey(k: string): boolean {
-  if (SENSITIVE_KEYS.has(k)) return true;
+function isSensitiveKey(rawKey: string): boolean {
+  const k = rawKey.toLowerCase().replace(/-/g, "_");
+  if (SENSITIVE_KEYS.has(k) || k === "x_api_key") return true;
   return (
     k.endsWith("_api_key") ||
     k.endsWith("_token") ||
@@ -180,12 +188,28 @@ function redactKvSecrets(input: string): string {
         const keyLower = input.slice(keyStart, keyEnd).toLowerCase();
         if (isSensitiveKey(keyLower)) {
           let p = keyEnd;
-          if (p < n && (input[p] === '"' || input[p] === "'")) p += 1;
-          while (p < n && input[p] === " ") p += 1;
+          if (p + 1 < n && input[p] === "\\" && (input[p + 1] === '"' || input[p + 1] === "'")) {
+            p += 2;
+          } else if (p < n && (input[p] === '"' || input[p] === "'")) {
+            p += 1;
+          }
+          while (p < n && /\s/.test(input[p])) p += 1;
           if (p < n && (input[p] === "=" || input[p] === ":")) {
             p += 1;
-            while (p < n && input[p] === " ") p += 1;
-            if (p < n && (input[p] === '"' || input[p] === "'")) {
+            while (p < n && /\s/.test(input[p])) p += 1;
+            if (p + 1 < n && input[p] === "\\" && (input[p + 1] === '"' || input[p + 1] === "'")) {
+              const quote = input[p + 1];
+              const valStart = p + 2;
+              let valEnd = valStart;
+              while (valEnd < n && !(input[valEnd] === "\\" && input[valEnd + 1] === quote)) {
+                valEnd += 1;
+              }
+              if (valEnd > valStart) {
+                out += input.slice(keyStart, valStart) + "***" + (valEnd + 1 < n ? `\\${quote}` : "");
+                i = valEnd + 1 < n ? valEnd + 2 : valEnd;
+                continue;
+              }
+            } else if (p < n && (input[p] === '"' || input[p] === "'")) {
               const quote = input[p];
               const valStart = p + 1;
               let valEnd = valStart;
@@ -193,9 +217,9 @@ function redactKvSecrets(input: string): string {
                 if (input[valEnd] === "\\" && valEnd + 1 < n) valEnd += 2;
                 else valEnd += 1;
               }
-              if (valEnd > valStart && valEnd < n) {
-                out += input.slice(keyStart, valStart) + "***" + quote;
-                i = valEnd + 1;
+              if (valEnd > valStart) {
+                out += input.slice(keyStart, valStart) + "***" + (valEnd < n ? quote : "");
+                i = valEnd < n ? valEnd + 1 : valEnd;
                 continue;
               }
             } else {
@@ -523,13 +547,22 @@ export async function clearAllLogs() {
 }
 
 let globalHandlersInstalled = false;
-const loggedErrorTokens = new Set<string>();
+const loggedErrorObjects = new WeakSet<object>();
+const loggedErrorTimers = new Map<string, number>();
 
 export function markErrorLogged(err: unknown) {
-  const key = err instanceof Error ? err.message : String(err);
+  if (err && typeof err === "object") {
+    loggedErrorObjects.add(err);
+    return;
+  }
+  const key = String(err ?? "");
   if (!key) return;
-  loggedErrorTokens.add(key);
-  window.setTimeout(() => loggedErrorTokens.delete(key), 4000);
+  const prev = loggedErrorTimers.get(key);
+  if (prev !== undefined) window.clearTimeout(prev);
+  loggedErrorTimers.set(
+    key,
+    window.setTimeout(() => loggedErrorTimers.delete(key), 1500),
+  );
 }
 
 export function installGlobalErrorHandlers() {
@@ -544,7 +577,11 @@ export function installGlobalErrorHandlers() {
   window.addEventListener("unhandledrejection", (ev) => {
     const reason = ev.reason;
     const text = reason instanceof Error ? reason.message : String(reason ?? "Promise rejection");
-    if (loggedErrorTokens.has(text)) {
+    if (reason && typeof reason === "object" && loggedErrorObjects.has(reason)) {
+      ev.preventDefault();
+      return;
+    }
+    if (typeof reason === "string" && loggedErrorTimers.has(reason)) {
       ev.preventDefault();
       return;
     }

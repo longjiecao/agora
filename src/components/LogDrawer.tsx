@@ -171,31 +171,47 @@ export function LogDrawer() {
     });
   }, [entries, categoryFilter, sourceFilter, query, showDebug]);
 
+  const lastFilteredId = filtered[filtered.length - 1]?.id ?? null;
   useEffect(() => {
     if (!open || !stickBottomRef.current) return;
     const el = listRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-  }, [open, filtered.length]);
+  }, [open, filtered.length, lastFilteredId]);
+
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    if (!open) {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    }
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, [open]);
 
   if (!open) return null;
 
   function startVerticalResize(startY: number) {
+    dragCleanupRef.current?.();
     const startH = height;
     const onMove = (e: MouseEvent) => {
       const dy = startY - e.clientY;
       setLogDrawerHeight(startH + dy);
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("mouseup", cleanup);
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
+      if (dragCleanupRef.current === cleanup) dragCleanupRef.current = null;
     };
+    dragCleanupRef.current = cleanup;
     document.body.style.cursor = "row-resize";
     document.body.style.userSelect = "none";
     window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    window.addEventListener("mouseup", cleanup);
   }
 
   function handleCopyRecentErrors() {

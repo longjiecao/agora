@@ -105,6 +105,12 @@ export default function App() {
   const [draggingAgentId, setDraggingAgentId] = useState<string | null>(null);
   const [dragOverAgentId, setDragOverAgentId] = useState<string | null>(null);
   const [scanHelpOpen, setScanHelpOpen] = useState(false);
+  const [guideModalOpen, setGuideModalOpen] = useState(false);
+  const [guideCollapsed, setGuideCollapsed] = useState<boolean>(
+    () => localStorage.getItem("agora-guide-collapsed") === "1",
+  );
+  const [clearedRoomIds, setClearedRoomIds] = useState<Record<string, boolean>>({});
+  const [selectedGuideIdeId, setSelectedGuideIdeId] = useState<string | null>(null);
   const [input, setInput] = useState("");
   const [replyTarget, setReplyTarget] = useState<Message | null>(null);
   const [anchorWindow, setAnchorWindow] = useState<{ targetId: string; messages: Message[] } | null>(
@@ -230,7 +236,17 @@ export default function App() {
             await win.destroy();
           }
         } catch {
-          await win.destroy();
+          try {
+            const ok = await confirm("无法获取当前运行中任务状态，确认退出 Agora 吗？", {
+              title: "确认退出 Agora",
+              kind: "warning",
+              okLabel: "确认退出",
+              cancelLabel: "留在此处",
+            });
+            if (ok) await win.destroy();
+          } catch {
+            // Leave window open if confirm itself fails
+          }
         } finally {
           closeConfirmInFlightRef.current = false;
         }
@@ -258,6 +274,7 @@ export default function App() {
       contextMenuOpen ||
       stopMenuOpen ||
       scanHelpOpen ||
+      guideModalOpen ||
       newRoomOpen ||
       addAgentOpen;
     if (!anyOpen) return;
@@ -281,6 +298,7 @@ export default function App() {
         setContextMenuOpen(false);
         setStopMenuOpen(false);
         setScanHelpOpen(false);
+        setGuideModalOpen(false);
         setNewRoomOpen(false);
         setAddAgentOpen(false);
       }
@@ -291,7 +309,7 @@ export default function App() {
       window.removeEventListener("mousedown", onMouseDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [mentionPickerOpen, leadMenuOpen, reviewMenuOpen, themeMenuOpen, contextMenuOpen, stopMenuOpen, scanHelpOpen, newRoomOpen, addAgentOpen]);
+  }, [mentionPickerOpen, leadMenuOpen, reviewMenuOpen, themeMenuOpen, contextMenuOpen, stopMenuOpen, scanHelpOpen, guideModalOpen, newRoomOpen, addAgentOpen]);
 
   useEffect(() => {
     if (!confirmKey) return;
@@ -314,7 +332,22 @@ export default function App() {
     };
   }, [pastedImage]);
 
+  const activeDragCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    return () => {
+      activeDragCleanupRef.current?.();
+      activeDragCleanupRef.current = null;
+    };
+  }, []);
+  useEffect(() => {
+    if (!contextMenuOpen) {
+      activeDragCleanupRef.current?.();
+      activeDragCleanupRef.current = null;
+    }
+  }, [contextMenuOpen]);
+
   function startResize(side: "left" | "right", startX: number) {
+    activeDragCleanupRef.current?.();
     const startVal = side === "left" ? leftWidth : rightWidth;
     const onMove = (e: MouseEvent) => {
       const dx = e.clientX - startX;
@@ -327,16 +360,18 @@ export default function App() {
         setRightWidth(next);
       }
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("mouseup", cleanup);
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
+      if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null;
     };
+    activeDragCleanupRef.current = cleanup;
     document.body.style.cursor = "col-resize";
     document.body.style.userSelect = "none";
     window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    window.addEventListener("mouseup", cleanup);
   }
 
   function startContextResize(
@@ -344,13 +379,16 @@ export default function App() {
     startX: number,
     startY: number,
   ) {
-    const maxW = Math.max(400, Math.floor(window.innerWidth * 0.85));
-    const maxH = Math.max(380, Math.floor(window.innerHeight * 0.82));
-    const startW = Math.min(ctxSize.w, Math.min(maxW, window.innerWidth - 32));
-    const startH = Math.min(ctxSize.h, Math.min(maxH, window.innerHeight - 112));
+    activeDragCleanupRef.current?.();
+    const rightPaneOffset = rightCollapsed ? 0 : rightWidth;
+    const maxW = Math.max(360, Math.min(Math.floor(window.innerWidth * 0.85), window.innerWidth - rightPaneOffset - 32));
+    const maxH = Math.max(360, Math.min(Math.floor(window.innerHeight * 0.82), window.innerHeight - 112));
+    const startW = Math.min(ctxSize.w, maxW);
+    const startH = Math.min(ctxSize.h, maxH);
     const onMove = (e: MouseEvent) => {
-      const curMaxW = Math.max(400, Math.floor(window.innerWidth * 0.85));
-      const curMaxH = Math.max(380, Math.floor(window.innerHeight * 0.82));
+      const curRight = rightCollapsed ? 0 : rightWidth;
+      const curMaxW = Math.max(360, Math.min(Math.floor(window.innerWidth * 0.85), window.innerWidth - curRight - 32));
+      const curMaxH = Math.max(360, Math.min(Math.floor(window.innerHeight * 0.82), window.innerHeight - 112));
       setCtxSize((prev) => ({
         w:
           edge === "bottom"
@@ -362,17 +400,19 @@ export default function App() {
             : Math.max(360, Math.min(curMaxH, Math.round(startH + (e.clientY - startY)))),
       }));
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("mouseup", cleanup);
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
+      if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null;
     };
+    activeDragCleanupRef.current = cleanup;
     document.body.style.cursor =
       edge === "left" ? "ew-resize" : edge === "bottom" ? "ns-resize" : "nesw-resize";
     document.body.style.userSelect = "none";
     window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    window.addEventListener("mouseup", cleanup);
   }
 
   const copyIdeWakeupPrompt = useCallback((handle?: string) => {
@@ -401,15 +441,21 @@ export default function App() {
       typeof handle === "string" && handle.trim()
         ? handle.trim().toLowerCase().replace(/^@+/, "")
         : "my-ide";
+    let cfg: string;
     try {
-      const cfg = await api.generateIdeMcpConfig(h);
+      cfg = await api.generateIdeMcpConfig(h);
+    } catch {
+      // Already logged & toasted by api.generateIdeMcpConfig
+      return;
+    }
+    try {
       await navigator.clipboard.writeText(cfg);
       logUiSuccess(`已复制 @${h} 的 MCP JSON 配置`, {
         detail: "粘贴到对应 IDE 的 MCP 配置文件并重启/刷新后即可生效",
         source: "MCP",
       });
     } catch (err) {
-      logUiError(`复制 @${h} MCP 配置失败`, err, { source: "MCP" });
+      logUiError(`复制 @${h} MCP 配置到剪贴板失败`, err, { source: "UI" });
     }
   }, []);
   const [newRoomName, setNewRoomName] = useState("");
@@ -607,6 +653,7 @@ export default function App() {
     setAnchorWindow(null);
     setPastedImage(null);
     setConfirmKey(null);
+    setStopMenuOpen(false);
     isNearBottomRef.current = true;
     setShowScrollBottom(false);
     if (activeRoomId) {
@@ -781,6 +828,86 @@ export default function App() {
     }
     return map;
   }, [guiIdes]);
+  const rescanLocalTools = useCallback(async () => {
+    try {
+      const [h, ides] = await Promise.all([api.detectHarnesses(), api.detectGuiIdes()]);
+      setHarnesses(h);
+      setGuiIdes(ides);
+      const cliCnt = h.filter((x) => x.available).length;
+      const ideCnt = ides.filter((x) => x.detected).length;
+      logUiSuccess(`已扫描本机工具：${cliCnt} 个 CLI · ${ideCnt} 个 GUI`, {
+        source: "Assets",
+      });
+    } catch {
+      // Logged by api
+    }
+  }, []);
+  const handleCreateRoomFromFolder = useCallback(async () => {
+    const selected = await open({ directory: true, multiple: false });
+    if (typeof selected !== "string" || !selected.trim()) return;
+    const parts = selected.split(/[\\/]/).filter(Boolean);
+    const name = parts[parts.length - 1] ?? "workspace";
+    try {
+      const created = await api.createRoom(name, selected);
+      await loadBootstrap();
+      setActiveRoomId(created.id);
+      logUiSuccess(`已创建工作区「${created.name}」`, { source: "Hub" });
+    } catch {
+      // Logged by api.createRoom
+    }
+  }, [loadBootstrap]);
+  const guiToggleHint = useCallback((ideId: string) => {
+    const key = ideId.toLowerCase();
+    if (key === "workbuddy") {
+      return "打开 WorkBuddy 右上角「MCP / 连接器设置」，启用 agora 开关并刷新列表";
+    }
+    if (key === "cursor") {
+      return "打开 Cursor Settings → MCP Servers，开启 agora 左侧开关（绿点亮起即可）";
+    }
+    if (key === "agy") {
+      return "在 Antigravity MCP 面板确认 agora 已启用并刷新工具列表";
+    }
+    if (key === "claude-desktop") {
+      return "重启 Claude Desktop 后，在开发者 / MCP 连接器面板确认 agora 已连接";
+    }
+    if (key === "trae") {
+      return "在 Trae 设置 → MCP 中启用 agora 并刷新工具";
+    }
+    return "请在对应 IDE 的 MCP 设置中启用 agora 并刷新连接";
+  }, []);
+  const getGuiStepLabel = useCallback(
+    (a: Agent) => {
+      const state = mcpStates[a.handle] ?? "offline";
+      const matched = guiIdeById.get(a.handle.toLowerCase()) ?? null;
+      if (state === "listening") return { text: "值班监听中", tone: "ok" as const };
+      if (state === "working") return { text: "处理任务中", tone: "busy" as const };
+      if (matched && matched.detected && !matched.already_injected) {
+        return { text: "未注入 MCP", tone: "warn" as const };
+      }
+      if (matched && matched.detected && matched.path_stale) {
+        return { text: "MCP 路径已变更", tone: "warn" as const };
+      }
+      if (state === "connected") {
+        return { text: "已连通 · 待值班", tone: "info" as const };
+      }
+      if (matched && matched.detected && matched.already_injected) {
+        return { text: "待在 IDE 开开关", tone: "warn" as const };
+      }
+      return { text: "待接入 MCP", tone: "warn" as const };
+    },
+    [mcpStates, guiIdeById],
+  );
+  const unreadyMentionedGuis = useMemo(() => {
+    if (!room || !input.trim()) return [];
+    const parsed = parseMentions(input);
+    if (parsed.length === 0) return [];
+    return agents.filter((a) => {
+      if (a.adapter_type !== "mcp_client") return false;
+      if (!parsed.includes(a.handle.toLowerCase()) && !parsed.includes("all")) return false;
+      const st = mcpStates[a.handle] ?? "offline";
+      return st !== "listening" && st !== "working";
+    });
+  }, [room, input, agents, mcpStates]);
   const leadAgent = useMemo(
     () => agents.find((a) => a.id === room?.lead_agent_id) ?? agents[0] ?? null,
     [agents, room],
@@ -789,6 +916,11 @@ export default function App() {
     () => agents.filter((a) => isAgentBusy(a, mcpStates)),
     [agents, mcpStates],
   );
+  useEffect(() => {
+    if (workingAgents.length <= 1 && stopMenuOpen) {
+      setStopMenuOpen(false);
+    }
+  }, [workingAgents.length, stopMenuOpen]);
   const busyCliAgents = useMemo(
     () => workingAgents.filter((a) => a.adapter_type !== "mcp_client"),
     [workingAgents],
@@ -1443,6 +1575,15 @@ export default function App() {
             )}
           </div>
 
+          <button
+            onClick={() => setGuideModalOpen(true)}
+            title="查看成员接入与协作指引"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--primary)] text-[var(--muted)] hover:text-[var(--fg)] font-medium transition"
+          >
+            <HelpCircle className="w-3.5 h-3.5" />
+            <span>指引</span>
+          </button>
+
           <LogStatusButton />
 
           <button
@@ -1540,23 +1681,7 @@ export default function App() {
                   <span>协作成员 ({agents.length})</span>
                   <div className="flex items-center gap-1.5">
                     <button
-                      onClick={async () => {
-                        try {
-                          const [h, ides] = await Promise.all([
-                            api.detectHarnesses(),
-                            api.detectGuiIdes(),
-                          ]);
-                          setHarnesses(h);
-                          setGuiIdes(ides);
-                          const cliCnt = h.filter((x) => x.available).length;
-                          const ideCnt = ides.filter((x) => x.detected).length;
-                          logUiSuccess(`已扫描本机工具：${cliCnt} 个 CLI · ${ideCnt} 个 GUI`, {
-                            source: "Assets",
-                          });
-                        } catch {
-                          // Logged by api
-                        }
-                      }}
+                      onClick={() => void rescanLocalTools()}
                       className="hover:text-[var(--fg)] transition"
                       title="重新扫描本机可用的 CLI 与外部 GUI IDE"
                     >
@@ -1599,11 +1724,16 @@ export default function App() {
                       const matchedGuiIde = isGui
                         ? (guiIdeById.get(a.handle.toLowerCase()) ?? null)
                         : null;
+                      const pathStale =
+                        isGui &&
+                        matchedGuiIde !== null &&
+                        matchedGuiIde.detected &&
+                        matchedGuiIde.path_stale === true;
                       const needsMcpInject =
                         isGui &&
                         matchedGuiIde !== null &&
                         matchedGuiIde.detected &&
-                        !matchedGuiIde.already_injected;
+                        (!matchedGuiIde.already_injected || pathStale);
                       const guiOnline = !isGui || guiState === "listening" || guiState === "working";
                       const remoteNodeId =
                         typeof a.adapter_config?.node_id === "string"
@@ -1688,8 +1818,14 @@ export default function App() {
                                   "值班监听中"
                                 ) : guiState === "working" ? (
                                   "处理任务中"
+                                ) : pathStale ? (
+                                  <span className="text-[#eab308]">MCP 路径已变更</span>
                                 ) : needsMcpInject ? (
                                   <span className="text-[#eab308]">未注入 MCP</span>
+                                ) : guiState === "connected" ? (
+                                  <span className="text-[var(--primary)]">已连通 · 待值班</span>
+                                ) : matchedGuiIde?.already_injected ? (
+                                  "待在 IDE 开启"
                                 ) : (
                                   "待唤醒"
                                 )
@@ -1738,7 +1874,11 @@ export default function App() {
                                     // Logged by api.injectGuiIde
                                   }
                                 }}
-                                title={`一键注入 Agora MCP 到 ${matchedGuiIde.display_name}（${matchedGuiIde.config_path}）`}
+                                title={
+                                  pathStale
+                                    ? `主程序路径已变更（旧配置: ${matchedGuiIde.configured_command ?? "未知"}），点击一键更新`
+                                    : `一键注入 Agora MCP 到 ${matchedGuiIde.display_name}（${matchedGuiIde.config_path}）`
+                                }
                                 className="p-0.5 rounded bg-[#eab308]/15 text-[#eab308] hover:bg-[#eab308]/25 transition"
                               >
                                 <Plug className="w-3 h-3" />
@@ -1820,14 +1960,18 @@ export default function App() {
                                     ? isGui
                                       ? "值班监听中（秒级响应）"
                                       : "就绪"
-                                    : "待唤醒"
+                                    : isGui && guiState === "connected"
+                                      ? "连接器已连通，等待复制并发送值班指令"
+                                      : "待唤醒"
                               }
                               className={`w-1.5 h-1.5 rounded-full ${
                                 isBusy
                                   ? "bg-[#eab308] animate-pulse"
                                   : isReady
                                     ? "bg-[#22c55e]"
-                                    : "bg-[var(--muted)]/40"
+                                    : isGui && guiState === "connected"
+                                      ? "bg-[var(--primary)]"
+                                      : "bg-[var(--muted)]/40"
                               }`}
                             />
                           </div>
@@ -1930,7 +2074,11 @@ export default function App() {
                         {availIdes.map((ide) => (
                           <div
                             key={ide.id}
-                            title={`配置文件: ${ide.config_path}`}
+                            title={
+                              ide.path_stale
+                                ? `MCP 路径已变更（旧配置: ${ide.configured_command ?? "未知"}），点击更新并加入`
+                                : `配置文件: ${ide.config_path}`
+                            }
                             className="px-2 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)]/70 flex items-center justify-between gap-1.5"
                           >
                             <div className="flex items-center gap-1.5 min-w-0">
@@ -1952,7 +2100,7 @@ export default function App() {
                               }}
                               className="px-2 py-0.5 rounded bg-[var(--primary)] text-white text-[11px] shrink-0 hover:opacity-90"
                             >
-                              {ide.already_injected ? "加入" : "注入"}
+                              {ide.path_stale ? "更新" : ide.already_injected ? "加入" : "注入"}
                             </button>
                           </div>
                         ))}
@@ -2245,6 +2393,16 @@ export default function App() {
                   )}
                 </div>
               )}
+              {room && !room.repo_path && (
+                <button
+                  onClick={() => void handleBindRoomDirectory()}
+                  title="绑定本地项目目录（完整保留当前聊天记录）"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--primary)]/40 bg-[var(--primary)]/10 text-[var(--primary)] hover:bg-[var(--primary)]/15 font-medium shrink-0 transition"
+                >
+                  <Folder className="w-3 h-3" />
+                  <span>绑定目录</span>
+                </button>
+              )}
               {room && messages.length > 0 && (
                 <button
                   onClick={async () => {
@@ -2256,6 +2414,7 @@ export default function App() {
                     setConfirmKey(null);
                     try {
                       await api.clearRoomMessages(room.id);
+                      setClearedRoomIds((prev) => ({ ...prev, [room.id]: true }));
                       setLiveTraces({});
                       setLiveStreams({});
                       setReplyTarget(null);
@@ -2291,18 +2450,518 @@ export default function App() {
               onScroll={handleChatScroll}
               className="flex-1 min-h-0 p-3.5 pr-6 space-y-3 overflow-y-auto scrollbar-none select-text"
             >
-              {!room ? (
-                <div className="h-full flex flex-col items-center justify-center text-center gap-3 text-xs text-[var(--muted)]">
-                  <p>新建一个工作区开始多 Agent 协作（支持纯聊天或绑定本地目录）</p>
-                  <button
-                    onClick={() => setNewRoomOpen(true)}
-                    className="px-3.5 py-2 rounded-lg bg-[var(--primary)] text-white font-medium"
-                  >
-                    新建工作区
-                  </button>
-                </div>
-              ) : (
+              {!room ? (() => {
+                const availClis = harnesses.filter((h) => h.available);
+                const availIdes = guiIdes.filter((i) => i.detected);
+                return (
+                  <div className="h-full flex items-center justify-center p-4">
+                    <div className="max-w-[580px] w-full space-y-4 text-xs">
+                      <div className="text-center space-y-1.5">
+                        <div className="text-base font-semibold tracking-tight text-[var(--fg)]">
+                          新建或打开一个协作工作区
+                        </div>
+                        <p className="text-[var(--muted)] leading-relaxed">
+                          在同一工作区协同本机 CLI、桌面 GUI IDE 与 API 模型；绑定本地目录后改代码前会自动创建 Git 检查点快照，支持单文件撤销或 Worktree 隔离。
+                        </p>
+                      </div>
+
+                      <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[var(--muted)]">本机扫描：</span>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--fg)]">
+                            CLI：
+                            {availClis.length > 0
+                              ? availClis.map((c) => `@${c.id}`).join(" · ")
+                              : "未检测到"}
+                          </span>
+                          <span className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--fg)]">
+                            GUI IDE：
+                            {availIdes.length > 0
+                              ? availIdes.map((i) => i.display_name).join(" · ")
+                              : "无"}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <button
+                          type="button"
+                          onClick={() => void handleCreateRoomFromFolder()}
+                          className="text-left p-3.5 rounded-xl border border-[var(--primary)] bg-[var(--primary)]/10 hover:bg-[var(--primary)]/15 transition space-y-1"
+                        >
+                          <div className="font-semibold text-sm text-[var(--primary)]">
+                            绑定本地目录（推荐）
+                          </div>
+                          <p className="text-[var(--muted)] leading-relaxed">
+                            选择仓库文件夹自动创建工作区，启用 Git 快照回滚与 Worktree 隔离开发。
+                          </p>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setNewRoomPath("");
+                            setNewRoomName("");
+                            setNewRoomOpen(true);
+                          }}
+                          className="text-left p-3.5 rounded-xl border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] transition space-y-1"
+                        >
+                          <div className="font-semibold text-sm text-[var(--fg)]">
+                            新建自由讨论工作区
+                          </div>
+                          <p className="text-[var(--muted)] leading-relaxed">
+                            暂不绑定目录先聊方案；后续随时可点流转栏「绑定目录」并保留聊天记录。
+                          </p>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })() : (
                 <>
+                  {displayedMessages.length === 0 && workingAgents.length === 0 && (() => {
+                    const guiAgents = agents.filter((a) => a.adapter_type === "mcp_client");
+                    const nonGuiAgents = agents.filter((a) => a.adapter_type !== "mcp_client");
+                    const allGuisReady =
+                      guiAgents.length === 0 ||
+                      guiAgents.every((a) => {
+                        const st = mcpStates[a.handle] ?? "offline";
+                        return st === "listening" || st === "working";
+                      });
+                    const hasUnreadyConfigIde = guiAgents.some((a) => {
+                      const m = guiIdeById.get(a.handle.toLowerCase()) ?? null;
+                      return m !== null && m.detected && (!m.already_injected || m.path_stale === true);
+                    });
+                    const allReady = agents.length > 0 && allGuisReady;
+                    const firstHandle =
+                      nonGuiAgents[0]?.handle ?? guiAgents[0]?.handle ?? null;
+                    const secondHandle =
+                      nonGuiAgents[1]?.handle ?? guiAgents[0]?.handle ?? null;
+                    const fillStarter = (txt: string) => {
+                      setInput(txt);
+                      requestAnimationFrame(() => textareaRef.current?.focus());
+                    };
+                    const availClis = harnesses.filter((h) => h.available);
+                    const availIdes = guiIdes.filter((i) => i.detected);
+
+                    // Returning user cleared chat history & nothing urgently broken -> minimalist 1-line mode
+                    if (clearedRoomIds[room.id] && agents.length > 0 && !hasUnreadyConfigIde) {
+                      return (
+                        <div className="h-full flex items-center justify-center p-4">
+                          <div className="max-w-lg w-full text-center space-y-2.5 text-xs">
+                            <div className="text-[var(--muted)]">
+                              {allReady
+                                ? "工作区检查就绪 · 会话记录已清空，直接输入新任务或快捷开场："
+                                : "会话记录已清空，直接输入新任务或先完成外部 IDE 接入："}
+                            </div>
+                            <div className="flex flex-wrap items-center justify-center gap-2">
+                              {firstHandle && (
+                                <button
+                                  type="button"
+                                  onClick={() => fillStarter(`@${firstHandle} `)}
+                                  className="px-3 py-1 rounded-full border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] transition"
+                                >
+                                  @{firstHandle} 新任务
+                                </button>
+                              )}
+                              {firstHandle && secondHandle && secondHandle !== firstHandle && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    fillStarter(
+                                      `@${firstHandle} @${secondHandle} 请对当前改动做一次交叉审查`,
+                                    )
+                                  }
+                                  className="px-3 py-1 rounded-full border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] transition"
+                                >
+                                  交叉 Review
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setClearedRoomIds((prev) => {
+                                    const next = { ...prev };
+                                    delete next[room.id];
+                                    return next;
+                                  });
+                                  setGuideCollapsed(false);
+                                  localStorage.setItem("agora-guide-collapsed", "0");
+                                }}
+                                className="px-3 py-1 rounded-full border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] text-[var(--primary)] transition"
+                              >
+                                查看成员接入检查
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    // Room has zero members (blank PC or all removed)
+                    if (agents.length === 0) {
+                      return (
+                        <div className="h-full flex items-center justify-center p-4">
+                          <div className="max-w-xl w-full rounded-xl border border-[var(--border)] bg-[var(--card)] p-4 space-y-3 text-xs">
+                            <div className="font-semibold text-sm text-[var(--fg)]">
+                              工作区环境检查 · 当前房间暂无协作成员
+                            </div>
+                            <p className="text-[var(--muted)] leading-relaxed">
+                              {availClis.length + availIdes.length > 0
+                                ? `已在左侧「可接入」检测到 ${availClis.length} 个 CLI、${availIdes.length} 个 GUI IDE，点「加入 / 注入」即可开始；也可手动添加 API 成员。`
+                                : "本机暂未检测到可用 CLI 或 GUI IDE。你可以直接添加 OpenAI / DeepSeek / Ollama API 成员开始使用，或在安装命令行工具后重新扫描。"}
+                            </p>
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAgentPreset("http_openai");
+                                  setAddAgentOpen(true);
+                                }}
+                                className="px-3 py-1.5 rounded-lg bg-[var(--primary)] text-white font-medium hover:opacity-90"
+                              >
+                                + 添加 API / 远端成员
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void rescanLocalTools()}
+                                className="px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--primary)]"
+                              >
+                                重新扫描本机
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    const activeGui =
+                      guiAgents.find((a) => a.handle === selectedGuideIdeId) ??
+                      guiAgents.find((a) => {
+                        const st = mcpStates[a.handle] ?? "offline";
+                        return st !== "listening" && st !== "working";
+                      }) ??
+                      guiAgents[0] ??
+                      null;
+                    const activeMatched = activeGui
+                      ? (guiIdeById.get(activeGui.handle.toLowerCase()) ?? null)
+                      : null;
+                    const activeGuiState = activeGui
+                      ? (mcpStates[activeGui.handle] ?? "offline")
+                      : "offline";
+                    const activeNeedsInject =
+                      activeMatched !== null &&
+                      activeMatched.detected &&
+                      !activeMatched.already_injected;
+                    const activeStale =
+                      activeMatched !== null &&
+                      activeMatched.detected &&
+                      activeMatched.path_stale === true;
+
+                    return (
+                      <div className="h-full flex items-center justify-center p-3">
+                        <div className="max-w-2xl w-full space-y-3 text-xs">
+                          <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] p-3.5 space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <span className="font-semibold text-[var(--fg)]">
+                                  {allReady
+                                    ? "工作区检查就绪 · 可随时开始协同"
+                                    : "工作区环境检查 · 尚有外部 IDE 待接入"}
+                                </span>
+                                <span
+                                  className={`px-2 py-0.5 rounded font-medium ${
+                                    allReady
+                                      ? "bg-[#22c55e]/15 text-[#22c55e]"
+                                      : "bg-[#eab308]/15 text-[#eab308]"
+                                  }`}
+                                >
+                                  {allReady ? "全部就绪" : "待接入"}
+                                </span>
+                              </div>
+                              <span className="text-[11px] text-[var(--muted)]">
+                                发出首条消息后自动退场
+                              </span>
+                            </div>
+
+                            {nonGuiAgents.length > 0 && (
+                              <div className="px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg)] flex flex-wrap items-center justify-between gap-2">
+                                <span className="inline-flex items-center gap-1.5 flex-wrap">
+                                  <span className="w-2 h-2 rounded-full bg-[#22c55e] shrink-0" />
+                                  <span>
+                                    已就绪：{nonGuiAgents.map((a) => `@${a.handle}`).join(" · ")}
+                                  </span>
+                                </span>
+                                <span className="text-[11px] text-[var(--muted)]">
+                                  {room.collab_mode === "lead"
+                                    ? `主导模式 · 由 @${leadAgent?.handle ?? nonGuiAgents[0].handle} 先出计划`
+                                    : `平等协作 · 默认发给 @${nonGuiAgents[0].handle}（顶栏可切主导）`}
+                                </span>
+                              </div>
+                            )}
+
+                            {guiAgents.length > 0 &&
+                              (guideCollapsed ? (
+                                <div className="px-2.5 py-1.5 rounded-lg border border-dashed border-[var(--border)] bg-[var(--bg)] flex items-center justify-between gap-2 text-[var(--muted)]">
+                                  <span>已收起 GUI IDE 接入引导（当前只使用 CLI / API）</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setGuideCollapsed(false);
+                                      localStorage.setItem("agora-guide-collapsed", "0");
+                                    }}
+                                    className="text-[var(--primary)] hover:underline font-medium"
+                                  >
+                                    展开引导
+                                  </button>
+                                </div>
+                              ) : (
+                                <div className="rounded-lg border border-[var(--border)] bg-[var(--bg)] p-2.5 space-y-2">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      {guiAgents.map((ga) => {
+                                        const info = getGuiStepLabel(ga);
+                                        const selected = activeGui?.id === ga.id;
+                                        return (
+                                          <button
+                                            key={ga.id}
+                                            type="button"
+                                            onClick={() => setSelectedGuideIdeId(ga.handle)}
+                                            className={`px-2 py-0.5 rounded-md border inline-flex items-center gap-1.5 transition ${
+                                              selected
+                                                ? "border-[var(--primary)] bg-[var(--primary)]/12 font-medium text-[var(--fg)]"
+                                                : "border-[var(--border)] bg-[var(--card)] text-[var(--muted)] hover:text-[var(--fg)]"
+                                            }`}
+                                          >
+                                            <span>@{ga.handle}</span>
+                                            <span
+                                              className={
+                                                info.tone === "ok"
+                                                  ? "text-[#22c55e]"
+                                                  : info.tone === "info"
+                                                    ? "text-[var(--primary)]"
+                                                    : "text-[#eab308]"
+                                              }
+                                            >
+                                              · {info.text}
+                                            </span>
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                    {nonGuiAgents.length > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setGuideCollapsed(true);
+                                          localStorage.setItem("agora-guide-collapsed", "1");
+                                        }}
+                                        className="text-[11px] text-[var(--muted)] hover:text-[var(--fg)]"
+                                      >
+                                        只用 CLI · 收起
+                                      </button>
+                                    )}
+                                  </div>
+
+                                  {activeGui && (
+                                    <div className="pt-2 border-t border-[var(--border)] leading-relaxed">
+                                      {activeGuiState === "listening" ||
+                                      activeGuiState === "working" ? (
+                                        <div className="space-y-0.5">
+                                          <div className="font-medium text-[#22c55e]">
+                                            @{activeGui.handle}{" "}
+                                            {activeGuiState === "working"
+                                              ? "正在处理任务"
+                                              : "已进入值班监听"}
+                                          </div>
+                                          <div className="text-[11px] text-[var(--muted)]">
+                                            保持对应 IDE 的值班对话开启即可持续接单；若后续手动停止或遇 superseded，悬停左侧成员卡点「复制持续值班指令」重启即可。
+                                          </div>
+                                        </div>
+                                      ) : activeStale && activeMatched ? (
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                          <div className="min-w-0 flex-1">
+                                            <span className="font-medium text-[#eab308]">
+                                              路径已变更：
+                                            </span>
+                                            当前主程序路径与 {activeMatched.display_name}{" "}
+                                            配置不一致，更新后请在 IDE 刷新/重开连接器。
+                                          </div>
+                                          <button
+                                            type="button"
+                                            onClick={async () => {
+                                              try {
+                                                const msg = await api.injectGuiIde(
+                                                  activeMatched.id,
+                                                  room.id,
+                                                );
+                                                logUiSuccess(msg, { source: "MCP" });
+                                                setGuiIdes(await api.detectGuiIdes());
+                                                await loadSnapshot(room.id);
+                                              } catch {
+                                                // Logged by api.injectGuiIde
+                                              }
+                                            }}
+                                            className="px-2.5 py-1 rounded-md bg-[var(--primary)] text-white font-medium shrink-0 hover:opacity-90"
+                                          >
+                                            一键更新路径
+                                          </button>
+                                        </div>
+                                      ) : activeNeedsInject && activeMatched ? (
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                          <div className="min-w-0 flex-1">
+                                            <span className="font-medium">第 1 步（未注入）：</span>
+                                            将 Agora MCP 桥接写入 {activeMatched.display_name} 配置文件（保留现有其他 MCP）。
+                                          </div>
+                                          <button
+                                            type="button"
+                                            onClick={async () => {
+                                              try {
+                                                const msg = await api.injectGuiIde(
+                                                  activeMatched.id,
+                                                  room.id,
+                                                );
+                                                logUiSuccess(msg, { source: "MCP" });
+                                                setGuiIdes(await api.detectGuiIdes());
+                                                await loadSnapshot(room.id);
+                                              } catch {
+                                                // Logged by api.injectGuiIde
+                                              }
+                                            }}
+                                            className="px-2.5 py-1 rounded-md bg-[var(--primary)] text-white font-medium shrink-0 hover:opacity-90"
+                                          >
+                                            一键注入 MCP
+                                          </button>
+                                        </div>
+                                      ) : !activeMatched || !activeMatched.detected ? (
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                          <div className="min-w-0 flex-1">
+                                            <span className="font-medium">手动配置：</span>
+                                            未自动识别该客户端，请复制标准 MCP JSON 粘贴至其配置文件并重启后开启。
+                                          </div>
+                                          <button
+                                            type="button"
+                                            onClick={() => void copyIdeMcpConfig(activeGui.handle)}
+                                            className="px-2.5 py-1 rounded-md bg-[var(--primary)] text-white font-medium shrink-0 hover:opacity-90"
+                                          >
+                                            复制 MCP JSON
+                                          </button>
+                                        </div>
+                                      ) : activeGuiState === "connected" ? (
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                          <div className="min-w-0 flex-1">
+                                            <span className="font-medium text-[var(--primary)]">
+                                              已检测到连接器握手：
+                                            </span>
+                                            最后一步，复制值班指令贴进 {activeMatched.display_name}{" "}
+                                            对话框发送即可开始接单。
+                                          </div>
+                                          <button
+                                            type="button"
+                                            onClick={() => copyIdeWakeupPrompt(activeGui.handle)}
+                                            className="px-2.5 py-1 rounded-md bg-[var(--primary)] text-white font-medium shrink-0 hover:opacity-90"
+                                          >
+                                            复制值班指令
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                          <div className="min-w-0 flex-1">
+                                            <span className="font-medium">
+                                              第 2 步（待在 IDE 开开关）：
+                                            </span>
+                                            {guiToggleHint(activeMatched.id)}；开启后会自动变为「已连通 · 待值班」。
+                                          </div>
+                                          <div className="flex items-center gap-1.5 shrink-0">
+                                            <button
+                                              type="button"
+                                              onClick={() => copyIdeWakeupPrompt(activeGui.handle)}
+                                              className="px-2 py-1 rounded-md border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] font-medium"
+                                            >
+                                              复制值班指令
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => void rescanLocalTools()}
+                                              className="px-2 py-1 rounded-md border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)]"
+                                            >
+                                              刷新状态
+                                            </button>
+                                          </div>
+                                        </div>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              ))}
+                          </div>
+
+                          {/* 3 Compact Real Starter Prompts */}
+                          {firstHandle && (
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  fillStarter(
+                                    room.repo_path
+                                      ? `@${firstHandle} 请先梳理当前仓库结构与核心模块职责`
+                                      : `@${firstHandle} 我们来讨论一个技术方案，请先帮我列出关键评估维度`,
+                                  )
+                                }
+                                className="text-left p-2.5 rounded-xl border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] transition space-y-0.5"
+                              >
+                                <div className="font-medium text-[var(--fg)]">
+                                  {room.repo_path ? "1. 通读当前项目" : "1. 梳理讨论维度"}
+                                </div>
+                                <div className="text-[11px] text-[var(--muted)]">
+                                  由 @{firstHandle} 建立全局上下文
+                                </div>
+                              </button>
+                              {secondHandle && secondHandle !== firstHandle && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    fillStarter(
+                                      room.repo_path
+                                        ? `@${firstHandle} @${secondHandle} 请分别审查当前代码改动，指出潜在 bug`
+                                        : `@${firstHandle} @${secondHandle} 请分别给出你们的方案建议并互相挑刺`,
+                                    )
+                                  }
+                                  className="text-left p-2.5 rounded-xl border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] transition space-y-0.5"
+                                >
+                                  <div className="font-medium text-[var(--fg)]">
+                                    2. 多成员交叉评审
+                                  </div>
+                                  <div className="text-[11px] text-[var(--muted)]">
+                                    同时 @{firstHandle} @{secondHandle}
+                                  </div>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  fillStarter(
+                                    room.repo_path
+                                      ? `@${firstHandle} 请先给出修改计划与影响文件清单，确认后再动手`
+                                      : `@${firstHandle} 请把目标拆解成可执行的阶段清单`,
+                                  )
+                                }
+                                className="text-left p-2.5 rounded-xl border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] transition space-y-0.5"
+                              >
+                                <div className="font-medium text-[var(--fg)]">
+                                  {secondHandle && secondHandle !== firstHandle
+                                    ? "3. 先定计划再动手"
+                                    : "2. 先定计划再动手"}
+                                </div>
+                                <div className="text-[11px] text-[var(--muted)]">
+                                  明确范围后再执行修改
+                                </div>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
                   {anchorWindow && (
                     <div className="sticky top-0 z-10 flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg border border-[var(--primary)]/40 bg-[var(--card)]/95 backdrop-blur text-[11px] shadow-sm">
                       <span className="text-[var(--muted)]">
@@ -2590,9 +3249,15 @@ export default function App() {
                             type="button"
                             onClick={async () => {
                               try {
-                                await api.cancelQueuedMessage(room.id, q.id);
-                                await loadSnapshot(room.id);
-                                logUiSuccess("已取消该条待发送消息", { source: "Hub" });
+                                const cancelled = await api.cancelQueuedMessage(room.id, q.id);
+                                if (activeRoomIdRef.current === room.id) {
+                                  await loadSnapshot(room.id);
+                                }
+                                if (cancelled) {
+                                  logUiSuccess("已取消该条待发送消息", { source: "Hub" });
+                                } else {
+                                  logUiWarn("该消息已进入发送流程或已被移除", { source: "Hub" });
+                                }
                               } catch {
                                 // Logged by api.cancelQueuedMessage
                               }
@@ -2649,6 +3314,36 @@ export default function App() {
                   className="p-0.5 rounded hover:bg-[var(--card)] hover:text-[var(--fg)] shrink-0"
                 >
                   <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+            {unreadyMentionedGuis.length > 0 && (
+              <div className="mb-1.5 px-2.5 py-1 rounded-lg border border-[#eab308]/50 bg-[#eab308]/10 text-[11px] flex flex-wrap items-center justify-between gap-2 text-[var(--fg)]">
+                <span>
+                  @{unreadyMentionedGuis[0].handle} 当前「
+                  {getGuiStepLabel(unreadyMentionedGuis[0]).text}
+                  」，发送后会进入离线队列，需完成接入并开启值班监听后才会接单。
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = unreadyMentionedGuis[0];
+                    setSelectedGuideIdeId(target.handle);
+                    setGuideCollapsed(false);
+                    localStorage.setItem("agora-guide-collapsed", "0");
+                    setClearedRoomIds((prev) => {
+                      if (!room || !prev[room.id]) return prev;
+                      const next = { ...prev };
+                      delete next[room.id];
+                      return next;
+                    });
+                    if (messages.length > 0 || workingAgents.length > 0) {
+                      setGuideModalOpen(true);
+                    }
+                  }}
+                  className="text-[var(--primary)] font-medium hover:underline shrink-0"
+                >
+                  查看指引
                 </button>
               </div>
             )}
@@ -2745,25 +3440,33 @@ export default function App() {
                             return;
                           }
                           const only = workingAgents[0];
+                          const targetRoomId = room.id;
                           try {
-                            await api.stopAgent(room.id, only.handle);
-                            setLiveStreams((prev) => {
-                              if (!(only.handle in prev)) return prev;
-                              const next = { ...prev };
-                              delete next[only.handle];
-                              return next;
-                            });
-                            setLiveTraces((prev) => {
-                              if (!(only.handle in prev)) return prev;
-                              const next = { ...prev };
-                              delete next[only.handle];
-                              return next;
-                            });
-                            await loadSnapshot(room.id);
-                            logUiSuccess(
-                              `已中止 @${only.handle}（已产出内容将自动保留并标记「已中断」）`,
-                              { source: "Hub" },
-                            );
+                            const stopped = await api.stopAgent(targetRoomId, only.handle);
+                            if (activeRoomIdRef.current !== targetRoomId) return;
+                            if (stopped) {
+                              setLiveStreams((prev) => {
+                                if (!(only.handle in prev)) return prev;
+                                const next = { ...prev };
+                                delete next[only.handle];
+                                return next;
+                              });
+                              setLiveTraces((prev) => {
+                                if (!(only.handle in prev)) return prev;
+                                const next = { ...prev };
+                                delete next[only.handle];
+                                return next;
+                              });
+                            }
+                            await loadSnapshot(targetRoomId);
+                            if (stopped) {
+                              logUiSuccess(
+                                `已中止 @${only.handle}（已产出内容将自动保留并标记「已中断」）`,
+                                { source: "Hub" },
+                              );
+                            } else {
+                              logUiWarn(`@${only.handle} 已结束执行`, { source: "Hub" });
+                            }
                           } catch {
                             // Logged by api.stopAgent
                           }
@@ -2792,25 +3495,33 @@ export default function App() {
                               type="button"
                               onClick={async () => {
                                 setStopMenuOpen(false);
+                                const targetRoomId = room.id;
                                 try {
-                                  await api.stopAgent(room.id, a.handle);
-                                  setLiveStreams((prev) => {
-                                    if (!(a.handle in prev)) return prev;
-                                    const next = { ...prev };
-                                    delete next[a.handle];
-                                    return next;
-                                  });
-                                  setLiveTraces((prev) => {
-                                    if (!(a.handle in prev)) return prev;
-                                    const next = { ...prev };
-                                    delete next[a.handle];
-                                    return next;
-                                  });
-                                  await loadSnapshot(room.id);
-                                  logUiSuccess(
-                                    `已中止 @${a.handle}（已产出内容已保留并标记「已中断」）`,
-                                    { source: "Hub" },
-                                  );
+                                  const stopped = await api.stopAgent(targetRoomId, a.handle);
+                                  if (activeRoomIdRef.current !== targetRoomId) return;
+                                  if (stopped) {
+                                    setLiveStreams((prev) => {
+                                      if (!(a.handle in prev)) return prev;
+                                      const next = { ...prev };
+                                      delete next[a.handle];
+                                      return next;
+                                    });
+                                    setLiveTraces((prev) => {
+                                      if (!(a.handle in prev)) return prev;
+                                      const next = { ...prev };
+                                      delete next[a.handle];
+                                      return next;
+                                    });
+                                  }
+                                  await loadSnapshot(targetRoomId);
+                                  if (stopped) {
+                                    logUiSuccess(
+                                      `已中止 @${a.handle}（已产出内容已保留并标记「已中断」）`,
+                                      { source: "Hub" },
+                                    );
+                                  } else {
+                                    logUiWarn(`@${a.handle} 已结束执行`, { source: "Hub" });
+                                  }
                                 } catch {
                                   // Logged by api.stopAgent
                                 }
@@ -2826,11 +3537,13 @@ export default function App() {
                               type="button"
                               onClick={async () => {
                                 setStopMenuOpen(false);
+                                const targetRoomId = room.id;
                                 try {
-                                  const stopped = await api.stopRoom(room.id);
+                                  const stopped = await api.stopRoom(targetRoomId);
+                                  if (activeRoomIdRef.current !== targetRoomId) return;
                                   setLiveStreams({});
                                   setLiveTraces({});
-                                  await loadSnapshot(room.id);
+                                  await loadSnapshot(targetRoomId);
                                   logUiSuccess(
                                     stopped > 0
                                       ? `已全部中止 ${stopped} 个运行中任务`
@@ -3076,6 +3789,55 @@ export default function App() {
                 className="px-3 py-1.5 rounded-md bg-[var(--primary)] text-white font-medium disabled:opacity-40"
               >
                 创建工作区
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Quick Guide Modal (? 指引) */}
+      {guideModalOpen && (
+        <div
+          onClick={() => setGuideModalOpen(false)}
+          className="fixed inset-0 bg-black/55 flex items-center justify-center z-50 p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="max-w-md w-full rounded-xl border border-[var(--border)] bg-[var(--card)] p-4 space-y-3 text-xs shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-[var(--border)] pb-2">
+              <span className="font-semibold text-sm">Agora 成员接入与协作指引</span>
+              <button
+                type="button"
+                onClick={() => setGuideModalOpen(false)}
+                className="text-[var(--muted)] hover:text-[var(--fg)]"
+              >
+                关闭
+              </button>
+            </div>
+            <div className="space-y-2 text-[var(--muted)] leading-relaxed">
+              <p>
+                <strong className="text-[var(--fg)]">CLI / API 成员：</strong>
+                开箱即用，在群里直接发消息或 <code className="font-mono">@handle</code> 即可自动拉起执行。
+              </p>
+              <p>
+                <strong className="text-[var(--fg)]">外部 GUI IDE 3 步接入：</strong>
+                ① 在左侧「可接入」或成员栏点插头注入 MCP 配置（移动主程序目录后若提示路径已变更，点击一键更新）；
+                ② 到外部 IDE 的 MCP 设置里开启 <code className="font-mono">agora</code> 开关并刷新（成功后状态自动变为「已连通 · 待值班」）；
+                ③ 复制持续值班指令粘贴进 IDE 对话框并发送，变为「值班监听中」即可秒级接单。
+              </p>
+              <p>
+                <strong className="text-[var(--fg)]">持续接单与安全保护：</strong>
+                保持外部 IDE 值班对话标签开启即可；若手动停止或遇 <code className="font-mono">superseded</code>，悬停左侧成员卡再复制一次值班指令即可。绑定本地目录后，直连改代码前会自动创建 Git 检查点快照，支持单成员切换 Worktree 隔离。
+              </p>
+            </div>
+            <div className="flex justify-end pt-1">
+              <button
+                type="button"
+                onClick={() => setGuideModalOpen(false)}
+                className="px-3 py-1.5 rounded-md bg-[var(--primary)] text-white font-medium"
+              >
+                知道了
               </button>
             </div>
           </div>
