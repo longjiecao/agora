@@ -192,6 +192,75 @@ export interface PairingCodeInfo {
   expires_at: number;
 }
 
+export type MeshLinkMode = "lan" | "direct_wan" | "p2p" | "relay";
+export type MeshRoutingPolicy = "auto" | "relay_only" | "iroh_only" | "lan_only";
+
+export interface MeshSettings {
+  routing_policy: MeshRoutingPolicy;
+  relay_mode: "default" | "custom";
+  custom_relay_url: string | null;
+  relay_auth_key: string | null;
+  has_relay_auth_key?: boolean;
+  clear_relay_auth_key?: boolean;
+  relay_proxy_url?: string | null;
+  iroh_enabled: boolean;
+}
+
+export interface InviteBundle {
+  invite_code: string;
+  pair_code: string;
+  expires_at: number;
+  attempts_left: number;
+  lan_addrs: string[];
+  relay_url: string | null;
+  iroh_endpoint_id: string | null;
+  mode: string;
+}
+
+export interface ParsedInvitePreview {
+  valid: boolean;
+  expired: boolean;
+  node_id?: string | null;
+  node_name: string;
+  lan_addrs: string[];
+  relay_url: string | null;
+  relay_channel: string | null;
+  iroh_endpoint_id: string | null;
+  iroh_relay: string | null;
+  iroh_addrs: string[];
+  pair_code: string;
+  expires_at: number;
+  error: string | null;
+}
+
+export interface DialStateInfo {
+  node_id: string;
+  node_name: string;
+  phase:
+    | "idle"
+    | "probing_lan"
+    | "hole_punching"
+    | "relaying"
+    | "waiting_backoff"
+    | "rejected"
+    | "cancelled"
+    | "connected"
+    | string;
+  detail: string;
+  attempt: number;
+  updated_at: number;
+}
+
+export interface AuthorizedPeerInfo {
+  token_id: string;
+  peer_node_id: string;
+  peer_name: string;
+  issued_at: number;
+  last_used_at: number | null;
+  revoked_at: number | null;
+  online: boolean;
+}
+
 export interface RemoteNodeProfile {
   node_id: string;
   node_name: string;
@@ -200,6 +269,14 @@ export interface RemoteNodeProfile {
   transport_mode: string;
   enabled: boolean;
   updated_at: number;
+  relay_url?: string | null;
+  relay_channel?: string | null;
+  iroh_endpoint_id?: string | null;
+  iroh_relay_url?: string | null;
+  iroh_addrs?: string[];
+  auto_connect?: boolean;
+  last_connected_at?: number | null;
+  last_error?: string | null;
 }
 
 export interface RemoteNodeInfo {
@@ -212,6 +289,14 @@ export interface RemoteNodeInfo {
   default_workdir: string | null;
   connected_at: number;
   online: boolean;
+  link_mode?: MeshLinkMode;
+  rtt_ms?: number | null;
+  active_endpoint?: string;
+  relay_url?: string | null;
+  proxy_mode?: string;
+  iroh_endpoint_id?: string | null;
+  paired_at?: number | null;
+  last_seen_at?: number;
 }
 
 export interface RemoteDiffRecord {
@@ -227,10 +312,17 @@ export interface RemoteDiffRecord {
 
 export interface MeshInfoPayload {
   bind_addr: string;
-  token: string;
+  has_master_token: boolean;
   self_node: RemoteNodeInfo;
   nodes: RemoteNodeInfo[];
   exe_path: string;
+  lan_addrs: string[];
+  iroh_available: boolean;
+  iroh_endpoint_id: string | null;
+  pairing_attempts_left?: number;
+  dial_states: DialStateInfo[];
+  authorized_peers: AuthorizedPeerInfo[];
+  settings: MeshSettings;
 }
 
 export interface DetectedHarness {

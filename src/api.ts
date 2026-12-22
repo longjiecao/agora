@@ -527,6 +527,96 @@ export const api = {
       label: "生成一次性跨机配对码",
       source: "Mesh",
     }),
+  createInviteBundle: () =>
+    invokeLogged<import("./types").InviteBundle>("cmd_create_invite_bundle", undefined, {
+      label: "生成跨机一键邀请口令",
+      source: "Mesh",
+    }),
+  revokeInviteCode: () =>
+    invokeLogged<void>("cmd_revoke_invite_code", undefined, {
+      label: "作废当前邀请口令",
+      source: "Mesh",
+    }),
+  parseInviteCode: (raw: string) =>
+    invokeLogged<import("./types").ParsedInvitePreview>(
+      "cmd_parse_invite_code",
+      { raw },
+      {
+        label: "解析邀请口令",
+        source: "Mesh",
+        silent: true,
+      },
+    ),
+  connectWithInvite: (raw: string, proxyUrl: string | null = null) =>
+    invokeLogged<RemoteNodeProfile>(
+      "cmd_connect_with_invite",
+      { raw, proxyUrl },
+      {
+        label: "使用邀请口令自动选路连接",
+        source: "Mesh",
+      },
+    ),
+  cancelPeerDial: (nodeId: string) =>
+    invokeLogged<boolean>(
+      "cmd_cancel_peer_dial",
+      { nodeId },
+      {
+        label: "取消节点连接",
+        source: "Mesh",
+      },
+    ),
+  disconnectPeer: (nodeId: string) =>
+    invokeLogged<boolean>(
+      "cmd_disconnect_peer",
+      { nodeId },
+      {
+        label: "断开远端节点（保留授权）",
+        source: "Mesh",
+      },
+    ),
+  reconnectPeer: (nodeId: string) =>
+    invokeLogged<void>(
+      "cmd_reconnect_peer",
+      { nodeId },
+      {
+        label: "重新连接远端节点",
+        source: "Mesh",
+      },
+    ),
+  revokePeerToken: (nodeId: string) =>
+    invokeLogged<number>(
+      "cmd_revoke_peer_token",
+      { nodeId },
+      {
+        label: "吊销远端节点授权 token",
+        source: "Mesh",
+      },
+    ),
+  getMeshSettings: () =>
+    invokeLogged<import("./types").MeshSettings>("cmd_get_mesh_settings", undefined, {
+      label: "读取跨机网络设置",
+      source: "Mesh",
+      silent: true,
+    }),
+  updateMeshSettings: (settings: import("./types").MeshSettings) =>
+    invokeLogged<import("./types").MeshSettings>(
+      "cmd_update_mesh_settings",
+      { settings },
+      {
+        label: "保存跨机网络与中继设置",
+        source: "Mesh",
+      },
+    ),
+  checkInsecureWs: (url: string) =>
+    invokeLogged<boolean>(
+      "cmd_check_insecure_ws",
+      { url },
+      {
+        label: "检查明文 WebSocket 风险",
+        source: "Mesh",
+        silent: true,
+      },
+    ),
   listRemoteNodeProfiles: () =>
     invokeLogged<RemoteNodeProfile[]>("cmd_list_remote_node_profiles", undefined, {
       label: "读取远端节点配置",

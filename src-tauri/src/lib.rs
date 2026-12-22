@@ -12,7 +12,14 @@ use agora_core::log_bus::{LogBus, LogBusLayer, LogEntry};
 use agora_core::mcp_gateway::{
     LocalMcpServerStatus, McpToolSchema, RemoteMcpCatalogEntry, StatelessMcpTemplate,
 };
-use agora_core::mesh::{apply_remote_patch, PairingCodeInfo, RemoteDiffRecord, RemoteNodeInfo};
+use agora_core::mesh::{
+    apply_remote_patch, DialStateInfo, PairingCodeInfo, RemoteDiffRecord, RemoteNodeInfo,
+};
+use agora_core::mesh_dialer::profile_from_invite;
+use agora_core::mesh_invite::{
+    detect_lan_ws_endpoints, extract_port_from_bind, is_insecure_public_ws, preview_invite,
+    validate_relay_url, InviteBundle, InvitePayload, ParsedInvitePreview,
+};
 use agora_core::models::*;
 use agora_core::runners::generic_cli::{detect_installed_harnesses, DetectedHarness};
 use agora_core::worktree::{
@@ -703,27 +710,278 @@ async fn cmd_save_distilled_skill(
     .map_err(|e| e.to_string())
 }
 
+fn mask_mesh_settings(mut s: MeshSettings) -> MeshSettings {
+    s.has_relay_auth_key = s
+        .relay_auth_key
+        .as_deref()
+        .map(|k| !k.trim().is_empty())
+        .unwrap_or(false)
+        || s.has_relay_auth_key;
+    s.relay_auth_key = None;
+    s.clear_relay_auth_key = false;
+    s
+}
+
+async fn handle_remote_mcp(hub: Arc<AgoraHub>, msg: Value) -> Option<Value> {
+    if let Some(rid) = msg
+        .pointer("/params/arguments/room_id")
+        .and_then(|v| v.as_str())
+    {
+        if let Ok(Some(room)) = hub.db.get_room(rid) {
+            if room.local_only {
+                return Some(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": msg.get("id").cloned().unwrap_or(Value::Null),
+                    "error": {
+                        "code": -32003,
+                        "message": "目标工作区已开启「仅本机合规锁」，拒绝跨机 MCP 访问"
+                    }
+                }));
+            }
+        }
+    }
+    hub.handle_mcp_jsonrpc_scoped(msg, true).await
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct MeshInfoPayload {
     bind_addr: String,
-    token: String,
+    has_master_token: bool,
     self_node: RemoteNodeInfo,
     nodes: Vec<RemoteNodeInfo>,
     exe_path: String,
+    lan_addrs: Vec<String>,
+    iroh_available: bool,
+    iroh_endpoint_id: Option<String>,
+    pairing_attempts_left: u32,
+    dial_states: Vec<DialStateInfo>,
+    authorized_peers: Vec<AuthorizedPeerInfo>,
+    settings: MeshSettings,
 }
 
 #[tauri::command]
 fn cmd_mesh_info(state: State<'_, AppState>) -> MeshInfoPayload {
     let exe_path = std::env::current_exe()
         .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|_| "H:/agora/target/release/agora-desktop.exe".into());
+        .unwrap_or_else(|_| "agora-desktop.exe".into());
+    let port = extract_port_from_bind(&state.hub.mesh.bind_addr);
+    let iroh_info = state.hub.mesh.current_iroh_invite_info();
     MeshInfoPayload {
         bind_addr: state.hub.mesh.bind_addr.clone(),
-        token: state.hub.mesh.token.clone(),
+        has_master_token: !state.hub.mesh.token.is_empty(),
         self_node: state.hub.mesh.self_node_info(),
         nodes: state.hub.mesh.list_nodes(),
         exe_path,
+        lan_addrs: detect_lan_ws_endpoints(port),
+        iroh_available: state.hub.mesh.iroh_available(),
+        iroh_endpoint_id: iroh_info.map(|i| i.id),
+        pairing_attempts_left: state.hub.mesh.invite_attempts_left(),
+        dial_states: state.hub.mesh.list_dial_states(),
+        authorized_peers: state.hub.mesh.list_authorized_peers(),
+        settings: mask_mesh_settings(state.hub.mesh.get_mesh_settings()),
     }
+}
+
+#[tauri::command]
+fn cmd_create_invite_bundle(state: State<'_, AppState>) -> Result<InviteBundle, String> {
+    let hub_notify = Arc::clone(&state.hub);
+    let hub_mcp = Arc::clone(&state.hub);
+    let hub_disp = Arc::clone(&state.hub);
+    let mcp_handler = Arc::new(move |msg: Value| handle_remote_mcp(Arc::clone(&hub_mcp), msg));
+    let bundle = state
+        .hub
+        .mesh
+        .create_invite_bundle(
+            move || hub_notify.emit(HubEvent::NodesUpdated),
+            mcp_handler,
+            move |frame, reply_tx| hub_disp.handle_incoming_peer_frame(frame, reply_tx),
+        )
+        .map_err(|e| e.to_string())?;
+    state.hub.emit(HubEvent::NodesUpdated);
+    Ok(bundle)
+}
+
+#[tauri::command]
+fn cmd_revoke_invite_code(state: State<'_, AppState>) {
+    state.hub.mesh.revoke_invite_codes();
+    state.hub.emit(HubEvent::NodesUpdated);
+}
+
+#[tauri::command]
+fn cmd_parse_invite_code(raw: String) -> ParsedInvitePreview {
+    preview_invite(&raw)
+}
+
+#[tauri::command]
+async fn cmd_connect_with_invite(
+    state: State<'_, AppState>,
+    raw: String,
+    proxy_url: Option<String>,
+) -> Result<RemoteNodeProfile, String> {
+    let invite = InvitePayload::decode(&raw).map_err(|e| e.to_string())?;
+    let pair_code = invite.code.clone();
+    let profile = profile_from_invite(&invite, proxy_url).map_err(|e| e.to_string())?;
+    state
+        .hub
+        .db
+        .upsert_remote_node_profile(&profile)
+        .map_err(|e| e.to_string())?;
+    let hub_notify = Arc::clone(&state.hub);
+    let hub_mcp = Arc::clone(&state.hub);
+    let hub_dispatch = Arc::clone(&state.hub);
+    let mcp_handler = Arc::new(move |msg: Value| handle_remote_mcp(Arc::clone(&hub_mcp), msg));
+    state.hub.mesh.connect_outbound_peer_with_mcp(
+        profile.clone(),
+        Some(pair_code),
+        None,
+        move || hub_notify.emit(HubEvent::NodesUpdated),
+        Some(mcp_handler),
+        move |frame, reply_tx| hub_dispatch.handle_incoming_peer_frame(frame, reply_tx),
+    );
+    state.hub.emit(HubEvent::NodesUpdated);
+    Ok(mask_remote_node_profile(profile))
+}
+
+#[tauri::command]
+fn cmd_cancel_peer_dial(state: State<'_, AppState>, node_id: String) -> bool {
+    let ok = state.hub.mesh.cancel_peer_dial(&node_id);
+    state.hub.emit(HubEvent::NodesUpdated);
+    ok
+}
+
+#[tauri::command]
+fn cmd_disconnect_peer(state: State<'_, AppState>, node_id: String) -> bool {
+    let ok = state.hub.mesh.disconnect_peer(&node_id);
+    state.hub.emit(HubEvent::NodesUpdated);
+    ok
+}
+
+#[tauri::command]
+async fn cmd_reconnect_peer(state: State<'_, AppState>, node_id: String) -> Result<(), String> {
+    if state.hub.mesh.trigger_reconnect_peer(&node_id) {
+        return Ok(());
+    }
+    let profiles = state
+        .hub
+        .db
+        .list_remote_node_profiles()
+        .map_err(|e| e.to_string())?;
+    let profile = profiles
+        .into_iter()
+        .find(|p| p.node_id == node_id)
+        .ok_or_else(|| format!("未找到节点配置 '{node_id}'，请重新输入邀请口令连接"))?;
+    let hub_notify = Arc::clone(&state.hub);
+    let hub_mcp = Arc::clone(&state.hub);
+    let hub_dispatch = Arc::clone(&state.hub);
+    let mcp_handler = Arc::new(move |msg: Value| handle_remote_mcp(Arc::clone(&hub_mcp), msg));
+    state.hub.mesh.connect_outbound_peer_with_mcp(
+        profile,
+        None,
+        None,
+        move || hub_notify.emit(HubEvent::NodesUpdated),
+        Some(mcp_handler),
+        move |frame, reply_tx| hub_dispatch.handle_incoming_peer_frame(frame, reply_tx),
+    );
+    state.hub.emit(HubEvent::NodesUpdated);
+    Ok(())
+}
+
+#[tauri::command]
+fn cmd_revoke_peer_token(state: State<'_, AppState>, node_id: String) -> Result<usize, String> {
+    let cnt = state
+        .hub
+        .mesh
+        .revoke_peer_token(&node_id)
+        .map_err(|e| e.to_string())?;
+    state.hub.emit(HubEvent::NodesUpdated);
+    Ok(cnt)
+}
+
+#[tauri::command]
+fn cmd_get_mesh_settings(state: State<'_, AppState>) -> MeshSettings {
+    mask_mesh_settings(state.hub.mesh.get_mesh_settings())
+}
+
+#[tauri::command]
+fn cmd_update_mesh_settings(
+    state: State<'_, AppState>,
+    mut settings: MeshSettings,
+) -> Result<MeshSettings, String> {
+    let existing = state.hub.mesh.get_mesh_settings();
+    if settings.clear_relay_auth_key {
+        settings.relay_auth_key = None;
+    } else if settings
+        .relay_auth_key
+        .as_deref()
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true)
+    {
+        settings.relay_auth_key = existing.relay_auth_key;
+    }
+    settings.clear_relay_auth_key = false;
+
+    if settings.relay_mode == "custom" {
+        if let Some(ref raw) = settings.custom_relay_url {
+            if !raw.trim().is_empty() {
+                settings.custom_relay_url =
+                    Some(validate_relay_url(raw).map_err(|e| e.to_string())?);
+            } else {
+                settings.custom_relay_url = None;
+            }
+        }
+    }
+    if !matches!(
+        settings.routing_policy.as_str(),
+        "auto" | "relay_only" | "iroh_only" | "lan_only"
+    ) {
+        settings.routing_policy = "auto".to_string();
+    }
+    state
+        .hub
+        .db
+        .save_mesh_settings(&settings)
+        .map_err(|e| e.to_string())?;
+
+    if settings.iroh_enabled
+        && !matches!(settings.routing_policy.as_str(), "lan_only" | "relay_only")
+    {
+        let hn = Arc::clone(&state.hub);
+        let hm = Arc::clone(&state.hub);
+        let hd = Arc::clone(&state.hub);
+        let mcp_h = Arc::new(move |msg: Value| handle_remote_mcp(Arc::clone(&hm), msg));
+        state.hub.mesh.start_iroh_background(
+            move || hn.emit(HubEvent::NodesUpdated),
+            mcp_h,
+            move |frame, reply_tx| hd.handle_incoming_peer_frame(frame, reply_tx),
+        );
+    } else {
+        state.hub.mesh.stop_iroh_background();
+    }
+
+    if settings.relay_mode == "custom"
+        && settings.custom_relay_url.is_some()
+        && matches!(settings.routing_policy.as_str(), "auto" | "relay_only")
+    {
+        let hn = Arc::clone(&state.hub);
+        let hm = Arc::clone(&state.hub);
+        let hd = Arc::clone(&state.hub);
+        let mcp_h = Arc::new(move |msg: Value| handle_remote_mcp(Arc::clone(&hm), msg));
+        state.hub.mesh.ensure_persistent_relay_host(
+            move || hn.emit(HubEvent::NodesUpdated),
+            mcp_h,
+            move |frame, reply_tx| hd.handle_incoming_peer_frame(frame, reply_tx),
+        );
+    } else {
+        state.hub.mesh.stop_persistent_relay_host();
+    }
+
+    state.hub.emit(HubEvent::NodesUpdated);
+    Ok(mask_mesh_settings(settings))
+}
+
+#[tauri::command]
+fn cmd_check_insecure_ws(url: String) -> bool {
+    is_insecure_public_ws(&url)
 }
 
 #[tauri::command]
@@ -743,14 +1001,17 @@ async fn cmd_connect_peer(
         .find(|p| p.node_id == node_id)
         .ok_or_else(|| format!("node profile '{node_id}' not found"))?;
     let hub_notify = Arc::clone(&state.hub);
+    let hub_mcp = Arc::clone(&state.hub);
     let hub_dispatch = Arc::clone(&state.hub);
-    state.hub.mesh.connect_outbound_peer(
+    let mcp_handler = Arc::new(move |msg: Value| handle_remote_mcp(Arc::clone(&hub_mcp), msg));
+    state.hub.mesh.connect_outbound_peer_with_mcp(
         profile,
         pair_code.filter(|s| !s.trim().is_empty()),
         peer_token.filter(|s| !s.trim().is_empty()),
         move || {
             hub_notify.emit(HubEvent::NodesUpdated);
         },
+        Some(mcp_handler),
         move |frame, reply_tx| {
             hub_dispatch.handle_incoming_peer_frame(frame, reply_tx);
         },
@@ -810,6 +1071,11 @@ fn cmd_create_pairing_code(state: State<'_, AppState>) -> PairingCodeInfo {
     state.hub.mesh.create_pairing_code()
 }
 
+fn mask_remote_node_profile(mut p: RemoteNodeProfile) -> RemoteNodeProfile {
+    p.relay_secret = None;
+    p
+}
+
 #[tauri::command]
 fn cmd_list_remote_node_profiles(
     state: State<'_, AppState>,
@@ -818,6 +1084,7 @@ fn cmd_list_remote_node_profiles(
         .hub
         .db
         .list_remote_node_profiles()
+        .map(|list| list.into_iter().map(mask_remote_node_profile).collect())
         .map_err(|e| e.to_string())
 }
 
@@ -832,7 +1099,7 @@ fn cmd_upsert_remote_node_profile(
         .upsert_remote_node_profile(&profile)
         .map_err(|e| e.to_string())?;
     state.hub.emit(HubEvent::NodesUpdated);
-    Ok(profile)
+    Ok(mask_remote_node_profile(profile))
 }
 
 #[tauri::command]
@@ -1586,7 +1853,7 @@ pub fn run() {
                 });
             }
 
-            // 2. Start symmetric cross-machine WebSocket Mesh server
+            // 2. Start symmetric cross-machine Mesh server (LAN WS + Route B iroh background)
             {
                 let h = Arc::clone(&hub_for_mesh);
                 let mesh = Arc::clone(&h.mesh);
@@ -1594,29 +1861,50 @@ pub fn run() {
                     let h_notify = Arc::clone(&h);
                     let h_mcp = Arc::clone(&h);
                     let h_disp = Arc::clone(&h);
-                    let mcp_handler = Arc::new(move |msg: Value| {
-                        let hub = Arc::clone(&h_mcp);
-                        async move {
-                            if let Some(rid) = msg
-                                .pointer("/params/arguments/room_id")
-                                .and_then(|v| v.as_str())
-                            {
-                                if let Ok(Some(room)) = hub.db.get_room(rid) {
-                                    if room.local_only {
-                                        return Some(serde_json::json!({
-                                            "jsonrpc": "2.0",
-                                            "id": msg.get("id").cloned().unwrap_or(Value::Null),
-                                            "error": {
-                                                "code": -32003,
-                                                "message": "目标工作区已开启「仅本机合规锁」，拒绝跨机 MCP 访问"
-                                            }
-                                        }));
-                                    }
-                                }
+                    let mcp_handler =
+                        Arc::new(move |msg: Value| handle_remote_mcp(Arc::clone(&h_mcp), msg));
+                    // Start Route B (`iroh` P2P) endpoint lazily in background (if enabled)
+                    {
+                        let hn = Arc::clone(&h_notify);
+                        let hd = Arc::clone(&h_disp);
+                        let hm = Arc::clone(&mcp_handler);
+                        mesh.start_iroh_background(
+                            move || hn.emit(HubEvent::NodesUpdated),
+                            hm,
+                            move |frame, reply_tx| hd.handle_incoming_peer_frame(frame, reply_tx),
+                        );
+                    }
+                    // Start persistent Route A (`agora-relay`) host listener if configured
+                    {
+                        let hn = Arc::clone(&h_notify);
+                        let hd = Arc::clone(&h_disp);
+                        let hm = Arc::clone(&mcp_handler);
+                        mesh.ensure_persistent_relay_host(
+                            move || hn.emit(HubEvent::NodesUpdated),
+                            hm,
+                            move |frame, reply_tx| hd.handle_incoming_peer_frame(frame, reply_tx),
+                        );
+                    }
+                    // Auto-reconnect saved outbound peer profiles with `auto_connect = true`
+                    if let Ok(saved_profiles) = h.db.list_remote_node_profiles() {
+                        for prof in saved_profiles {
+                            if prof.enabled && prof.auto_connect {
+                                let hn = Arc::clone(&h_notify);
+                                let hd = Arc::clone(&h_disp);
+                                let hm = Arc::clone(&mcp_handler);
+                                mesh.connect_outbound_peer_with_mcp(
+                                    prof,
+                                    None,
+                                    None,
+                                    move || hn.emit(HubEvent::NodesUpdated),
+                                    Some(hm),
+                                    move |frame, reply_tx| {
+                                        hd.handle_incoming_peer_frame(frame, reply_tx)
+                                    },
+                                );
                             }
-                            hub.handle_mcp_jsonrpc(msg).await
                         }
-                    });
+                    }
                     if let Err(e) = mesh
                         .serve(
                             move || {
@@ -1700,6 +1988,17 @@ pub fn run() {
             cmd_promote_skill_to_shared,
             cmd_save_distilled_skill,
             cmd_mesh_info,
+            cmd_create_invite_bundle,
+            cmd_revoke_invite_code,
+            cmd_parse_invite_code,
+            cmd_connect_with_invite,
+            cmd_cancel_peer_dial,
+            cmd_disconnect_peer,
+            cmd_reconnect_peer,
+            cmd_revoke_peer_token,
+            cmd_get_mesh_settings,
+            cmd_update_mesh_settings,
+            cmd_check_insecure_ws,
             cmd_connect_peer,
             cmd_detect_harnesses,
             cmd_generate_ide_mcp_config,
@@ -1784,30 +2083,19 @@ pub fn run_headless() {
         let mesh = Arc::clone(&hub.mesh);
         let h_mcp = Arc::clone(&hub);
         let h_disp = Arc::clone(&hub);
-        let mcp_handler = Arc::new(move |msg: Value| {
-            let h = Arc::clone(&h_mcp);
-            async move {
-                // Enforce `local_only` compliance lock on inbound cross-machine MCP requests.
-                if let Some(rid) = msg
-                    .pointer("/params/arguments/room_id")
-                    .and_then(|v| v.as_str())
-                {
-                    if let Ok(Some(room)) = h.db.get_room(rid) {
-                        if room.local_only {
-                            return Some(serde_json::json!({
-                                "jsonrpc": "2.0",
-                                "id": msg.get("id").cloned().unwrap_or(Value::Null),
-                                "error": {
-                                    "code": -32003,
-                                    "message": "目标工作区已开启「仅本机合规锁」，拒绝跨机 MCP 访问"
-                                }
-                            }));
-                        }
-                    }
-                }
-                h.handle_mcp_jsonrpc(msg).await
-            }
-        });
+        let mcp_handler = Arc::new(move |msg: Value| handle_remote_mcp(Arc::clone(&h_mcp), msg));
+        {
+            let hd = Arc::clone(&h_disp);
+            let hm = Arc::clone(&mcp_handler);
+            mesh.start_iroh_background(|| {}, hm, move |frame, reply_tx| {
+                hd.handle_incoming_peer_frame(frame, reply_tx);
+            });
+            let hd2 = Arc::clone(&h_disp);
+            let hm2 = Arc::clone(&mcp_handler);
+            mesh.ensure_persistent_relay_host(|| {}, hm2, move |frame, reply_tx| {
+                hd2.handle_incoming_peer_frame(frame, reply_tx);
+            });
+        }
         info!(
             "Agora headless peer started (ws://{}; token=***)",
             mesh.bind_addr

@@ -134,7 +134,19 @@ pub struct QueuedMessageInfo {
     pub created_at: i64,
 }
 
-/// Persistent per-node configuration (multi-endpoint failover + per-node proxy).
+fn default_true() -> bool {
+    true
+}
+
+fn default_routing_policy() -> String {
+    "auto".to_string()
+}
+
+fn default_relay_mode() -> String {
+    "default".to_string()
+}
+
+/// Persistent per-node configuration (multi-endpoint failover + relay + optional iroh + per-node proxy).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteNodeProfile {
     pub node_id: String,
@@ -143,10 +155,79 @@ pub struct RemoteNodeProfile {
     pub endpoints: Vec<String>,
     /// Per-node proxy override: None / "direct" / "system" / "http://127.0.0.1:7890" / "socks5://127.0.0.1:1080".
     pub proxy_url: Option<String>,
-    /// "auto" | "ws" | "https_sse"
+    /// "auto" | "relay_only" | "iroh_only" | "lan_only" | "ws" | "https_sse"
     pub transport_mode: String,
     pub enabled: bool,
     pub updated_at: i64,
+    #[serde(default)]
+    pub relay_url: Option<String>,
+    #[serde(default)]
+    pub relay_channel: Option<String>,
+    #[serde(default)]
+    pub relay_secret: Option<String>,
+    #[serde(default)]
+    pub iroh_endpoint_id: Option<String>,
+    #[serde(default)]
+    pub iroh_relay_url: Option<String>,
+    #[serde(default)]
+    pub iroh_addrs: Vec<String>,
+    #[serde(default = "default_true")]
+    pub auto_connect: bool,
+    #[serde(default)]
+    pub last_connected_at: Option<i64>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+/// Global cross-machine Mesh routing & relay settings (persisted in SQLite `mesh_settings`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshSettings {
+    /// "auto" | "relay_only" | "iroh_only" | "lan_only"
+    #[serde(default = "default_routing_policy")]
+    pub routing_policy: String,
+    /// "default" (official iroh public relay) | "custom" (self-hosted `agora-relay`)
+    #[serde(default = "default_relay_mode")]
+    pub relay_mode: String,
+    #[serde(default)]
+    pub custom_relay_url: Option<String>,
+    #[serde(default)]
+    pub relay_auth_key: Option<String>,
+    #[serde(default)]
+    pub has_relay_auth_key: bool,
+    #[serde(default)]
+    pub clear_relay_auth_key: bool,
+    #[serde(default)]
+    pub relay_proxy_url: Option<String>,
+    #[serde(default = "default_true")]
+    pub iroh_enabled: bool,
+}
+
+impl Default for MeshSettings {
+    fn default() -> Self {
+        Self {
+            routing_policy: "auto".to_string(),
+            relay_mode: "default".to_string(),
+            custom_relay_url: None,
+            relay_auth_key: None,
+            has_relay_auth_key: false,
+            clear_relay_auth_key: false,
+            relay_proxy_url: None,
+            iroh_enabled: true,
+        }
+    }
+}
+
+/// Host-side authorized peer token record (never exposes raw token or hash to UI).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthorizedPeerInfo {
+    pub token_id: String,
+    pub peer_node_id: String,
+    pub peer_name: String,
+    pub issued_at: i64,
+    pub last_used_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+    #[serde(default)]
+    pub online: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,0 +1,16 @@
+[package]
+name = "agora-relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lightweight zero-persistence E2EE blind-forwarding relay server for Agora Mesh (WSS + HTTPS long-poll fallback)."
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

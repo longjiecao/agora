@@ -665,13 +665,17 @@ export default function App() {
     let disposed = false;
     let unlisten: (() => void) | null = null;
     let refreshTimer: number | null = null;
+    let pendingMesh = false;
     const scheduleRefresh = (needMesh: boolean) => {
+      pendingMesh = pendingMesh || needMesh;
       if (refreshTimer !== null) {
         window.clearTimeout(refreshTimer);
       }
       refreshTimer = window.setTimeout(() => {
         refreshTimer = null;
-        if (needMesh) loadMesh();
+        const shouldRefreshMesh = pendingMesh;
+        pendingMesh = false;
+        if (shouldRefreshMesh) loadMesh();
         const curRoom = activeRoomIdRef.current;
         if (curRoom) loadSnapshot(curRoom);
         loadBootstrap();
@@ -3597,6 +3601,7 @@ export default function App() {
               meshInfo={meshInfo}
               width={rightWidth}
               onRefreshRoom={handleRefreshRoom}
+              onRefreshMesh={loadMesh}
               onSyncAssets={syncAssets}
               onSendInlineComment={handleSendInlineComment}
               onUseSkill={handleUseSkill}

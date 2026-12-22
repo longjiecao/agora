@@ -14,7 +14,12 @@
 //! - Sequence-numbered `TaskEvent` deduplication & replay
 
 use crate::assets::{self, SkillManifestEntry};
+use crate::db::Db;
 use crate::mcp_gateway::{McpGateway, RemoteMcpCatalogEntry, StatelessMcpTemplate};
+use crate::mesh_e2ee::{ct_eq_digest, sha256_hex};
+use crate::mesh_invite::redact_url_for_log;
+pub use crate::mesh_transport::build_http_client_with_proxy;
+use crate::mesh_transport::LinkMode;
 use crate::models::{now_ms, Agent, RemoteNodeProfile};
 use crate::proc::hidden_command;
 use crate::runner::AgentEvent;
@@ -49,6 +54,46 @@ pub struct RemoteNodeInfo {
     pub default_workdir: Option<String>,
     pub connected_at: i64,
     pub online: bool,
+    // R-14 A+B live link diagnostics
+    #[serde(default = "default_link_mode")]
+    pub link_mode: LinkMode,
+    #[serde(default)]
+    pub rtt_ms: Option<u64>,
+    #[serde(default)]
+    pub active_endpoint: String,
+    #[serde(default)]
+    pub relay_url: Option<String>,
+    #[serde(default)]
+    pub proxy_mode: String,
+    #[serde(default)]
+    pub iroh_endpoint_id: Option<String>,
+    #[serde(default)]
+    pub paired_at: Option<i64>,
+    #[serde(default)]
+    pub last_seen_at: i64,
+}
+
+fn default_link_mode() -> LinkMode {
+    LinkMode::Lan
+}
+
+/// Live outbound connection/dial progress pushed to the UI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DialStateInfo {
+    pub node_id: String,
+    pub node_name: String,
+    /// "idle" | "probing_lan" | "hole_punching" | "relaying" | "waiting_backoff" | "rejected" | "cancelled" | "connected"
+    pub phase: String,
+    pub detail: String,
+    pub attempt: u32,
+    pub updated_at: i64,
+}
+
+pub(crate) struct OutboundHandle {
+    pub dial_gen: u64,
+    pub cancel_tx: tokio::sync::watch::Sender<bool>,
+    pub reconnect_notify: Arc<tokio::sync::Notify>,
+    pub resolved_node_id: Arc<Mutex<Option<String>>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,10 +260,11 @@ pub enum MeshFrame {
     },
 }
 
-struct ConnectedNode {
-    conn_gen: u64,
-    info: RemoteNodeInfo,
-    tx: mpsc::UnboundedSender<MeshFrame>,
+pub(crate) struct ConnectedNode {
+    pub conn_gen: u64,
+    pub info: RemoteNodeInfo,
+    pub tx: mpsc::UnboundedSender<MeshFrame>,
+    pub abort_tx: tokio::sync::watch::Sender<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -335,14 +381,32 @@ pub async fn dial_ws_with_proxy(
     ws_url: &str,
     proxy_url: Option<&str>,
 ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
+    dial_ws_request_with_proxy(ws_url.to_string(), ws_url, proxy_url).await
+}
+
+/// Connect a custom WebSocket HTTP request (e.g. carrying `x-agora-relay-key` header)
+/// honoring per-node HTTP CONNECT or SOCKS5 proxy, with query-redacted error messages.
+pub async fn dial_ws_request_with_proxy<R>(
+    req: R,
+    ws_url: &str,
+    proxy_url: Option<&str>,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>>
+where
+    R: tokio_tungstenite::tungstenite::client::IntoClientRequest + Unpin,
+{
+    let safe_url = redact_url_for_log(ws_url);
     let Some(proxy) = resolve_effective_proxy(proxy_url) else {
-        let (ws, _) = tokio_tungstenite::connect_async(ws_url)
+        let (ws, _) = tokio_tungstenite::connect_async(req)
             .await
-            .with_context(|| format!("direct ws connect to {ws_url}"))?;
+            .with_context(|| format!("direct ws connect to {safe_url}"))?;
         return Ok(ws);
     };
 
-    let default_target_port = if ws_url.starts_with("wss://") { 443 } else { 80 };
+    let default_target_port = if ws_url.to_ascii_lowercase().starts_with("wss://") {
+        443
+    } else {
+        80
+    };
     let (target_host, target_port) = parse_host_port(ws_url, default_target_port)?;
 
     let stream = if proxy.starts_with("socks5://") || proxy.starts_with("socks5h://") {
@@ -425,26 +489,10 @@ pub async fn dial_ws_with_proxy(
     };
 
     let _ = stream.set_nodelay(true);
-    let (ws, _) = tokio_tungstenite::client_async_tls(ws_url, stream)
+    let (ws, _) = tokio_tungstenite::client_async_tls(req, stream)
         .await
-        .with_context(|| format!("ws tls upgrade over proxy {proxy} -> {ws_url}"))?;
+        .with_context(|| format!("ws tls upgrade over proxy -> {safe_url}"))?;
     Ok(ws)
-}
-
-pub fn build_http_client_with_proxy(proxy_url: Option<&str>) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder();
-    match proxy_url.map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        None | Some("system") => {}
-        Some("direct") => {
-            builder = builder.no_proxy();
-        }
-        Some(url) => {
-            let proxy =
-                reqwest::Proxy::all(url).with_context(|| format!("invalid proxy URL '{url}'"))?;
-            builder = builder.proxy(proxy);
-        }
-    }
-    builder.build().context("build reqwest client")
 }
 
 struct TempFileGuard(PathBuf);
@@ -487,14 +535,41 @@ pub fn apply_remote_patch(repo_path: impl AsRef<Path>, patch_bundle: &str) -> Re
     Ok("已将远端节点补丁安全应用至本地工作区".to_string())
 }
 
-fn ct_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    let mut diff: u8 = (ab.len() ^ bb.len()) as u8;
-    for i in 0..ab.len().min(bb.len()) {
-        diff |= ab[i] ^ bb[i];
+pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
+    ct_eq_digest(a, b)
+}
+
+/// Persistent unique machine `node_id` so two hosts with similar/non-ASCII names never collide.
+pub fn persistent_node_id(name: &str) -> String {
+    let base = std::env::var("APPDATA")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_else(|_| ".".to_string());
+    let path = PathBuf::from(base).join("agora").join("node_id.txt");
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let t = existing.trim();
+        if !t.is_empty() && t.len() <= 96 {
+            return t.to_string();
+        }
     }
-    diff == 0 && ab.len() == bb.len()
+    let slug: String = name
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    let suffix = &uuid::Uuid::new_v4().to_string().replace('-', "")[..8];
+    let id = if slug.is_empty() {
+        format!("node-{suffix}")
+    } else {
+        format!("{slug}-{suffix}")
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, &id);
+    id
 }
 
 pub fn local_machine_name() -> String {
@@ -558,22 +633,43 @@ pub struct MeshRegistry {
     pub token: String,
     pub bind_addr: String,
     pub mcp_gateway: Arc<McpGateway>,
-    next_conn_gen: std::sync::atomic::AtomicU64,
-    nodes: Mutex<HashMap<String, ConnectedNode>>,
-    task_sinks: Mutex<HashMap<String, (mpsc::UnboundedSender<AgentEvent>, u64)>>,
-    pairing_codes: Mutex<HashMap<String, i64>>,
+    pub(crate) db: Mutex<Option<Arc<Db>>>,
+    pub(crate) next_conn_gen: std::sync::atomic::AtomicU64,
+    pub(crate) next_dial_gen: std::sync::atomic::AtomicU64,
+    pub(crate) revocation_epoch: std::sync::atomic::AtomicU64,
+    pub(crate) self_node_id: String,
+    pub(crate) nodes: Mutex<HashMap<String, ConnectedNode>>,
+    pub(crate) outbound_tasks: Mutex<HashMap<String, OutboundHandle>>,
+    pub(crate) dial_states: Mutex<HashMap<String, DialStateInfo>>,
+    pub(crate) task_sinks: Mutex<HashMap<String, (mpsc::UnboundedSender<AgentEvent>, u64)>>,
+    pub(crate) pairing_codes: Mutex<HashMap<String, i64>>,
     /// Failed pairing attempts: `(consecutive_global_fails, per_ip: Ip -> (fails, window_start_ms))`
-    pairing_guard: Mutex<(u32, HashMap<std::net::IpAddr, (u32, i64)>)>,
-    /// Per-peer revocable tokens issued via pairing (`token -> node_id`).
-    issued_tokens: Mutex<HashMap<String, String>>,
-    remote_diffs: Mutex<HashMap<String, Vec<RemoteDiffRecord>>>,
+    pub(crate) pairing_guard: Mutex<(u32, HashMap<std::net::IpAddr, (u32, i64)>)>,
+    /// Per-source failed pairing & auth rate limits (`source_key -> (fails, window_start_ms)`).
+    pub(crate) source_rate_guard: Mutex<HashMap<String, (u32, i64)>>,
+    /// Fallback in-memory per-peer revocable tokens when DB is not attached (unit tests).
+    pub(crate) issued_tokens: Mutex<HashMap<String, String>>,
+    /// Active host-side ephemeral relay invite listeners (`channel -> cancel_tx`).
+    pub(crate) host_relay_cancels: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+    /// Persistent host-side custom `agora-relay` listener (`(gen, config_sig, cancel_tx)`).
+    pub(crate) persistent_relay_cancel:
+        Mutex<Option<(u64, String, tokio::sync::watch::Sender<bool>)>>,
+    #[cfg(feature = "iroh-mesh")]
+    pub(crate) iroh_endpoint: Mutex<Option<iroh::Endpoint>>,
+    #[cfg(feature = "iroh-mesh")]
+    pub(crate) iroh_accept_abort: Mutex<Option<tokio::task::AbortHandle>>,
+    #[cfg(feature = "iroh-mesh")]
+    pub(crate) iroh_init_lock: tokio::sync::Mutex<()>,
+    pub(crate) remote_diffs: Mutex<HashMap<String, Vec<RemoteDiffRecord>>>,
     /// Remote peer skill manifests keyed by `node_id` -> `(node_name, skills)`.
-    remote_skills: Mutex<HashMap<String, (String, Vec<SkillManifestEntry>)>>,
-    pending_skill_fetches: Mutex<HashMap<String, oneshot::Sender<Result<(String, String)>>>>,
+    pub(crate) remote_skills: Mutex<HashMap<String, (String, Vec<SkillManifestEntry>)>>,
+    /// `(node_id, sender)` so disconnect immediately fails only that node's pending RPCs.
+    pub(crate) pending_skill_fetches:
+        Mutex<HashMap<String, (String, oneshot::Sender<Result<(String, String)>>)>>,
     /// P2: Remote peer MCP catalogs keyed by `node_id` -> `(node_name, entries, templates)`.
-    remote_mcp_catalogs:
+    pub(crate) remote_mcp_catalogs:
         Mutex<HashMap<String, (String, Vec<RemoteMcpCatalogEntry>, Vec<StatelessMcpTemplate>)>>,
-    pending_mcp_calls: Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>,
+    pub(crate) pending_mcp_calls: Mutex<HashMap<String, (String, oneshot::Sender<Result<Value>>)>>,
 }
 
 impl MeshRegistry {
@@ -582,18 +678,66 @@ impl MeshRegistry {
             token: load_or_create_mesh_token(),
             bind_addr: mesh_bind_addr(),
             mcp_gateway: McpGateway::new(),
+            db: Mutex::new(None),
             next_conn_gen: std::sync::atomic::AtomicU64::new(1),
+            next_dial_gen: std::sync::atomic::AtomicU64::new(1),
+            revocation_epoch: std::sync::atomic::AtomicU64::new(0),
+            self_node_id: persistent_node_id(&local_machine_name()),
             nodes: Mutex::new(HashMap::new()),
+            outbound_tasks: Mutex::new(HashMap::new()),
+            dial_states: Mutex::new(HashMap::new()),
             task_sinks: Mutex::new(HashMap::new()),
             pairing_codes: Mutex::new(HashMap::new()),
             pairing_guard: Mutex::new((0, HashMap::new())),
+            source_rate_guard: Mutex::new(HashMap::new()),
             issued_tokens: Mutex::new(HashMap::new()),
+            host_relay_cancels: Mutex::new(HashMap::new()),
+            persistent_relay_cancel: Mutex::new(None),
+            #[cfg(feature = "iroh-mesh")]
+            iroh_endpoint: Mutex::new(None),
+            #[cfg(feature = "iroh-mesh")]
+            iroh_accept_abort: Mutex::new(None),
+            #[cfg(feature = "iroh-mesh")]
+            iroh_init_lock: tokio::sync::Mutex::new(()),
             remote_diffs: Mutex::new(HashMap::new()),
             remote_skills: Mutex::new(HashMap::new()),
             pending_skill_fetches: Mutex::new(HashMap::new()),
             remote_mcp_catalogs: Mutex::new(HashMap::new()),
             pending_mcp_calls: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn attach_db(&self, db: Arc<Db>) {
+        *self.db.lock().unwrap() = Some(db);
+    }
+
+    /// Immediately fail all in-flight MCP/Skill RPCs targeting a disconnected node.
+    pub(crate) fn fail_pending_for_node(&self, node_id: &str) {
+        let mcp_to_fail: Vec<_> = {
+            let mut map = self.pending_mcp_calls.lock().unwrap();
+            let keys: Vec<String> = map
+                .iter()
+                .filter(|(_, (nid, _))| nid == node_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+        };
+        for (_, tx) in mcp_to_fail {
+            let _ = tx.send(Err(anyhow!("远端节点 {node_id} 已断开连接")));
+        }
+
+        let skill_to_fail: Vec<_> = {
+            let mut map = self.pending_skill_fetches.lock().unwrap();
+            let keys: Vec<String> = map
+                .iter()
+                .filter(|(_, (nid, _))| nid == node_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+        };
+        for (_, tx) in skill_to_fail {
+            let _ = tx.send(Err(anyhow!("远端节点 {node_id} 已断开连接")));
+        }
     }
 
     /// P2: Return all connected remote peers' exposed MCP catalogs & stateless templates.
@@ -643,7 +787,7 @@ impl MeshRegistry {
         self.pending_mcp_calls
             .lock()
             .unwrap()
-            .insert(req_id.clone(), tx);
+            .insert(req_id.clone(), (node_id.to_string(), tx));
 
         let send_res = {
             let nodes = self.nodes.lock().unwrap();
@@ -715,7 +859,7 @@ impl MeshRegistry {
         self.pending_skill_fetches
             .lock()
             .unwrap()
-            .insert(req_id.clone(), tx);
+            .insert(req_id.clone(), (node_id.to_string(), tx));
 
         let send_res = {
             let nodes = self.nodes.lock().unwrap();
@@ -773,7 +917,7 @@ impl MeshRegistry {
     }
 
     /// Shared handler for Skill sync frames (used identically on both inbound and outbound links).
-    fn handle_skill_frame(
+    pub(crate) fn handle_skill_frame(
         &self,
         peer_node_id: &str,
         peer_node_name: &str,
@@ -846,7 +990,7 @@ impl MeshRegistry {
                 error,
                 ..
             } => {
-                if let Some(tx) = self.pending_skill_fetches.lock().unwrap().remove(&request_id) {
+                if let Some((_, tx)) = self.pending_skill_fetches.lock().unwrap().remove(&request_id) {
                     if let Some(err) = error {
                         let _ = tx.send(Err(anyhow!(err)));
                     } else if let (Some(c), Some(h)) = (content, content_hash) {
@@ -863,6 +1007,10 @@ impl MeshRegistry {
                 content_hash,
                 scope,
             } => {
+                if content.len() > 2 * 1024 * 1024 {
+                    warn!("rejected pushed skill '{skill_name}': exceeds 2 MiB limit");
+                    return true;
+                }
                 let computed = assets::compute_skill_hash(&content);
                 if content_hash.trim().is_empty() || computed != content_hash {
                     warn!("rejected pushed skill '{skill_name}': missing or mismatched content_hash");
@@ -951,7 +1099,7 @@ impl MeshRegistry {
                 result,
                 error,
             } => {
-                if let Some(tx) = self.pending_mcp_calls.lock().unwrap().remove(&request_id) {
+                if let Some((_, tx)) = self.pending_mcp_calls.lock().unwrap().remove(&request_id) {
                     if let Some(err) = error {
                         let _ = tx.send(Err(anyhow!(err)));
                     } else {
@@ -967,17 +1115,14 @@ impl MeshRegistry {
     /// Build this machine's own `RemoteNodeInfo` capability profile (toolchains + harnesses).
     pub fn self_node_info(&self) -> RemoteNodeInfo {
         let name = local_machine_name();
-        let node_id = format!(
-            "{}-{}",
-            name.to_ascii_lowercase().replace(' ', "-"),
-            std::env::consts::OS
-        );
+        let node_id = self.self_node_id.clone();
         let harnesses = crate::runners::generic_cli::detect_installed_harnesses()
             .into_iter()
             .filter(|h| h.available)
             .map(|h| h.id)
             .collect();
         let toolchains = crate::runners::generic_cli::detect_installed_toolchains();
+        let now = now_ms();
         RemoteNodeInfo {
             node_id,
             node_name: name,
@@ -986,8 +1131,16 @@ impl MeshRegistry {
             harnesses,
             toolchains,
             default_workdir: None,
-            connected_at: now_ms(),
+            connected_at: now,
             online: true,
+            link_mode: LinkMode::Lan,
+            rtt_ms: None,
+            active_endpoint: format!("ws://{}", self.bind_addr),
+            relay_url: None,
+            proxy_mode: "direct".to_string(),
+            iroh_endpoint_id: None,
+            paired_at: None,
+            last_seen_at: now,
         }
     }
 
@@ -1004,27 +1157,52 @@ impl MeshRegistry {
         PairingCodeInfo { code, expires_at }
     }
 
-    fn is_valid_auth_token(&self, token: &str) -> bool {
+    pub(crate) fn is_valid_auth_token(&self, token: &str) -> bool {
         if ct_eq(token, &self.token) {
             return true;
         }
-        let issued = self.issued_tokens.lock().unwrap();
-        issued.keys().any(|k| ct_eq(token, k))
+        if self.issued_tokens.lock().unwrap().keys().any(|k| ct_eq(token, k)) {
+            return true;
+        }
+        if let Some(db) = self.db.lock().unwrap().clone() {
+            let hash = sha256_hex(token);
+            if let Ok(Some(_)) = db.verify_and_touch_peer_token_hash(&hash) {
+                return true;
+            }
+        }
+        false
     }
 
-    fn issue_peer_token(&self, peer_node_id: &str) -> String {
+    #[cfg(test)]
+    pub(crate) fn issue_peer_token(&self, peer_node_id: &str) -> String {
+        self.issue_peer_token_named(peer_node_id, peer_node_id)
+    }
+
+    pub(crate) fn issue_peer_token_named(&self, peer_node_id: &str, peer_name: &str) -> String {
         let tok = format!(
             "agora_peer_{}",
             uuid::Uuid::new_v4().to_string().replace('-', "")
         );
-        self.issued_tokens
-            .lock()
-            .unwrap()
-            .insert(tok.clone(), peer_node_id.to_string());
+        if let Some(db) = self.db.lock().unwrap().clone() {
+            let token_id = uuid::Uuid::new_v4().to_string();
+            let hash = sha256_hex(&tok);
+            if let Err(e) = db.insert_peer_token_hash(&token_id, peer_node_id, peer_name, &hash) {
+                warn!("持久化 peer token 哈希失败，回退内存态: {e}");
+                self.issued_tokens
+                    .lock()
+                    .unwrap()
+                    .insert(tok.clone(), peer_node_id.to_string());
+            }
+        } else {
+            self.issued_tokens
+                .lock()
+                .unwrap()
+                .insert(tok.clone(), peer_node_id.to_string());
+        }
         tok
     }
 
-    fn check_pair_rate_limit(&self, ip: std::net::IpAddr) -> bool {
+    pub(crate) fn check_pair_rate_limit(&self, ip: std::net::IpAddr) -> bool {
         let now = now_ms();
         let mut g = self.pairing_guard.lock().unwrap();
         g.1.retain(|_, (_, start)| now - *start < 60_000);
@@ -1036,7 +1214,7 @@ impl MeshRegistry {
         true
     }
 
-    fn record_pair_failure(&self, ip: std::net::IpAddr) {
+    pub(crate) fn record_pair_failure(&self, ip: std::net::IpAddr) {
         let now = now_ms();
         let mut g = self.pairing_guard.lock().unwrap();
         g.0 = g.0.saturating_add(1);
@@ -1053,13 +1231,13 @@ impl MeshRegistry {
         }
     }
 
-    fn record_pair_success(&self, ip: std::net::IpAddr) {
+    pub(crate) fn record_pair_success(&self, ip: std::net::IpAddr) {
         let mut g = self.pairing_guard.lock().unwrap();
         g.0 = 0;
         g.1.remove(&ip);
     }
 
-    fn consume_pairing_code(&self, raw: &str) -> bool {
+    pub(crate) fn consume_pairing_code(&self, raw: &str) -> bool {
         let normalized = raw.trim().replace('-', "");
         let mut map = self.pairing_codes.lock().unwrap();
         let now = now_ms();
@@ -1117,10 +1295,16 @@ impl MeshRegistry {
         let conn_gen = self
             .next_conn_gen
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.nodes
-            .lock()
-            .unwrap()
-            .insert(info.node_id.clone(), ConnectedNode { conn_gen, info, tx });
+        let (abort_tx, _abort_rx) = tokio::sync::watch::channel(false);
+        self.nodes.lock().unwrap().insert(
+            info.node_id.clone(),
+            ConnectedNode {
+                conn_gen,
+                info,
+                tx,
+                abort_tx,
+            },
+        );
     }
 
     #[cfg(test)]
@@ -1128,7 +1312,7 @@ impl MeshRegistry {
         self.forward_task_event(task_id, 1, event);
     }
 
-    fn forward_task_event(&self, task_id: &str, seq: u64, event: AgentEvent) {
+    pub(crate) fn forward_task_event(&self, task_id: &str, seq: u64, event: AgentEvent) {
         let mut map = self.task_sinks.lock().unwrap();
         if let Some((tx, last_seq)) = map.get_mut(task_id) {
             if seq == 0 || seq > *last_seq {
@@ -1155,218 +1339,13 @@ impl MeshRegistry {
         F: Fn() + Send + Sync + 'static,
         D: Fn(MeshFrame, mpsc::UnboundedSender<MeshFrame>) + Send + Sync + 'static,
     {
-        let reg = Arc::clone(self);
-        let notify = Arc::new(on_nodes_changed);
-        let dispatcher = Arc::new(on_incoming_task);
-
-        tokio::spawn(async move {
-            if profile.endpoints.is_empty() {
-                warn!("peer {} has no endpoints configured", profile.node_name);
-                return;
-            }
-            let self_info = reg.self_node_info();
-            let mut token = peer_token.unwrap_or_default();
-            let mut active_pair_code = pair_code;
-            let mut ep_idx = 0usize;
-            let mut backoff_secs = 2u64;
-
-            loop {
-                let url = profile.endpoints[ep_idx % profile.endpoints.len()].clone();
-                ep_idx = ep_idx.wrapping_add(1);
-                info!(
-                    "outbound peer connect -> {} (proxy={:?})",
-                    url, profile.proxy_url
-                );
-
-                match dial_ws_with_proxy(&url, profile.proxy_url.as_deref()).await {
-                    Ok(ws_stream) => {
-                        let (mut ws_write, mut ws_read) = ws_stream.split();
-                        let first = if let Some(ref code) = active_pair_code {
-                            MeshFrame::PairRequest {
-                                code: code.clone(),
-                                node_id: self_info.node_id.clone(),
-                                node_name: self_info.node_name.clone(),
-                                os: self_info.os.clone(),
-                                arch: self_info.arch.clone(),
-                                harnesses: self_info.harnesses.clone(),
-                                toolchains: self_info.toolchains.clone(),
-                                default_workdir: None,
-                            }
-                        } else {
-                            MeshFrame::Auth {
-                                token: token.clone(),
-                                node_id: self_info.node_id.clone(),
-                                node_name: self_info.node_name.clone(),
-                                os: self_info.os.clone(),
-                                arch: self_info.arch.clone(),
-                                harnesses: self_info.harnesses.clone(),
-                                toolchains: self_info.toolchains.clone(),
-                                default_workdir: None,
-                            }
-                        };
-
-                        let mut handshake_peer: Option<RemoteNodeInfo> = None;
-                        let mut handshake_rejected = false;
-                        if let Ok(txt) = serde_json::to_string(&first) {
-                            if ws_write.send(WsMessage::Text(txt.into())).await.is_ok() {
-                                if let Some(Ok(WsMessage::Text(ack))) = ws_read.next().await {
-                                    match serde_json::from_str::<MeshFrame>(&ack) {
-                                        Ok(MeshFrame::AuthAck { ok: true, peer_info, .. }) => {
-                                            handshake_peer = peer_info;
-                                        }
-                                        Ok(MeshFrame::PairAck {
-                                            ok: true,
-                                            issued_token,
-                                            peer_info,
-                                            ..
-                                        }) => {
-                                            if let Some(t) = issued_token {
-                                                token = t;
-                                                active_pair_code = None;
-                                            }
-                                            handshake_peer = peer_info;
-                                        }
-                                        Ok(MeshFrame::AuthAck { ok: false, .. })
-                                        | Ok(MeshFrame::PairAck { ok: false, .. }) => {
-                                            warn!("outbound peer handshake rejected by {url}");
-                                            handshake_rejected = true;
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
-                        if handshake_rejected {
-                            return;
-                        }
-                        let Some(remote_info) = handshake_peer else {
-                            tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
-                            backoff_secs = (backoff_secs * 2).min(20);
-                            continue;
-                        };
-                        backoff_secs = 2;
-
-                        let remote_id = remote_info.node_id.clone();
-                        let remote_name = remote_info.node_name.clone();
-                        let conn_gen = reg
-                            .next_conn_gen
-                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-
-                        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<MeshFrame>();
-                        reg.nodes.lock().unwrap().insert(
-                            remote_id.clone(),
-                            ConnectedNode {
-                                conn_gen,
-                                info: remote_info,
-                                tx: out_tx.clone(),
-                            },
-                        );
-                        // Immediately report our local Skill manifest & exposed MCP catalog to the peer
-                        let _ = out_tx.send(MeshFrame::SkillManifest {
-                            node_id: self_info.node_id.clone(),
-                            node_name: self_info.node_name.clone(),
-                            skills: assets::build_local_skill_manifest(None, &self_info.node_name),
-                        });
-                        let _ = out_tx.send(MeshFrame::McpCatalogReport {
-                            node_id: self_info.node_id.clone(),
-                            node_name: self_info.node_name.clone(),
-                            entries: reg
-                                .mcp_gateway
-                                .build_exposed_catalog(&self_info.node_id, &self_info.node_name),
-                            templates: reg.mcp_gateway.build_stateless_templates(),
-                        });
-                        notify();
-
-                        let writer = tokio::spawn(async move {
-                            while let Some(frame) = out_rx.recv().await {
-                                if let Ok(txt) = serde_json::to_string(&frame) {
-                                    if ws_write.send(WsMessage::Text(txt.into())).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                        });
-
-                        while let Some(Ok(msg)) = ws_read.next().await {
-                            if let WsMessage::Text(txt) = msg {
-                                if let Ok(frame) = serde_json::from_str::<MeshFrame>(&txt) {
-                                    match frame {
-                                        MeshFrame::Ping { ts } => {
-                                            let _ = out_tx.send(MeshFrame::Pong { ts });
-                                        }
-                                        MeshFrame::TaskEvent {
-                                            task_id,
-                                            seq,
-                                            event,
-                                            ..
-                                        } => reg.forward_task_event(&task_id, seq, event),
-                                        MeshFrame::TaskDiff {
-                                            task_id,
-                                            room_id,
-                                            agent_handle,
-                                            branch_name,
-                                            unified_diff,
-                                            patch_bundle,
-                                        } => {
-                                            reg.remote_diffs
-                                                .lock()
-                                                .unwrap()
-                                                .entry(room_id.clone())
-                                                .or_default()
-                                                .push(RemoteDiffRecord {
-                                                    task_id,
-                                                    room_id,
-                                                    node_id: remote_id.clone(),
-                                                    agent_handle,
-                                                    branch_name,
-                                                    unified_diff,
-                                                    patch_bundle,
-                                                    received_at: now_ms(),
-                                                });
-                                            notify();
-                                        }
-                                        MeshFrame::DispatchTask { .. }
-                                        | MeshFrame::CancelTask { .. } => {
-                                            dispatcher(frame, out_tx.clone());
-                                        }
-                                        other => {
-                                            reg.handle_skill_frame(
-                                                &remote_id,
-                                                &remote_name,
-                                                other,
-                                                &out_tx,
-                                                &*notify,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        writer.abort();
-                        let should_cleanup = {
-                            let mut nodes = reg.nodes.lock().unwrap();
-                            if nodes.get(&remote_id).map(|n| n.conn_gen) == Some(conn_gen) {
-                                nodes.remove(&remote_id);
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        if should_cleanup {
-                            reg.remote_skills.lock().unwrap().remove(&remote_id);
-                            reg.remote_mcp_catalogs.lock().unwrap().remove(&remote_id);
-                            notify();
-                        }
-                    }
-                    Err(e) => {
-                        warn!("outbound connect to {url} failed: {e:#}");
-                    }
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
-                backoff_secs = (backoff_secs * 2).min(20);
-            }
-        });
+        self.connect_outbound_peer_smart(
+            profile,
+            pair_code,
+            peer_token,
+            on_nodes_changed,
+            on_incoming_task,
+        );
     }
 
     /// Inbound WebSocket listener: accepts connections from peer Agora instances
@@ -1414,6 +1393,10 @@ impl MeshRegistry {
                 };
 
                 let self_info = reg.self_node_info();
+                let auth_epoch = reg
+                    .revocation_epoch
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                let src_key = format!("ws:{}", peer.ip());
 
                 let (node_id, node_name, os, arch, harnesses, toolchains, default_workdir) =
                     match serde_json::from_str::<MeshFrame>(&first_txt) {
@@ -1427,7 +1410,18 @@ impl MeshRegistry {
                             toolchains,
                             default_workdir,
                         }) => {
+                            if !reg.check_source_rate_limit(&src_key, 10) {
+                                let ack = serde_json::to_string(&MeshFrame::AuthAck {
+                                    ok: false,
+                                    message: "鉴权失败次数过多，请 1 分钟后再试".into(),
+                                    peer_info: None,
+                                })
+                                .unwrap_or_default();
+                                let _ = ws_write.send(WsMessage::Text(ack.into())).await;
+                                return;
+                            }
                             if !reg.is_valid_auth_token(&token) {
+                                reg.record_source_failure(&src_key);
                                 let ack = serde_json::to_string(&MeshFrame::AuthAck {
                                     ok: false,
                                     message: "invalid pairing token".into(),
@@ -1437,6 +1431,7 @@ impl MeshRegistry {
                                 let _ = ws_write.send(WsMessage::Text(ack.into())).await;
                                 return;
                             }
+                            reg.record_source_success(&src_key);
                             let ack = serde_json::to_string(&MeshFrame::AuthAck {
                                 ok: true,
                                 message: format!("welcome {node_name}"),
@@ -1482,7 +1477,7 @@ impl MeshRegistry {
                                 return;
                             }
                             reg.record_pair_success(peer.ip());
-                            let peer_tok = reg.issue_peer_token(&node_id);
+                            let peer_tok = reg.issue_peer_token_named(&node_id, &node_name);
                             let ack = serde_json::to_string(&MeshFrame::PairAck {
                                 ok: true,
                                 issued_token: Some(peer_tok),
@@ -1498,7 +1493,8 @@ impl MeshRegistry {
                         _ => return,
                     };
 
-                let (out_tx, mut out_rx) = mpsc::unbounded_channel::<MeshFrame>();
+                let now = now_ms();
+                let is_lan = crate::mesh_invite::is_private_or_lan_host(&peer.ip().to_string());
                 let info = RemoteNodeInfo {
                     node_id: node_id.clone(),
                     node_name: node_name.clone(),
@@ -1507,134 +1503,66 @@ impl MeshRegistry {
                     harnesses,
                     toolchains,
                     default_workdir,
-                    connected_at: now_ms(),
+                    connected_at: now,
                     online: true,
-                };
-                let conn_gen = reg
-                    .next_conn_gen
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                reg.nodes.lock().unwrap().insert(
-                    node_id.clone(),
-                    ConnectedNode {
-                        conn_gen,
-                        info,
-                        tx: out_tx.clone(),
-                    },
-                );
-                // Immediately send our local Skill manifest & exposed MCP catalog to the newly connected peer
-                let local_self = reg.self_node_info();
-                let _ = out_tx.send(MeshFrame::SkillManifest {
-                    node_id: local_self.node_id.clone(),
-                    node_name: local_self.node_name.clone(),
-                    skills: assets::build_local_skill_manifest(None, &local_self.node_name),
-                });
-                let _ = out_tx.send(MeshFrame::McpCatalogReport {
-                    node_id: local_self.node_id.clone(),
-                    node_name: local_self.node_name.clone(),
-                    entries: reg
-                        .mcp_gateway
-                        .build_exposed_catalog(&local_self.node_id, &local_self.node_name),
-                    templates: reg.mcp_gateway.build_stateless_templates(),
-                });
-                info!("peer connected: {node_name} ({node_id}) from {peer}");
-                notify();
-
-                let write_task = tokio::spawn(async move {
-                    while let Some(frame) = out_rx.recv().await {
-                        if let Ok(txt) = serde_json::to_string(&frame) {
-                            if ws_write.send(WsMessage::Text(txt.into())).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                });
-
-                while let Some(Ok(msg)) = ws_read.next().await {
-                    if let WsMessage::Text(txt) = msg {
-                        if let Ok(frame) = serde_json::from_str::<MeshFrame>(&txt) {
-                            match frame {
-                                MeshFrame::Ping { ts } => {
-                                    let _ = out_tx.send(MeshFrame::Pong { ts });
-                                }
-                                MeshFrame::TaskEvent {
-                                    task_id,
-                                    seq,
-                                    event,
-                                    ..
-                                } => reg.forward_task_event(&task_id, seq, event),
-                                MeshFrame::TaskDiff {
-                                    task_id,
-                                    room_id,
-                                    agent_handle,
-                                    branch_name,
-                                    unified_diff,
-                                    patch_bundle,
-                                } => {
-                                    let rec = RemoteDiffRecord {
-                                        task_id,
-                                        room_id: room_id.clone(),
-                                        node_id: node_id.clone(),
-                                        agent_handle,
-                                        branch_name,
-                                        unified_diff,
-                                        patch_bundle,
-                                        received_at: now_ms(),
-                                    };
-                                    reg.remote_diffs
-                                        .lock()
-                                        .unwrap()
-                                        .entry(room_id)
-                                        .or_default()
-                                        .push(rec);
-                                    notify();
-                                }
-                                MeshFrame::McpForward { req_id, payload } => {
-                                    let h = Arc::clone(&mcp_h);
-                                    let tx_reply = out_tx.clone();
-                                    tokio::spawn(async move {
-                                        let resp = h(payload).await;
-                                        let _ = tx_reply.send(MeshFrame::McpReply {
-                                            req_id,
-                                            payload: resp,
-                                        });
-                                    });
-                                }
-                                MeshFrame::DispatchTask { .. }
-                                | MeshFrame::CancelTask { .. } => {
-                                    disp(frame, out_tx.clone());
-                                }
-                                other => {
-                                    reg.handle_skill_frame(
-                                        &node_id,
-                                        &node_name,
-                                        other,
-                                        &out_tx,
-                                        &*notify,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-
-                write_task.abort();
-                let should_cleanup = {
-                    let mut nodes = reg.nodes.lock().unwrap();
-                    if nodes.get(&node_id).map(|n| n.conn_gen) == Some(conn_gen) {
-                        nodes.remove(&node_id);
-                        true
+                    link_mode: if is_lan {
+                        LinkMode::Lan
                     } else {
-                        false
-                    }
+                        LinkMode::DirectWan
+                    },
+                    rtt_ms: None,
+                    active_endpoint: format!("ws://{peer}"),
+                    relay_url: None,
+                    proxy_mode: "inbound".to_string(),
+                    iroh_endpoint_id: None,
+                    paired_at: Some(now),
+                    last_seen_at: now,
                 };
-                if should_cleanup {
-                    reg.remote_skills.lock().unwrap().remove(&node_id);
-                    reg.remote_mcp_catalogs.lock().unwrap().remove(&node_id);
-                    info!("peer disconnected: {node_name} ({node_id})");
-                    notify();
-                } else {
-                    info!("stale peer connection closed after reconnect: {node_name} ({node_id})");
+                let (tx_plain, mut rx_plain) = mpsc::unbounded_channel::<String>();
+                let (in_tx, in_rx) = mpsc::unbounded_channel::<String>();
+                let w_task = tokio::spawn(async move {
+                    while let Some(txt) = rx_plain.recv().await {
+                        if ws_write.send(WsMessage::Text(txt.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                let r_task = tokio::spawn(async move {
+                    while let Some(Ok(msg)) = ws_read.next().await {
+                        match msg {
+                            WsMessage::Text(txt) => {
+                                if in_tx.send(txt.to_string()).is_err() {
+                                    break;
+                                }
+                            }
+                            WsMessage::Close(_) => break,
+                            _ => {}
+                        }
+                    }
+                });
+                let mut transport = crate::mesh_transport::TextTransport {
+                    tx: tx_plain,
+                    rx: in_rx,
+                    link_mode: info.link_mode,
+                    active_endpoint: info.active_endpoint.clone(),
+                    relay_url: None,
+                    tasks: vec![w_task, r_task],
+                };
+                if reg
+                    .revocation_epoch
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    != auth_epoch
+                {
+                    transport.abort();
+                    return;
                 }
+                info!("peer connected: {node_name} ({node_id}) from {peer}");
+                let notify_dyn: Arc<dyn Fn() + Send + Sync> = Arc::clone(&notify) as _;
+                let disp_dyn: Arc<dyn Fn(MeshFrame, mpsc::UnboundedSender<MeshFrame>) + Send + Sync> =
+                    Arc::clone(&disp) as _;
+                reg.run_connected_session(info, transport, notify_dyn, Some(mcp_h), disp_dyn)
+                    .await;
+                info!("peer disconnected: {node_name} ({node_id})");
             });
         }
     }

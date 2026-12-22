@@ -1,12 +1,10 @@
 import { memo, useEffect, useMemo, useState } from "react";
 import {
   Check,
-  ChevronDown,
   ExternalLink,
   FolderOpen,
   GitBranch,
   GitMerge,
-  Laptop,
   PanelRightClose,
   Plug,
   RefreshCw,
@@ -20,6 +18,7 @@ import {
 import { openPath } from "@tauri-apps/plugin-opener";
 import { api } from "../api";
 import { logUiSuccess, logUiWarn } from "../logStore";
+import { MeshPanel } from "./MeshPanel";
 import type {
   Agent,
   CheckpointInfo,
@@ -28,9 +27,7 @@ import type {
   McpToolSchema,
   MergePrecheck,
   MeshInfoPayload,
-  PairingCodeInfo,
   RemoteDiffRecord,
-  RemoteNodeProfile,
   Room,
   SkillCompareResult,
   SkillDiffItem,
@@ -49,6 +46,7 @@ interface InspectorPaneProps {
   meshInfo: MeshInfoPayload | null;
   width: number;
   onRefreshRoom: () => void;
+  onRefreshMesh: () => void;
   onSyncAssets: () => void;
   onSendInlineComment: (agentHandle: string, file: string, line: number, note: string) => void;
   onUseSkill: (skillName: string) => void;
@@ -130,6 +128,7 @@ export const InspectorPane = memo(function InspectorPane({
   meshInfo,
   width,
   onRefreshRoom,
+  onRefreshMesh,
   onSyncAssets,
   onSendInlineComment,
   onUseSkill,
@@ -155,14 +154,6 @@ export const InspectorPane = memo(function InspectorPane({
   const [skillModal, setSkillModal] = useState(false);
   const [skillName, setSkillName] = useState("");
   const [skillBody, setSkillBody] = useState("");
-  const [copiedHint, setCopiedHint] = useState<string | null>(null);
-  const [pairing, setPairing] = useState<PairingCodeInfo | null>(null);
-  const [nodeProfiles, setNodeProfiles] = useState<RemoteNodeProfile[]>([]);
-  const [nodeEditorOpen, setNodeEditorOpen] = useState(false);
-  const [profName, setProfName] = useState("");
-  const [profEndpoints, setProfEndpoints] = useState("");
-  const [profProxy, setProfProxy] = useState("direct");
-  const [connectPairCode, setConnectPairCode] = useState("");
   const [remoteDiffs, setRemoteDiffs] = useState<RemoteDiffRecord[]>([]);
   const [checkpoints, setCheckpoints] = useState<CheckpointInfo[]>([]);
   const [showCheckpoints, setShowCheckpoints] = useState(false);
@@ -200,7 +191,6 @@ export const InspectorPane = memo(function InspectorPane({
     setAgentFilter("all");
     setMcpHint(null);
     setSkillSyncHint(null);
-    setCopiedHint(null);
     setSkillModal(false);
     setSkillName("");
     setSkillBody("");
@@ -215,12 +205,21 @@ export const InspectorPane = memo(function InspectorPane({
     }
   }, [room?.repo_path]);
 
+  const onlineNodeIdsKey = useMemo(
+    () =>
+      (meshInfo?.nodes ?? [])
+        .map((n) => n.node_id)
+        .sort()
+        .join(","),
+    [meshInfo?.nodes],
+  );
+
   useEffect(() => {
     // Only scan disk for MCP/Skill/Node assets when the user is actually viewing Tab 2
+    // and only when the connected node set actually changes (not on every 10s Ping RTT update).
     if (tab !== "assets") return;
     let cancelled = false;
-    api.listRemoteNodeProfiles().then((v) => !cancelled && setNodeProfiles(v)).catch(() => {});
-    if ((meshInfo?.nodes.length ?? 0) > 0) {
+    if (onlineNodeIdsKey.length > 0) {
       api
         .listCrossMachineSkillDiffs(room?.id ?? null)
         .then((v) => !cancelled && setSkillDiffs(v))
@@ -232,7 +231,7 @@ export const InspectorPane = memo(function InspectorPane({
     return () => {
       cancelled = true;
     };
-  }, [tab, meshInfo, room?.id, skills, mcpServers]);
+  }, [tab, onlineNodeIdsKey, room?.id, skills, mcpServers]);
 
   const roomId = room?.id ?? null;
 
@@ -249,7 +248,7 @@ export const InspectorPane = memo(function InspectorPane({
     return () => {
       cancelled = true;
     };
-  }, [roomId, meshInfo]);
+  }, [roomId, onlineNodeIdsKey]);
 
   const activeWorktrees = useMemo(
     () => worktrees.filter((w) => w.status !== "cleaned"),
@@ -398,7 +397,6 @@ export const InspectorPane = memo(function InspectorPane({
   }, [dedupedSkills, agentFilter, assetQuery]);
 
   const onlinePeerCount = meshInfo?.nodes.length ?? 0;
-  const showCrossMachineFull = onlinePeerCount > 0 || meshExpanded;
 
   function humanScopeLabel(scope: string): { text: string; shared: boolean } {
     if (scope === "shared") return { text: "全员共享", shared: true };
@@ -1208,7 +1206,7 @@ export const InspectorPane = memo(function InspectorPane({
                         >
                           探测
                         </button>
-                        {onlinePeerCount > 0 && (
+                        {(onlinePeerCount > 0 || m.exposed) && (
                           <button
                             onClick={async () => {
                               try {
@@ -1566,217 +1564,15 @@ export const InspectorPane = memo(function InspectorPane({
             </div>
           </div>
 
-          {/* Section 3: Cross-Machine Collaboration (Compact single-row entry when solo, full panel when expanded or connected) */}
-          {!showCrossMachineFull ? (
-            <button
-              onClick={() => setMeshExpanded(true)}
-              className="w-full px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--card)] hover:border-[var(--fg)]/25 flex items-center justify-between text-[11px] text-[var(--muted)]"
-            >
-              <span className="inline-flex items-center gap-1.5 truncate">
-                <Laptop className="w-3.5 h-3.5 text-[var(--primary)] shrink-0" />
-                <span className="text-[var(--fg)] font-medium">跨机协作</span>
-                <span>· 单机 ({meshInfo?.self_node.node_name ?? "本机"})</span>
-              </span>
-              <span className="inline-flex items-center gap-0.5 text-[var(--primary)] shrink-0 font-medium">
-                配对 / 节点 <ChevronDown className="w-3 h-3" />
-              </span>
-            </button>
-          ) : (
-            <div className="p-3 rounded-xl border border-[var(--border)] bg-[var(--card)] space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="font-semibold inline-flex items-center gap-1.5">
-                  <Laptop className="w-3.5 h-3.5 text-[var(--primary)]" />
-                  跨机节点 ({onlinePeerCount} 在线)
-                </span>
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={() => setNodeEditorOpen((v) => !v)}
-                    className="text-[var(--primary)] hover:underline"
-                  >
-                    + 节点代理
-                  </button>
-                  {onlinePeerCount === 0 && (
-                    <button
-                      onClick={() => setMeshExpanded(false)}
-                      className="text-[var(--muted)] hover:text-[var(--fg)]"
-                    >
-                      收起
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {nodeEditorOpen && (
-                <div className="p-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] space-y-1.5">
-                  <input
-                    value={profName}
-                    onChange={(e) => setProfName(e.target.value)}
-                    placeholder="节点名 (如 company-pc / macbook)"
-                    className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] text-xs focus:outline-none"
-                  />
-                  <input
-                    value={profEndpoints}
-                    onChange={(e) => setProfEndpoints(e.target.value)}
-                    placeholder="多链路地址 (逗号分隔: ws://局域网,ws://Tailscale,wss://中转)"
-                    className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] font-mono text-xs focus:outline-none"
-                  />
-                  <input
-                    value={profProxy}
-                    onChange={(e) => setProfProxy(e.target.value)}
-                    placeholder="单节点代理 (direct / system / http://127.0.0.1:7890 / socks5://127.0.0.1:1080)"
-                    className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] font-mono text-xs focus:outline-none"
-                  />
-                  <button
-                    onClick={async () => {
-                      if (!profName.trim()) return;
-                      const id = profName.trim().toLowerCase().replace(/\s+/g, "-");
-                      await api.upsertRemoteNodeProfile({
-                        node_id: id,
-                        node_name: profName.trim(),
-                        endpoints: profEndpoints
-                          .split(",")
-                          .map((s) => s.trim())
-                          .filter(Boolean),
-                        proxy_url: profProxy.trim() || null,
-                        transport_mode: "auto",
-                        enabled: true,
-                        updated_at: Date.now(),
-                      });
-                      setNodeProfiles(await api.listRemoteNodeProfiles());
-                      setNodeEditorOpen(false);
-                      setProfName("");
-                      setProfEndpoints("");
-                      setProfProxy("direct");
-                    }}
-                    className="w-full py-1 rounded bg-[var(--primary)] text-white font-medium"
-                  >
-                    保存节点配置
-                  </button>
-                </div>
-              )}
-
-              {nodeProfiles.map((p) => (
-                <div
-                  key={p.node_id}
-                  className="p-2 rounded-lg bg-[var(--bg)] border border-[var(--border)] space-y-1"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="font-medium text-[var(--fg)]">{p.node_name}</span>
-                    <span className="font-mono text-[var(--muted)]">
-                      代理: {p.proxy_url || "system"}
-                    </span>
-                  </div>
-                  <div className="flex gap-1">
-                    <button
-                      onClick={async () => {
-                        try {
-                          await api.connectPeer(
-                            p.node_id,
-                            connectPairCode.trim() || null,
-                            null,
-                          );
-                          setCopiedHint(`正在通过 ${p.proxy_url || "system"} 代理连接 ${p.node_name}...`);
-                          setTimeout(() => setCopiedHint(null), 3000);
-                        } catch (e) {
-                          setCopiedHint(String(e));
-                        }
-                      }}
-                      className="flex-1 py-1 rounded bg-[var(--primary)] text-white font-medium"
-                    >
-                      直接连接
-                    </button>
-                    <button
-                      onClick={async () => {
-                        try {
-                          const validExisting =
-                            pairing && pairing.expires_at > Date.now() + 5_000 ? pairing : null;
-                          const codeInfo = validExisting ?? (await api.createPairingCode());
-                          setPairing(codeInfo);
-                          const quoteArg = (val: string) =>
-                            `"${val.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\$/g, "\\$").replace(/`/g, "\\`")}"`;
-                          const eps = quoteArg(p.endpoints.join(","));
-                          const px = p.proxy_url ? ` --proxy ${quoteArg(p.proxy_url)}` : "";
-                          const cmd = `agora-node --endpoints ${eps}${px} --pair-code ${codeInfo.code} --name ${quoteArg(p.node_name)}`;
-                          await navigator.clipboard.writeText(cmd);
-                          setCopiedHint(`已复制 ${p.node_name} 无头命令`);
-                          setTimeout(() => setCopiedHint(null), 2500);
-                        } catch (e) {
-                          setCopiedHint(`复制失败: ${String(e)}`);
-                        }
-                      }}
-                      className="px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)]"
-                    >
-                      复制命令
-                    </button>
-                    <button
-                      onClick={async () => {
-                        await api.deleteRemoteNodeProfile(p.node_id);
-                        setNodeProfiles(await api.listRemoteNodeProfiles());
-                      }}
-                      className="px-2 py-1 rounded border border-[var(--border)] text-[#ef4444]"
-                    >
-                      删
-                    </button>
-                  </div>
-                </div>
-              ))}
-
-              {nodeProfiles.length > 0 && (
-                <input
-                  value={connectPairCode}
-                  onChange={(e) => setConnectPairCode(e.target.value)}
-                  placeholder="输入对方 6 位配对码后点「直接连接」（已配对可留空）"
-                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg)] font-mono text-xs focus:outline-none"
-                />
-              )}
-
-              {meshInfo?.self_node && (
-                <div className="p-2 rounded-lg bg-[var(--bg)] border border-[var(--border)] space-y-0.5 text-[var(--muted)]">
-                  <div className="flex justify-between">
-                    <span className="text-[var(--fg)] font-medium">本机: {meshInfo.self_node.node_name}</span>
-                    <span>{meshInfo.self_node.os}/{meshInfo.self_node.arch}</span>
-                  </div>
-                  <div className="truncate">
-                    工具链: {meshInfo.self_node.toolchains.join(" · ") || "无"}
-                  </div>
-                </div>
-              )}
-
-              {(meshInfo?.nodes ?? []).map((n) => (
-                <div
-                  key={n.node_id}
-                  className="p-2 rounded-lg bg-[var(--bg)] border border-[#22c55e]/35 space-y-0.5"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="font-medium text-[var(--fg)]">{n.node_name}</span>
-                    <span className="text-[#22c55e]">{n.os}/{n.arch}</span>
-                  </div>
-                  <div className="text-[var(--muted)] truncate">
-                    工具链: {(n.toolchains ?? []).join(" · ") || "未知"}
-                  </div>
-                  <div className="text-[var(--muted)] truncate">
-                    Harness: {n.harnesses.join(", ") || "无"}
-                  </div>
-                </div>
-              ))}
-
-              <div className="flex gap-1.5">
-                <button
-                  onClick={async () => {
-                    const info = await api.createPairingCode();
-                    setPairing(info);
-                  }}
-                  className="flex-1 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 font-medium"
-                >
-                  {pairing && pairing.expires_at > Date.now()
-                    ? `配对码: ${pairing.code}`
-                    : pairing
-                      ? "配对码已过期，点击重新生成"
-                      : "生成 6 位配对码"}
-                </button>
-              </div>
-              {copiedHint && <div className="text-[#22c55e]">{copiedHint}</div>}
-
+          {/* Section 3: Cross-Machine Collaboration (R-14 A+B v2 minimalist MeshPanel) */}
+          <MeshPanel
+            room={room}
+            meshInfo={meshInfo}
+            expanded={meshExpanded}
+            onExpandedChange={setMeshExpanded}
+            onRefreshMesh={onRefreshMesh}
+            skillDiffSection={
+              <>
               {/* Cross-machine Skill Diff & Sync */}
               <div className="pt-2 border-t border-[var(--border)] space-y-1.5">
                 <div className="flex items-center justify-between">
@@ -1811,16 +1607,16 @@ export const InspectorPane = memo(function InspectorPane({
                             {d.name}
                           </span>
                           <span
-                            className={`px-1.5 py-0.5 rounded text-[10px] shrink-0 ${
+                            className={`px-1.5 py-0.5 rounded text-[10px] border shrink-0 text-[var(--fg)] ${
                               d.status === "conflict"
-                                ? "bg-[#f59e0b]/15 text-[#f59e0b]"
+                                ? "border-[#f59e0b]/45 bg-[#f59e0b]/15"
                                 : d.status === "remote_only"
-                                  ? "bg-[var(--primary)]/15 text-[var(--primary)]"
+                                  ? "border-[var(--primary)]/45 bg-[var(--primary)]/15"
                                   : d.status === "local_only"
-                                    ? "bg-[#3b82f6]/15 text-[#60a5fa]"
+                                    ? "border-[#3b82f6]/45 bg-[#3b82f6]/15"
                                     : d.status === "node_exclusive"
-                                      ? "bg-[var(--card)] text-[var(--muted)]"
-                                      : "bg-[#22c55e]/15 text-[#22c55e]"
+                                      ? "border-[var(--border)] bg-[var(--card)] text-[var(--muted)]"
+                                      : "border-[#22c55e]/45 bg-[#22c55e]/15"
                             }`}
                           >
                             {d.status === "conflict"
@@ -1837,23 +1633,31 @@ export const InspectorPane = memo(function InspectorPane({
                         <div className="flex items-center gap-1.5 flex-wrap">
                           {d.status === "remote_only" && (
                             <button
+                              disabled={Boolean(room?.local_only)}
+                              title={room?.local_only ? "当前房间已开启「仅限本机」，禁止跨机拉取 Skill" : undefined}
                               onClick={async () => {
-                                await api.pullRemoteSkill(
-                                  d.remote_node_id,
-                                  d.name,
-                                  null,
-                                  room?.id ?? null,
-                                );
-                                setSkillSyncHint(`已从 ${d.remote_node_name} 拉取并挂载 ${d.name}`);
-                                onSyncAssets();
+                                try {
+                                  await api.pullRemoteSkill(
+                                    d.remote_node_id,
+                                    d.name,
+                                    null,
+                                    room?.id ?? null,
+                                  );
+                                  setSkillSyncHint(`已从 ${d.remote_node_name} 拉取并挂载 ${d.name}`);
+                                  onSyncAssets();
+                                } catch (e) {
+                                  setSkillSyncHint(String(e));
+                                }
                               }}
-                              className="px-2 py-0.5 rounded bg-[var(--primary)] text-white text-[11px]"
+                              className="px-2 py-0.5 rounded bg-[var(--primary)] text-white text-[11px] disabled:opacity-45 disabled:cursor-not-allowed"
                             >
                               拉取到本机
                             </button>
                           )}
                           {d.status === "local_only" && (
                             <button
+                              disabled={Boolean(room?.local_only)}
+                              title={room?.local_only ? "当前房间已开启「仅限本机」，禁止跨机推送 Skill" : undefined}
                               onClick={async () => {
                                 try {
                                   const msg = await api.pushLocalSkill(
@@ -1871,23 +1675,29 @@ export const InspectorPane = memo(function InspectorPane({
                                   setSkillSyncHint(String(e));
                                 }
                               }}
-                              className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] text-[11px]"
+                              className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] text-[11px] disabled:opacity-45 disabled:cursor-not-allowed"
                             >
                             推送至 {d.remote_node_name}
                           </button>
                         )}
                         {d.status === "conflict" && (
                           <button
+                            disabled={Boolean(room?.local_only)}
+                            title={room?.local_only ? "当前房间已开启「仅限本机」，禁止跨机对比 Skill" : undefined}
                             onClick={async () => {
-                              const cmp = await api.compareRemoteSkill(
-                                d.remote_node_id,
-                                d.name,
-                                room?.id ?? null,
-                              );
-                              setSkillCompare(cmp);
-                              setMergedSkillDraft(cmp.remote_content);
+                              try {
+                                const cmp = await api.compareRemoteSkill(
+                                  d.remote_node_id,
+                                  d.name,
+                                  room?.id ?? null,
+                                );
+                                setSkillCompare(cmp);
+                                setMergedSkillDraft(cmp.remote_content);
+                              } catch (e) {
+                                setSkillSyncHint(String(e));
+                              }
                             }}
-                            className="px-2 py-0.5 rounded bg-[#f59e0b]/20 text-[#f59e0b] hover:bg-[#f59e0b]/30 text-[11px]"
+                            className="px-2 py-0.5 rounded border border-[#f59e0b]/45 bg-[#f59e0b]/15 text-[var(--fg)] hover:bg-[#f59e0b]/25 text-[11px] disabled:opacity-45 disabled:cursor-not-allowed"
                           >
                             对比 Diff & 合并
                           </button>
@@ -1900,13 +1710,13 @@ export const InspectorPane = memo(function InspectorPane({
 
               {skillCompare && (
                 <div className="p-2 rounded-lg border border-[#f59e0b]/50 bg-[var(--bg)] space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="font-mono font-medium text-[#f59e0b]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono font-medium text-[var(--fg)] min-w-0 truncate">
                       {skillCompare.name} · 本机 vs {skillCompare.remote_node_name}
                     </span>
                     <button
                       onClick={() => setSkillCompare(null)}
-                      className="text-[var(--muted)] hover:text-[var(--fg)]"
+                      className="text-[var(--muted)] hover:text-[var(--fg)] shrink-0"
                     >
                       关闭
                     </button>
@@ -1922,22 +1732,28 @@ export const InspectorPane = memo(function InspectorPane({
                   />
                   <div className="flex items-center gap-1.5 flex-wrap">
                     <button
+                      disabled={Boolean(room?.local_only)}
                       onClick={async () => {
-                        await api.pullRemoteSkill(
-                          skillCompare.remote_node_id,
-                          skillCompare.name,
-                          mergedSkillDraft,
-                          room?.id ?? null,
-                        );
-                        setSkillSyncHint(`已保存合并后的 ${skillCompare.name} 至本机共享库`);
-                        setSkillCompare(null);
-                        onSyncAssets();
+                        try {
+                          await api.pullRemoteSkill(
+                            skillCompare.remote_node_id,
+                            skillCompare.name,
+                            mergedSkillDraft,
+                            room?.id ?? null,
+                          );
+                          setSkillSyncHint(`已保存合并后的 ${skillCompare.name} 至本机共享库`);
+                          setSkillCompare(null);
+                          onSyncAssets();
+                        } catch (e) {
+                          setSkillSyncHint(String(e));
+                        }
                       }}
-                      className="px-2 py-1 rounded bg-[var(--primary)] text-white text-[11px]"
+                      className="px-2 py-1 rounded bg-[var(--primary)] text-white text-[11px] disabled:opacity-45"
                     >
                       保存合并版
                     </button>
                     <button
+                      disabled={Boolean(room?.local_only)}
                       onClick={async () => {
                         try {
                           const msg = await api.pushLocalSkill(
@@ -1956,7 +1772,7 @@ export const InspectorPane = memo(function InspectorPane({
                           setSkillSyncHint(String(e));
                         }
                       }}
-                      className="px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] text-[11px]"
+                      className="px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] text-[11px] disabled:opacity-45"
                     >
                       以本机覆盖远端
                     </button>
@@ -1964,8 +1780,9 @@ export const InspectorPane = memo(function InspectorPane({
                 </div>
               )}
             </div>
-          </div>
-          )}
+              </>
+            }
+          />
         </div>
       )}
     </aside>

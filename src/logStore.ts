@@ -131,7 +131,7 @@ function redactAuthSchemes(input: string): string {
 
 function redactCliFlags(input: string): string {
   return input.replace(
-    /(--token|--api-key|--pair-code|--peer-token)(\s+|=)("([^"]*)"|'([^']*)'|[^\s"',)\]]+)/gi,
+    /(--token|--api-key|--pair-code|--peer-token|--invite|--auth-key)(\s+|=)("([^"]*)"|'([^']*)'|[^\s"',)\]]+)/gi,
     (_m, flag: string, sep: string, _val: string, dq?: string, sq?: string) => {
       if (dq !== undefined) return `${flag}${sep}"***"`;
       if (sq !== undefined) return `${flag}${sep}'***'`;
@@ -148,6 +148,10 @@ const SENSITIVE_KEYS = new Set([
   "refresh_token",
   "pair_code",
   "pairing_code",
+  "relay_auth_key",
+  "auth_key",
+  "relay_psk",
+  "relay_secret",
   "api_key",
   "apikey",
   "openai_api_key",
@@ -253,9 +257,17 @@ function redactKvSecrets(input: string): string {
   return out;
 }
 
+function redactUrlQueryAndInvites(input: string): string {
+  return input
+    .replace(/agora:\/\/v1\/[A-Za-z0-9\-_]{4,}/g, "agora://v1/***")
+    .replace(/([?&](?:key|token|pair_code|psk|secret|auth_key)=)[^&#\s"')\]\n]+/gi, "$1***");
+}
+
 export function sanitizeSecrets(input: string): string {
   if (!input) return "";
-  return redactKvSecrets(redactCliFlags(redactAuthSchemes(redactPrefixedTokens(input))));
+  return redactKvSecrets(
+    redactCliFlags(redactAuthSchemes(redactPrefixedTokens(redactUrlQueryAndInvites(input)))),
+  );
 }
 
 function appendEntry(entry: LogEntry, countUnread: boolean) {

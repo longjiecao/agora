@@ -13,9 +13,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
-    adapter, new_id, now_ms, Agent, AgentStatus, ChainStatus, CollabMode, DispatchPlan, Message,
-    MsgType, RemoteNodeProfile, Room, RoomStatus, TurnChain, UsageEntry, UsageSummary,
-    VerifyStatus, WorktreeRecord, WorktreeStatus, WriteMode,
+    adapter, new_id, now_ms, Agent, AgentStatus, AuthorizedPeerInfo, ChainStatus, CollabMode,
+    DispatchPlan, MeshSettings, Message, MsgType, RemoteNodeProfile, Room, RoomStatus, TurnChain,
+    UsageEntry, UsageSummary, VerifyStatus, WorktreeRecord, WorktreeStatus, WriteMode,
 };
 
 /// A thread-safe SQLite database handle.
@@ -479,6 +479,92 @@ impl Db {
             "rooms",
             "run_budget_secs",
             "ALTER TABLE rooms ADD COLUMN run_budget_secs INTEGER NOT NULL DEFAULT 1800",
+        )?;
+
+        // R-14 A+B: remote_nodes extensions + mesh_settings + hashed mesh_peer_tokens
+        Self::ensure_column(
+            &conn,
+            "remote_nodes",
+            "relay_url",
+            "ALTER TABLE remote_nodes ADD COLUMN relay_url TEXT",
+        )?;
+        Self::ensure_column(
+            &conn,
+            "remote_nodes",
+            "relay_channel",
+            "ALTER TABLE remote_nodes ADD COLUMN relay_channel TEXT",
+        )?;
+        Self::ensure_column(
+            &conn,
+            "remote_nodes",
+            "iroh_endpoint_id",
+            "ALTER TABLE remote_nodes ADD COLUMN iroh_endpoint_id TEXT",
+        )?;
+        Self::ensure_column(
+            &conn,
+            "remote_nodes",
+            "iroh_relay_url",
+            "ALTER TABLE remote_nodes ADD COLUMN iroh_relay_url TEXT",
+        )?;
+        Self::ensure_column(
+            &conn,
+            "remote_nodes",
+            "auto_connect",
+            "ALTER TABLE remote_nodes ADD COLUMN auto_connect INTEGER NOT NULL DEFAULT 1",
+        )?;
+        Self::ensure_column(
+            &conn,
+            "remote_nodes",
+            "last_connected_at",
+            "ALTER TABLE remote_nodes ADD COLUMN last_connected_at INTEGER",
+        )?;
+        Self::ensure_column(
+            &conn,
+            "remote_nodes",
+            "last_error",
+            "ALTER TABLE remote_nodes ADD COLUMN last_error TEXT",
+        )?;
+        Self::ensure_column(
+            &conn,
+            "remote_nodes",
+            "relay_secret",
+            "ALTER TABLE remote_nodes ADD COLUMN relay_secret TEXT",
+        )?;
+        Self::ensure_column(
+            &conn,
+            "remote_nodes",
+            "iroh_addrs_json",
+            "ALTER TABLE remote_nodes ADD COLUMN iroh_addrs_json TEXT NOT NULL DEFAULT '[]'",
+        )?;
+
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS mesh_settings (
+                id               INTEGER PRIMARY KEY CHECK (id = 1),
+                routing_policy   TEXT NOT NULL DEFAULT 'auto',
+                relay_mode       TEXT NOT NULL DEFAULT 'default',
+                custom_relay_url TEXT,
+                relay_auth_key   TEXT,
+                iroh_enabled     INTEGER NOT NULL DEFAULT 1,
+                updated_at       INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS mesh_peer_tokens (
+                token_id     TEXT PRIMARY KEY,
+                peer_node_id TEXT NOT NULL,
+                peer_name    TEXT NOT NULL,
+                token_hash   TEXT NOT NULL UNIQUE,
+                issued_at    INTEGER NOT NULL,
+                last_used_at INTEGER,
+                revoked_at   INTEGER
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_mesh_peer_tokens_node ON mesh_peer_tokens(peer_node_id);",
+        )?;
+        Self::ensure_column(
+            &conn,
+            "mesh_settings",
+            "relay_proxy_url",
+            "ALTER TABLE mesh_settings ADD COLUMN relay_proxy_url TEXT",
         )?;
         Ok(())
     }
@@ -1545,16 +1631,28 @@ impl Db {
     pub fn upsert_remote_node_profile(&self, p: &RemoteNodeProfile) -> Result<()> {
         let conn = self.conn()?;
         conn.execute(
-            "INSERT INTO remote_nodes (node_id, node_name, endpoints_json, proxy_url,
-                                       transport_mode, enabled, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO remote_nodes (
+                 node_id, node_name, endpoints_json, proxy_url, transport_mode, enabled, updated_at,
+                 relay_url, relay_channel, relay_secret, iroh_endpoint_id, iroh_relay_url,
+                 iroh_addrs_json, auto_connect, last_connected_at, last_error
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT(node_id) DO UPDATE SET
                  node_name = excluded.node_name,
                  endpoints_json = excluded.endpoints_json,
                  proxy_url = excluded.proxy_url,
                  transport_mode = excluded.transport_mode,
                  enabled = excluded.enabled,
-                 updated_at = excluded.updated_at",
+                 updated_at = excluded.updated_at,
+                 relay_url = excluded.relay_url,
+                 relay_channel = excluded.relay_channel,
+                 relay_secret = COALESCE(excluded.relay_secret, remote_nodes.relay_secret),
+                 iroh_endpoint_id = excluded.iroh_endpoint_id,
+                 iroh_relay_url = excluded.iroh_relay_url,
+                 iroh_addrs_json = excluded.iroh_addrs_json,
+                 auto_connect = excluded.auto_connect,
+                 last_connected_at = COALESCE(excluded.last_connected_at, remote_nodes.last_connected_at),
+                 last_error = excluded.last_error",
             params![
                 p.node_id,
                 p.node_name,
@@ -1563,6 +1661,15 @@ impl Db {
                 p.transport_mode,
                 p.enabled,
                 p.updated_at,
+                p.relay_url.as_deref(),
+                p.relay_channel.as_deref(),
+                p.relay_secret.as_deref(),
+                p.iroh_endpoint_id.as_deref(),
+                p.iroh_relay_url.as_deref(),
+                to_json(&p.iroh_addrs)?,
+                p.auto_connect,
+                p.last_connected_at,
+                p.last_error.as_deref(),
             ],
         )?;
         Ok(())
@@ -1572,12 +1679,14 @@ impl Db {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
             "SELECT node_id, node_name, endpoints_json, proxy_url, transport_mode, enabled,
-                    updated_at
+                    updated_at, relay_url, relay_channel, relay_secret, iroh_endpoint_id,
+                    iroh_relay_url, iroh_addrs_json, auto_connect, last_connected_at, last_error
              FROM remote_nodes ORDER BY node_id ASC",
         )?;
         let rows = stmt
             .query_map([], |row| {
                 let endpoints: String = row.get(2)?;
+                let iroh_addrs: String = row.get(12)?;
                 Ok(RemoteNodeProfile {
                     node_id: row.get(0)?,
                     node_name: row.get(1)?,
@@ -1586,10 +1695,28 @@ impl Db {
                     transport_mode: row.get(4)?,
                     enabled: row.get(5)?,
                     updated_at: row.get(6)?,
+                    relay_url: row.get(7)?,
+                    relay_channel: row.get(8)?,
+                    relay_secret: row.get(9)?,
+                    iroh_endpoint_id: row.get(10)?,
+                    iroh_relay_url: row.get(11)?,
+                    iroh_addrs: json_or_default(&iroh_addrs),
+                    auto_connect: row.get(13)?,
+                    last_connected_at: row.get(14)?,
+                    last_error: row.get(15)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    pub fn set_remote_node_auto_connect(&self, node_id: &str, auto_connect: bool) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE remote_nodes SET auto_connect = ?2 WHERE node_id = ?1",
+            params![node_id, auto_connect],
+        )?;
+        Ok(())
     }
 
     pub fn delete_remote_node_profile(&self, node_id: &str) -> Result<()> {
@@ -1599,6 +1726,179 @@ impl Db {
             params![node_id],
         )?;
         Ok(())
+    }
+
+    pub fn update_remote_node_status(
+        &self,
+        node_id: &str,
+        last_connected_at: Option<i64>,
+        last_error: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE remote_nodes
+             SET last_connected_at = COALESCE(?2, last_connected_at),
+                 last_error = ?3
+             WHERE node_id = ?1",
+            params![node_id, last_connected_at, last_error],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_mesh_settings(&self) -> Result<MeshSettings> {
+        let conn = self.conn()?;
+        let row = conn
+            .query_row(
+                "SELECT routing_policy, relay_mode, custom_relay_url, relay_auth_key,
+                        relay_proxy_url, iroh_enabled
+                 FROM mesh_settings WHERE id = 1",
+                [],
+                |row| {
+                    let key: Option<String> = row.get(3)?;
+                    let has_key = key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+                    Ok(MeshSettings {
+                        routing_policy: row.get(0)?,
+                        relay_mode: row.get(1)?,
+                        custom_relay_url: row.get(2)?,
+                        relay_auth_key: key,
+                        has_relay_auth_key: has_key,
+                        clear_relay_auth_key: false,
+                        relay_proxy_url: row.get(4)?,
+                        iroh_enabled: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row.unwrap_or_default())
+    }
+
+    pub fn save_mesh_settings(&self, s: &MeshSettings) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO mesh_settings (
+                 id, routing_policy, relay_mode, custom_relay_url, relay_auth_key,
+                 relay_proxy_url, iroh_enabled, updated_at
+             )
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                 routing_policy = excluded.routing_policy,
+                 relay_mode = excluded.relay_mode,
+                 custom_relay_url = excluded.custom_relay_url,
+                 relay_auth_key = excluded.relay_auth_key,
+                 relay_proxy_url = excluded.relay_proxy_url,
+                 iroh_enabled = excluded.iroh_enabled,
+                 updated_at = excluded.updated_at",
+            params![
+                s.routing_policy,
+                s.relay_mode,
+                s.custom_relay_url.as_deref(),
+                s.relay_auth_key.as_deref(),
+                s.relay_proxy_url.as_deref(),
+                s.iroh_enabled,
+                now_ms(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_peer_token_hash(
+        &self,
+        token_id: &str,
+        peer_node_id: &str,
+        peer_name: &str,
+        token_hash: &str,
+    ) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO mesh_peer_tokens (token_id, peer_node_id, peer_name, token_hash, issued_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![token_id, peer_node_id, peer_name, token_hash, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn verify_and_touch_peer_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<AuthorizedPeerInfo>> {
+        let conn = self.conn()?;
+        let found = conn
+            .query_row(
+                "SELECT token_id, peer_node_id, peer_name, issued_at, last_used_at, revoked_at
+                 FROM mesh_peer_tokens
+                 WHERE token_hash = ?1 AND revoked_at IS NULL",
+                params![token_hash],
+                |row| {
+                    Ok(AuthorizedPeerInfo {
+                        token_id: row.get(0)?,
+                        peer_node_id: row.get(1)?,
+                        peer_name: row.get(2)?,
+                        issued_at: row.get(3)?,
+                        last_used_at: row.get(4)?,
+                        revoked_at: row.get(5)?,
+                        online: false,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(ref info) = found {
+            let now = now_ms();
+            let _ = conn.execute(
+                "UPDATE mesh_peer_tokens SET last_used_at = ?2 WHERE token_id = ?1",
+                params![info.token_id, now],
+            );
+        }
+        Ok(found)
+    }
+
+    pub fn list_authorized_peers(&self) -> Result<Vec<AuthorizedPeerInfo>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT token_id, peer_node_id, peer_name, issued_at, last_used_at, revoked_at
+             FROM mesh_peer_tokens
+             ORDER BY issued_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(AuthorizedPeerInfo {
+                    token_id: row.get(0)?,
+                    peer_node_id: row.get(1)?,
+                    peer_name: row.get(2)?,
+                    issued_at: row.get(3)?,
+                    last_used_at: row.get(4)?,
+                    revoked_at: row.get(5)?,
+                    online: false,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn revoke_peer_token_by_node(&self, peer_node_id: &str) -> Result<usize> {
+        let conn = self.conn()?;
+        Ok(conn.execute(
+            "UPDATE mesh_peer_tokens SET revoked_at = ?2
+             WHERE peer_node_id = ?1 AND revoked_at IS NULL",
+            params![peer_node_id, now_ms()],
+        )?)
+    }
+
+    pub fn revoke_peer_token_by_id(&self, token_id: &str) -> Result<Option<String>> {
+        let conn = self.conn()?;
+        let node_id: Option<String> = conn
+            .query_row(
+                "SELECT peer_node_id FROM mesh_peer_tokens WHERE token_id = ?1",
+                params![token_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if node_id.is_some() {
+            conn.execute(
+                "UPDATE mesh_peer_tokens SET revoked_at = ?2 WHERE token_id = ?1",
+                params![token_id, now_ms()],
+            )?;
+        }
+        Ok(node_id)
     }
 }
 
@@ -1961,6 +2261,15 @@ mod tests {
             transport_mode: "auto".to_string(),
             enabled: true,
             updated_at: now_ms(),
+            relay_url: Some("https://relay.example.com".to_string()),
+            relay_channel: Some("abcdef1234567890".to_string()),
+            relay_secret: None,
+            iroh_endpoint_id: None,
+            iroh_relay_url: None,
+            iroh_addrs: Vec::new(),
+            auto_connect: true,
+            last_connected_at: None,
+            last_error: None,
         };
         db.upsert_remote_node_profile(&p).unwrap();
 

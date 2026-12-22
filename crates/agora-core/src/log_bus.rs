@@ -140,10 +140,67 @@ pub fn redact_sensitive(input: &str) -> String {
     if input.is_empty() {
         return String::new();
     }
-    let s1 = redact_prefixed_tokens(input);
+    let s0 = redact_url_query_and_invites(input);
+    let s1 = redact_prefixed_tokens(&s0);
     let s2 = redact_auth_schemes(&s1);
     let s3 = redact_cli_flags(&s2);
     redact_kv_secrets(&s3)
+}
+
+fn redact_url_query_and_invites(input: &str) -> String {
+    let mut s = input.to_string();
+    // Redact inline `agora://v1/<base64url>` invite payloads (contain pair codes & E2EE secrets)
+    let mut cursor = 0;
+    while let Some(rel) = s[cursor..].find("agora://v1/") {
+        let start = cursor + rel + "agora://v1/".len();
+        let rest = &s[start..];
+        let len = rest
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+            .count();
+        if len >= 4 {
+            s.replace_range(start..start + len, "***");
+            cursor = start + 3;
+        } else {
+            cursor = start + len;
+        }
+    }
+    // Redact sensitive URL query params (?key=..., &token=..., &psk=..., etc.)
+    const QKEYS: &[&str] = &["key=", "token=", "pair_code=", "psk=", "secret=", "auth_key="];
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'?' || bytes[i] == b'&' {
+            let mut matched = false;
+            for &qk in QKEYS {
+                if bytes.len() - (i + 1) >= qk.len()
+                    && bytes[i + 1..i + 1 + qk.len()].eq_ignore_ascii_case(qk.as_bytes())
+                {
+                    let val_start = i + 1 + qk.len();
+                    let mut end = val_start;
+                    while end < bytes.len()
+                        && !bytes[end].is_ascii_whitespace()
+                        && !matches!(bytes[end], b'&' | b'#' | b'"' | b'\'' | b')' | b']' | b',')
+                    {
+                        end += 1;
+                    }
+                    out.push_str(&s[i..val_start]);
+                    out.push_str("***");
+                    i = end;
+                    matched = true;
+                    break;
+                }
+            }
+            if matched {
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn redact_prefixed_tokens(input: &str) -> String {
@@ -235,7 +292,14 @@ fn redact_auth_schemes(input: &str) -> String {
 }
 
 fn redact_cli_flags(input: &str) -> String {
-    const FLAGS: &[&str] = &["--pair-code", "--token", "--api-key", "--peer-token"];
+    const FLAGS: &[&str] = &[
+        "--pair-code",
+        "--token",
+        "--api-key",
+        "--peer-token",
+        "--invite",
+        "--auth-key",
+    ];
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
@@ -309,6 +373,10 @@ fn is_sensitive_key(key_raw_lower: &str) -> bool {
             | "refresh_token"
             | "pair_code"
             | "pairing_code"
+            | "relay_auth_key"
+            | "auth_key"
+            | "relay_psk"
+            | "relay_secret"
             | "api_key"
             | "apikey"
             | "x_api_key"

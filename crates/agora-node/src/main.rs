@@ -67,6 +67,31 @@ fn parse_args() -> Args {
     let mut i = 1;
     while i < argv.len() {
         match argv[i].as_str() {
+            "--invite" => {
+                if i + 1 >= argv.len() {
+                    eprintln!("错误：--invite 缺少口令参数");
+                    std::process::exit(2);
+                }
+                match agora_core::mesh_invite::InvitePayload::decode(&argv[i + 1]) {
+                    Ok(inv) => {
+                        if inv.is_expired() {
+                            eprintln!("错误：--invite 口令已过期，请让对方重新生成");
+                            std::process::exit(2);
+                        }
+                        if inv.lan.is_empty() {
+                            eprintln!("错误：此邀请口令不含局域网直连地址（无头节点请使用 --endpoints 指定可达地址）");
+                            std::process::exit(2);
+                        }
+                        endpoints_raw = inv.lan.join(",");
+                        pair_code = Some(inv.code);
+                    }
+                    Err(e) => {
+                        eprintln!("错误：无效的 --invite 口令: {e}");
+                        std::process::exit(2);
+                    }
+                }
+                i += 2;
+            }
             "--hub" | "--endpoints" if i + 1 < argv.len() => {
                 endpoints_raw = argv[i + 1].clone();
                 i += 2;
@@ -327,7 +352,28 @@ async fn main() {
                                         if let Some(p) = cache_path.parent() {
                                             let _ = std::fs::create_dir_all(p);
                                         }
-                                        let _ = std::fs::write(&cache_path, &tok);
+                                        let tmp_path = cache_path.with_extension("txt.tmp");
+                                        #[cfg(unix)]
+                                        let write_ok = {
+                                            use std::io::Write;
+                                            use std::os::unix::fs::OpenOptionsExt;
+                                            std::fs::OpenOptions::new()
+                                                .create(true)
+                                                .truncate(true)
+                                                .write(true)
+                                                .mode(0o600)
+                                                .open(&tmp_path)
+                                                .and_then(|mut f| {
+                                                    f.write_all(tok.as_bytes())?;
+                                                    f.sync_all()
+                                                })
+                                                .is_ok()
+                                        };
+                                        #[cfg(not(unix))]
+                                        let write_ok = std::fs::write(&tmp_path, &tok).is_ok();
+                                        if write_ok {
+                                            let _ = std::fs::rename(&tmp_path, &cache_path);
+                                        }
                                         handshake_ok = true;
                                     }
                                     Ok(MeshFrame::AuthAck { ok: false, message, .. })
@@ -505,6 +551,9 @@ async fn main() {
                                     };
                                     cancels_ref.lock().unwrap().remove(&tid_done);
                                 });
+                            }
+                            MeshFrame::Ping { ts } => {
+                                let _ = out_tx.send(MeshFrame::Pong { ts });
                             }
                             MeshFrame::CancelTask { task_id } => {
                                 if let Some(tx) = cancels.lock().unwrap().get(&task_id) {

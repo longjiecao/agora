@@ -18,6 +18,12 @@ pub mod ipc;
 pub mod log_bus;
 pub mod mcp_gateway;
 pub mod mesh;
+pub mod mesh_dialer;
+pub mod mesh_e2ee;
+pub mod mesh_invite;
+#[cfg(feature = "iroh-mesh")]
+pub mod mesh_iroh;
+pub mod mesh_transport;
 pub mod models;
 pub mod proc;
 pub mod runner;

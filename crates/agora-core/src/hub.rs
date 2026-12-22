@@ -197,12 +197,14 @@ impl AgoraHub {
             }
         }
 
+        let mesh = MeshRegistry::new();
+        mesh.attach_db(Arc::clone(&db));
         let hub = Arc::new(Self {
             db,
             hermes: Arc::new(HermesCliRunner::default()),
             generic_cli: Arc::new(GenericCliRunner),
             http_openai: Arc::new(HttpOpenAiRunner::default()),
-            mesh: MeshRegistry::new(),
+            mesh,
             events,
             cancels: Mutex::new(HashMap::new()),
             listen_waiters: Mutex::new(HashMap::new()),
@@ -3464,12 +3466,30 @@ impl AgoraHub {
                 run_budget_secs,
                 idle_timeout_secs,
             } => {
+                if let Ok(Some(room)) = self.db.get_room(&room_id) {
+                    if room.local_only {
+                        warn!("拒绝远端 DispatchTask：目标房间 {room_id} 已开启 local_only 合规锁");
+                        let _ = reply_tx.send(MeshFrame::TaskEvent {
+                            task_id,
+                            seq: 1,
+                            room_id,
+                            agent_handle: agent.handle,
+                            event: AgentEvent::Error {
+                                message: "目标工作区已开启「仅限本机」合规锁，拒绝跨机任务执行".into(),
+                            },
+                        });
+                        return;
+                    }
+                }
                 let effective_cwd = if let Some(req_cwd) = cwd {
                     let req_path = std::path::PathBuf::from(&req_cwd);
                     let canon_req = std::fs::canonicalize(&req_path).ok();
                     let mut allowed_roots: Vec<std::path::PathBuf> = Vec::new();
                     if let Ok(rooms) = self.db.list_rooms() {
                         for r in rooms {
+                            if r.local_only {
+                                continue;
+                            }
                             if !r.repo_path.trim().is_empty() {
                                 if let Ok(cp) = std::fs::canonicalize(&r.repo_path) {
                                     allowed_roots.push(cp);
@@ -3510,22 +3530,9 @@ impl AgoraHub {
                 } else {
                     Self::room_sandbox_dir(&room_id)
                 };
-                // If expected_base_commit was provided and differs from local HEAD, fetch latest
-                if let Some(ref expected) = expected_base_commit {
-                    if let Ok(out) = crate::proc::hidden_command("git")
-                        .current_dir(&effective_cwd)
-                        .args(["rev-parse", "HEAD"])
-                        .output()
-                    {
-                        let local_head = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                        if !local_head.is_empty() && local_head != *expected {
-                            let _ = crate::proc::hidden_command("git")
-                                .current_dir(&effective_cwd)
-                                .args(["fetch", "--all", "--prune"])
-                                .output();
-                        }
-                    }
-                }
+                // Defer `git rev-parse` / `git fetch` into the spawned blocking task so we never
+                // stall the Mesh session heartbeat loop.
+                let expected_base_commit_async = expected_base_commit.clone();
                 let (cancel_tx, cancel_rx) = watch::channel(false);
                 let cancel_key = format!("peer:{task_id}");
                 self.cancels.lock().unwrap().insert(
@@ -3591,7 +3598,27 @@ impl AgoraHub {
                     cold_start_fallback_prompt: None,
                 };
                 let hub = Arc::clone(self);
+                let fetch_cwd = req.cwd.clone();
                 tokio::spawn(async move {
+                    if let Some(expected) = expected_base_commit_async {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Ok(out) = crate::proc::hidden_command("git")
+                                .current_dir(&fetch_cwd)
+                                .args(["rev-parse", "HEAD"])
+                                .output()
+                            {
+                                let local_head =
+                                    String::from_utf8_lossy(&out.stdout).trim().to_string();
+                                if !local_head.is_empty() && local_head != expected {
+                                    let _ = crate::proc::hidden_command("git")
+                                        .current_dir(&fetch_cwd)
+                                        .args(["fetch", "--all", "--prune"])
+                                        .output();
+                                }
+                            }
+                        })
+                        .await;
+                    }
                     let _ = match req.agent.adapter_type.as_str() {
                         adapter::CLI_HERMES => hub.hermes.run(req, ev_tx, cancel_rx).await,
                         adapter::HTTP_OPENAI => hub.http_openai.run(req, ev_tx, cancel_rx).await,
@@ -3814,6 +3841,14 @@ impl AgoraHub {
     }
 
     pub async fn handle_mcp_jsonrpc(self: &Arc<Self>, msg: Value) -> Option<Value> {
+        self.handle_mcp_jsonrpc_scoped(msg, false).await
+    }
+
+    pub async fn handle_mcp_jsonrpc_scoped(
+        self: &Arc<Self>,
+        msg: Value,
+        is_remote: bool,
+    ) -> Option<Value> {
         let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
         // Per JSON-RPC 2.0 spec, notifications (requests without `id`) must never receive a response.
         let Some(id) = msg.get("id").cloned() else {
@@ -3846,11 +3881,13 @@ impl AgoraHub {
             })),
             "ping" => reply_ok(json!({})),
             "agora/handshake" => {
-                let handle = msg
-                    .pointer("/params/handle")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                self.touch_mcp_handshake(handle);
+                if !is_remote {
+                    let handle = msg
+                        .pointer("/params/handle")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    self.touch_mcp_handshake(handle);
+                }
                 reply_ok(json!({ "ok": true }))
             }
             "tools/list" => reply_ok(json!({ "tools": Self::mcp_tools_schema() })),
@@ -3858,7 +3895,7 @@ impl AgoraHub {
                 let params = msg.get("params").cloned().unwrap_or(json!({}));
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                match self.dispatch_mcp_tool(name, args).await {
+                match self.dispatch_mcp_tool(name, args, is_remote).await {
                     Ok(val) => reply_ok(json!({
                         "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }],
                         "isError": false
@@ -3877,7 +3914,24 @@ impl AgoraHub {
         }
     }
 
-    async fn dispatch_mcp_tool(self: &Arc<Self>, name: &str, args: Value) -> Result<Value> {
+    async fn dispatch_mcp_tool(
+        self: &Arc<Self>,
+        name: &str,
+        args: Value,
+        is_remote: bool,
+    ) -> Result<Value> {
+        if is_remote {
+            if let Some(rid) = args.get("room_id").and_then(|v| v.as_str()) {
+                if let Ok(Some(room)) = self.db.get_room(rid) {
+                    if room.local_only {
+                        anyhow::bail!("目标工作区已开启「仅限本机」合规锁，拒绝跨机 MCP 访问");
+                    }
+                }
+            }
+            if name == "hermes_usage" {
+                anyhow::bail!("跨机请求不允许访问本机全局用量账本");
+            }
+        }
         match name {
             "board_register" => {
                 let handle = args
@@ -3887,7 +3941,12 @@ impl AgoraHub {
                     .trim()
                     .to_ascii_lowercase();
                 self.touch_mcp_presence(&handle);
-                let rooms = self.db.list_rooms()?;
+                let rooms: Vec<Room> = self
+                    .db
+                    .list_rooms()?
+                    .into_iter()
+                    .filter(|r| !is_remote || !r.local_only)
+                    .collect();
                 for r in &rooms {
                     if let Some(a) = self.db.get_agent_by_handle(&r.id, &handle)? {
                         let _ = self.db.update_agent_status(&a.id, AgentStatus::Idle);
@@ -3944,6 +4003,9 @@ impl AgoraHub {
                     .to_ascii_lowercase();
                 // Default 150s stays safely under typical IDE MCP 180s client call timeouts
                 // so timed-out zombie waiters never linger on the server.
+                if is_remote {
+                    anyhow::bail!("跨机节点不支持直接监听本机 board_listen 队列（请使用 DispatchTask）");
+                }
                 let timeout_sec = args
                     .get("timeout_sec")
                     .and_then(|v| v.as_u64())
@@ -4269,20 +4331,29 @@ impl AgoraHub {
                 }))
             }
             "mcp_gateway_list" => {
-                let local = self.mesh.mcp_gateway.list_local_status();
-                let remote: Vec<Value> = self
+                let local: Vec<_> = self
                     .mesh
-                    .list_remote_mcp_catalogs()
+                    .mcp_gateway
+                    .list_local_status()
                     .into_iter()
-                    .map(|(node_id, node_name, entries, templates)| {
-                        json!({
-                            "node_id": node_id,
-                            "node_name": node_name,
-                            "entries": entries,
-                            "stateless_templates": templates,
-                        })
-                    })
+                    .filter(|s| !is_remote || s.exposed)
                     .collect();
+                let remote: Vec<Value> = if is_remote {
+                    Vec::new()
+                } else {
+                    self.mesh
+                        .list_remote_mcp_catalogs()
+                        .into_iter()
+                        .map(|(node_id, node_name, entries, templates)| {
+                            json!({
+                                "node_id": node_id,
+                                "node_name": node_name,
+                                "entries": entries,
+                                "stateless_templates": templates,
+                            })
+                        })
+                        .collect()
+                };
                 Ok(json!({
                     "local_servers": local,
                     "remote_nodes": remote,
@@ -4306,8 +4377,10 @@ impl AgoraHub {
                 if target_node == "local" || target_node == self.mesh.self_node_info().node_id {
                     self.mesh
                         .mcp_gateway
-                        .call_local_tool(server_id, tool_name, tool_args, false)
+                        .call_local_tool(server_id, tool_name, tool_args, is_remote)
                         .await
+                } else if is_remote {
+                    anyhow::bail!("禁止通过远端节点二次跳板调用其他节点 MCP");
                 } else {
                     self.mesh
                         .call_remote_mcp_tool(target_node, server_id, tool_name, tool_args)
@@ -4362,6 +4435,14 @@ mod tests {
                 default_workdir: None,
                 online: true,
                 connected_at: now_ms(),
+                link_mode: crate::mesh_transport::LinkMode::Lan,
+                rtt_ms: None,
+                active_endpoint: "ws://test".into(),
+                relay_url: None,
+                proxy_mode: "direct".into(),
+                iroh_endpoint_id: None,
+                paired_at: None,
+                last_seen_at: now_ms(),
             },
             peer_tx,
         );
@@ -4708,7 +4789,11 @@ mod tests {
         let hub_clone = Arc::clone(&hub);
         let listen_task = tokio::spawn(async move {
             hub_clone
-                .dispatch_mcp_tool("board_listen", json!({ "handle": "agy", "timeout_sec": 15 }))
+                .dispatch_mcp_tool(
+                    "board_listen",
+                    json!({ "handle": "agy", "timeout_sec": 15 }),
+                    false,
+                )
                 .await
                 .unwrap()
         });
@@ -4778,6 +4863,7 @@ mod tests {
                     "sender": "agy",
                     "content": "post after clear works"
                 }),
+                false,
             )
             .await
             .unwrap();
@@ -4902,7 +4988,11 @@ mod tests {
             Some(chain_id.as_str())
         );
         let picked = hub
-            .dispatch_mcp_tool("board_listen", json!({ "handle": "peer-mcp", "timeout_sec": 15 }))
+            .dispatch_mcp_tool(
+                "board_listen",
+                json!({ "handle": "peer-mcp", "timeout_sec": 15 }),
+                false,
+            )
             .await
             .unwrap();
         assert!(picked["prompt"].as_str().unwrap().contains("please implement"));
@@ -4962,6 +5052,7 @@ mod tests {
                     "sender": " Cursor ",
                     "content": "cursor part done"
                 }),
+                false,
             )
             .await
             .unwrap();
@@ -4981,12 +5072,43 @@ mod tests {
                     "summary": "plan",
                     "tasks": []
                 }),
+                false,
             )
             .await
             .unwrap();
         assert_eq!(plan_res["ok"], true);
         let room_after = hub.db.get_room(&room.id).unwrap().unwrap();
         assert_eq!(room_after.status, RoomStatus::WaitingApproval);
+    }
+
+    #[tokio::test]
+    async fn remote_mcp_blocks_local_only_rooms_usage_and_listen() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let hub = AgoraHub::new(db);
+        let locked = hub.create_room_with_defaults("Locked", "").unwrap();
+        hub.db.set_room_local_only(&locked.id, true).unwrap();
+        let open = hub.create_room_with_defaults("Open", "").unwrap();
+
+        let reg = hub
+            .dispatch_mcp_tool("board_register", json!({ "handle": "remote-ide" }), true)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = reg["rooms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert!(ids.contains(&open.id.as_str()));
+        assert!(!ids.contains(&locked.id.as_str()));
+        assert!(hub
+            .dispatch_mcp_tool("board_listen", json!({ "handle": "remote-ide" }), true)
+            .await
+            .is_err());
+        assert!(hub
+            .dispatch_mcp_tool("hermes_usage", json!({}), true)
+            .await
+            .is_err());
     }
 
     #[test]
