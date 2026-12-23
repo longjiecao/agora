@@ -39,6 +39,9 @@ struct AppState {
     hub: Arc<AgoraHub>,
     log_bus: Arc<LogBus>,
     pipe_name: String,
+    verify_cancels:
+        Arc<tokio::sync::Mutex<std::collections::HashMap<String, (u64, tokio::sync::watch::Sender<bool>)>>>,
+    verify_gen: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1032,7 +1035,7 @@ fn cmd_generate_ide_mcp_config(client_handle: String) -> String {
     let handle = if handle.is_empty() { "agy".to_string() } else { handle };
     let exe_path = std::env::current_exe()
         .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|_| "H:/agora/target/release/agora-desktop.exe".into());
+        .unwrap_or_else(|_| "agora-desktop".into());
     serde_json::to_string_pretty(&serde_json::json!({
         "mcpServers": {
             "agora": {
@@ -1141,6 +1144,255 @@ async fn cmd_apply_remote_patch(
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_detect_verify_command(
+    state: State<'_, AppState>,
+    room_id: String,
+) -> Result<Option<String>, String> {
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || {
+        let room = hub
+            .db
+            .get_room(&room_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "room not found".to_string())?;
+        if room.repo_path.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(worktree::detect_default_verify_command(&room.repo_path))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn cmd_update_room_verify_command(
+    state: State<'_, AppState>,
+    room_id: String,
+    command: String,
+) -> Result<(), String> {
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || hub.db.update_room_verify_command(&room_id, &command))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_run_verify_command(
+    state: State<'_, AppState>,
+    room_id: String,
+    worktree_id: Option<String>,
+    command: String,
+    timeout_secs: Option<u64>,
+) -> Result<VerifyResult, String> {
+    let hub = Arc::clone(&state.hub);
+    let room_id_lookup = room_id.clone();
+    let wt_id_lookup = worktree_id.clone();
+    let work_dir = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+        let room = hub
+            .db
+            .get_room(&room_id_lookup)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "room not found".to_string())?;
+        if room.repo_path.trim().is_empty() {
+            return Err("discussion room has no bound local directory".to_string());
+        }
+        if let Some(wt_id) = wt_id_lookup.filter(|s| !s.trim().is_empty() && s != "main") {
+            let wt = hub
+                .db
+                .list_worktrees(&room_id_lookup)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find(|w| w.id == wt_id)
+                .ok_or_else(|| "worktree not found".to_string())?;
+            Ok(PathBuf::from(wt.worktree_path))
+        } else {
+            Ok(PathBuf::from(room.repo_path))
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let my_gen = state
+        .verify_gen
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        + 1;
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    {
+        let mut map = state.verify_cancels.lock().await;
+        if let Some((_, prev_tx)) = map.insert(room_id.clone(), (my_gen, cancel_tx)) {
+            let _ = prev_tx.send(true);
+        }
+    }
+
+    tracing::info!(
+        target: "agora_core::git",
+        "运行本地验证命令 (room={}, dir={}, cmd={})",
+        room_id,
+        work_dir.display(),
+        command.trim()
+    );
+    let res = worktree::run_verify_command(
+        work_dir,
+        command,
+        timeout_secs.unwrap_or(180),
+        cancel_rx,
+    )
+    .await
+    .map_err(|e| e.to_string());
+
+    {
+        let mut map = state.verify_cancels.lock().await;
+        if map.get(&room_id).map(|(g, _)| *g) == Some(my_gen) {
+            map.remove(&room_id);
+        }
+    }
+
+    if let Ok(ref r) = res {
+        if r.passed {
+            tracing::info!(
+                target: "agora_core::git",
+                "本地验证通过 ({}ms): {}",
+                r.duration_ms,
+                r.command
+            );
+        } else if r.cancelled {
+            tracing::warn!(target: "agora_core::git", "本地验证已手动中止: {}", r.command);
+        } else {
+            tracing::warn!(
+                target: "agora_core::git",
+                "本地验证失败 (exit={}, timed_out={}, {}ms): {}",
+                r.exit_code,
+                r.timed_out,
+                r.duration_ms,
+                r.command
+            );
+        }
+    }
+    res
+}
+
+#[tauri::command]
+async fn cmd_cancel_verify_command(
+    state: State<'_, AppState>,
+    room_id: String,
+) -> Result<bool, String> {
+    let mut map = state.verify_cancels.lock().await;
+    if let Some((_, tx)) = map.remove(&room_id) {
+        let _ = tx.send(true);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+async fn cmd_list_artifacts(
+    state: State<'_, AppState>,
+    room_id: String,
+) -> Result<Vec<Artifact>, String> {
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || hub.db.list_artifacts(&room_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_list_artifact_revisions(
+    state: State<'_, AppState>,
+    artifact_id: String,
+) -> Result<Vec<ArtifactRevision>, String> {
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || hub.db.list_artifact_revisions(&artifact_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_create_artifact(
+    state: State<'_, AppState>,
+    room_id: String,
+    title: String,
+    kind: String,
+    content: String,
+    author_handle: String,
+    source_msg_id: Option<String>,
+    note: Option<String>,
+) -> Result<Artifact, String> {
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || {
+        hub.db.create_artifact(
+            &room_id,
+            &title,
+            &kind,
+            &content,
+            &author_handle,
+            source_msg_id.as_deref(),
+            note.as_deref().unwrap_or(""),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_append_artifact_revision(
+    state: State<'_, AppState>,
+    artifact_id: String,
+    content: String,
+    author_handle: String,
+    source_msg_id: Option<String>,
+    note: Option<String>,
+) -> Result<Artifact, String> {
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || {
+        hub.db.append_artifact_revision(
+            &artifact_id,
+            &content,
+            &author_handle,
+            source_msg_id.as_deref(),
+            note.as_deref().unwrap_or(""),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_update_artifact_meta(
+    state: State<'_, AppState>,
+    artifact_id: String,
+    title: Option<String>,
+    pinned: Option<bool>,
+    active_version: Option<i64>,
+) -> Result<(), String> {
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || {
+        hub.db
+            .update_artifact_meta(&artifact_id, title.as_deref(), pinned, active_version)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_delete_artifact(
+    state: State<'_, AppState>,
+    artifact_id: String,
+) -> Result<(), String> {
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || hub.db.delete_artifact(&artifact_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1835,6 +2087,8 @@ pub fn run() {
             hub,
             log_bus,
             pipe_name: pipe,
+            verify_cancels: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            verify_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
         .setup(move |app| {
             // 1. Start local IPC MCP Server (Windows Named Pipe / Unix Socket)
@@ -1949,6 +2203,13 @@ pub fn run() {
             if matches!(event, tauri::WindowEvent::Destroyed) && window.label() == "main" {
                 let state = window.state::<AppState>();
                 state.hub.shutdown_all_rooms();
+                let cancels = Arc::clone(&state.verify_cancels);
+                tauri::async_runtime::spawn(async move {
+                    let mut map = cancels.lock().await;
+                    for (_, (_, tx)) in map.drain() {
+                        let _ = tx.send(true);
+                    }
+                });
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -2035,6 +2296,16 @@ pub fn run() {
             cmd_record_client_log,
             cmd_open_log_dir,
             cmd_export_diagnostic_bundle,
+            cmd_detect_verify_command,
+            cmd_update_room_verify_command,
+            cmd_run_verify_command,
+            cmd_cancel_verify_command,
+            cmd_list_artifacts,
+            cmd_list_artifact_revisions,
+            cmd_create_artifact,
+            cmd_append_artifact_revision,
+            cmd_update_artifact_meta,
+            cmd_delete_artifact,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Agora");

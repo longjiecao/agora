@@ -113,6 +113,9 @@ pub struct Room {
     /// Hard total runtime budget per agent turn in seconds (default 1800s = 30m; configurable 120..=7200).
     #[serde(default = "default_run_budget_secs")]
     pub run_budget_secs: u64,
+    /// Optional room-level verification command (e.g. `cargo test`, `npm run build`) for R-17 Auto-Fix.
+    #[serde(default)]
+    pub verify_command: String,
     /// Ignored files copied from the main checkout into each new worktree.
     pub worktree_env_files: Vec<String>,
     /// Compliance lock: when true, no prompts/code/events may leave this machine.
@@ -131,6 +134,48 @@ pub struct QueuedMessageInfo {
     pub text: String,
     pub image_path: Option<String>,
     pub reply_to_id: Option<String>,
+    pub created_at: i64,
+}
+
+/// Outcome of running a room-level local verification command (R-17).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyResult {
+    pub passed: bool,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub command: String,
+    pub output_tail: String,
+    pub timed_out: bool,
+    pub cancelled: bool,
+}
+
+/// Persistent room artifact card (R-18), independent of chat history clearing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Artifact {
+    pub id: String,
+    pub room_id: String,
+    pub title: String,
+    /// "doc" | "code" | "diagram" | "table"
+    pub kind: String,
+    pub pinned: bool,
+    pub active_version: i64,
+    pub latest_content: String,
+    pub author_handle: String,
+    pub source_msg_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Versioned snapshot belonging to a room artifact (R-18).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactRevision {
+    pub id: String,
+    pub artifact_id: String,
+    pub version: i64,
+    pub content: String,
+    pub author_handle: String,
+    pub source_msg_id: Option<String>,
+    pub note: String,
     pub created_at: i64,
 }
 

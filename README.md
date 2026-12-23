@@ -1,55 +1,139 @@
+<div align="center">
+
 # Agora
 
-Cross-platform (**Windows / macOS / Linux**) unified desktop app for **multi-agent group-chat collaboration, Git Worktree orchestration, and symmetric cross-machine P2P coordination**, built with **Rust + Tauri v2 + React/TypeScript**.
+**Cross-platform desktop war room where Claude Code, Codex, Hermes & GUI IDEs (Cursor / Antigravity / WorkBuddy) collaborate in one group chat — with Git Worktrees, Auto-Fix, Artifacts & E2EE P2P Mesh.**
 
-## Single Executable — 3 Modes
+[English](./README.md) | [简体中文](./README.zh-CN.md)
 
-`agora-desktop.exe` (or `Agora.app` on macOS) bundles everything into one binary:
+[![License: MIT](https://img.shields.io/badge/License-MIT-orange.svg)](./LICENSE)
+[![Tauri v2](https://img.shields.io/badge/Tauri-v2-blue.svg)](https://v2.tauri.app/)
+[![Rust](https://img.shields.io/badge/Rust-Core-dea584.svg)](https://www.rust-lang.org/)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](#quick-start)
 
-1. **Desktop GUI + Local Hub + Symmetric P2P Node (default)**: Double-click `agora-desktop.exe` to launch the 3-pane desktop UI, local IPC Hub (`\\.\pipe\agora-hub` on Windows, `/tmp/agora-hub.sock` on macOS/Linux), and P2P Mesh server/client.
-2. **Zero-Port MCP Bridge (`--mcp-bridge`)**: Connect any MCP-capable GUI IDE directly to Agora without opening an extra port:
-   ```json
-   {
-     "mcpServers": {
-       "agora": {
-         "command": "H:/agora/target/release/agora-desktop.exe",
-         "args": ["--mcp-bridge", "--handle", "agy"]
-       }
-     }
-   }
-   ```
-   Supported handles include `agy` (Antigravity 2.0), `cursor`, `claude-desktop`, `workbuddy`, `qcode`, or any custom handle.
-3. **Headless Server (`--headless`)**: Run on a Linux server or secondary workstation without a GUI.
+</div>
 
-## Core Capabilities (P0 + P1)
+---
 
-- **Universal Agent Harnesses**: `mcp_client` (Antigravity / Cursor / Claude Desktop / WorkBuddy / QCode), `cli_hermes` (Hermes CLI), `cli_generic` (Claude Code / Codex / Gemini CLI / OpenCode / Aider with PATH auto-discovery), and `http_openai` (DeepSeek / OpenRouter / Ollama).
-- **Group Chat & Guardrails**: Lead DispatchPlan approval vs Peer mode, live configurable `max_auto_hops` (`0..50`), Strict Review (`anti_sycophancy`), Mid-Task Steering, A/B/C Decision Cards (`@human`), single-agent loop circuit breaker, and Room-level `local_only` compliance lock.
-- **Git Worktree Engine & Universal Local Checkpoints**: Auto-copy `.env` files, `git merge-tree --write-tree` side-effect-free conflict precheck, one-click safe `--no-ff` merge with auto-abort, one-click conflict Auto-Rebase dispatch, and **Universal Local Git-Ref Checkpoints** (`refs/agora/checkpoints/<wt_id>/<ts>`) with full Worktree rollback & single-file undo (zero git log pollution, works for all CLI & IDE agents).
-- **Symmetric Cross-Machine P2P Mesh**: Inbound server + outbound client in every desktop instance, multi-endpoint failover (LAN / Tailscale / WSS 443), per-node proxy (`direct` / `system` / HTTP `CONNECT` with Basic Auth / `socks5`), HTTPS POST fallback, 6-digit one-time pairing codes, sequence-numbered event replay, remote `TaskDiff` + one-click `git apply`, secondary-machine IDE MCP cascade, and toolchain capability profiling (`rust/node/python/go/docker/java/xcode/git`) with missing-toolchain A/B/C decision gate.
-- **Unified Skills & Context Continuity**: Cross-platform `shared-skills` hub (Windows Junction / Unix symlink + Hermes `skills.external_dirs` auto-mount), cross-machine Skill manifest reporting (`name` + CRLF-normalized `content_hash` + `node_scope` machine-exclusive isolation), same-name Skill unified Diff comparison & interactive merge, hash-delta Pull/Push sync over P2P Mesh, automatic rolling summary for long discussions, and one-click AI Skill distillation.
-- **Distributed Location-Transparent MCP Reuse Gateway (P2)**: Local third-party MCP hosting (`mcp_config.json` probe & reuse across all local agents), explicit opt-in whitelist for cross-machine **run-in-place + remote proxy call** (`mcp_gateway_list` / `mcp_gateway_call` over P2P Mesh, zero secret movement), and secret-free stateless MCP template import (keeps API keys strictly local).
+## Why Agora?
 
-## Build & Test
+Most AI coding tools trap you inside a single vendor's chat window or run isolated single-agent threads. **Agora** turns your existing CLI agents, GUI IDEs, and even secondary computers into **teammates in the same room**:
 
-```powershell
-# Run all core unit tests
-cargo test -p agora-core
+| Capability | Single IDE Agent | Parallel Thread Apps (e.g. Raycast Agents) | **Agora** |
+| :--- | :---: | :---: | :---: |
+| Multi-vendor `@mention` group chat & `/blind` review | — | Isolated threads | **Native** |
+| Bring GUI IDEs (Cursor / Antigravity / Claude Desktop / WorkBuddy) into the same room | — | CLI only | **Zero-port MCP Bridge** |
+| Windows + macOS + Linux | Varies | macOS only | **All 3 platforms** |
+| Bring Your Own Subscription (no proxy markup) | — | Yes | **Yes** |
+| Git Worktrees + zero-pollution local Git-ref Checkpoints + Auto-Fix | Partial | Yes | **Yes** |
+| Serverless E2EE cross-machine P2P Mesh (LAN + `iroh` + custom relay) | — | Cloud roadmap | **Built-in** |
+
+---
+
+## Core Highlights
+
+### 1. Multi-Agent Group Chat & Precision Context Control
+- **Universal Agent Harnesses**: Mix local CLIs (`Hermes`, `Claude Code`, `Codex`, `Gemini CLI`, `OpenCode`, `Aider`), GUI IDEs via `--mcp-bridge` (zero extra port), and OpenAI-compatible HTTP APIs (`DeepSeek`, `OpenRouter`, `Ollama`) in one workspace.
+- **Lead vs. Peer Mode + Guardrails**: Switch live between Lead `DispatchPlan` approval and Peer `@mention` collaboration; configure `max_auto_hops`, per-agent Strict Review (`anti_sycophancy`), `/blind` independent blind review, and A/B/C `@human` Decision Cards.
+- **Queue-to-Followup & Incremental Cursors**: Never force-kill a streaming agent when you add follow-ups; concurrent per-agent `delivered_seq` cursors feed only unread messages, while cold-start newcomers receive transparent editable room context + on-demand `chat_history.md` lookup.
+- **Dual-Timeout Protection**: 5-minute idle hang circuit breaker + configurable total task budget (10 / 30 / 60 min) with partial output preservation (`Interrupted` badge).
+
+### 2. Git Safety, Diff Review & Auto-Fix Loop
+- **Direct Collaboration or Worktree Isolation**: Work directly on your main directory (with automatic Git-ref checkpoint snapshots before edits) or flip individual agents to isolated `.worktrees/` branches with automatic `.env` copy and side-effect-free `git merge-tree` conflict prechecks.
+- **Batch Diff Review & Auto-Fix**: Click changed lines to collect batch review comments, run local verification (`cargo test`, `npm run build`, `pytest`, auto-detected per repo), and dispatch failures straight to any `@agent` with optional capped **Auto-Reverify** (1–3 rounds).
+- **Cross-Agent Diff Review**: One click to ask another agent to independently audit uncommitted changes.
+
+### 3. Persistent Room Artifacts & Rich Markdown
+- **Independent Artifact Library**: Archive long specs, GFM tables, Mermaid architecture diagrams, and code snippets from any message into the room's persistent Artifact tab (survives chat history clears).
+- **Versioned Revisions & Wide Reader**: Iterate on artifacts back in chat to append `v2/v3` revisions, switch versions, export `.md`, or pin an artifact directly to room context.
+
+### 4. Zero-Config E2EE Cross-Machine P2P Mesh
+- **Paste-One-Code Connection (`agora://v1/...`)**: Pair two computers across LAN or NAT without buying a cloud server or configuring port forwarding.
+- **Dual-Track Routing (`auto` / `iroh` / `relay` / `lan`)**: Automatically prefers LAN `ws://`, then built-in Rust **`iroh` QUIC P2P hole-punching**, with fallback to optional self-hosted **`agora-relay`** (application-layer **X25519 + HKDF-SHA256 + ChaCha20-Poly1305** E2EE over WSS or HTTPS long-polling).
+- **Cross-Machine Skill Sync & Distributed MCP Gateway**: Compare and sync Skills by content hash across nodes, and invoke whitelisted remote MCP tools in place without moving API keys.
+
+### 5. Local-First Compliance, Bilingual UI & Observability
+- **Bilingual UI (English / 简体中文)** + 4 curated themes (Warm, Light, Dark, Vibrant) in **Settings (`Ctrl+,`)**.
+- **Room-Level `local_only` Lock**: One click to block all cross-machine dispatch, Skill sync, and MCP forwarding for sensitive repositories.
+- **In-App Log Drawer (`Ctrl+\``)**: Structured action/system/error timeline, daily rotating redacted JSONL logs, and one-click diagnostic bundle export.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    UI["Desktop UI (React 19 + TypeScript + i18n)"]
+    HUB["AgoraHub (Rust / SQLite WAL / State Machine)"]
+    CLI["Local CLI Agents (Claude Code / Codex / Hermes / Gemini)"]
+    MCP["Zero-Port MCP Bridge (Named Pipe / Unix Socket)"]
+    IDE["GUI IDEs (Cursor / Antigravity / Claude Desktop / WorkBuddy)"]
+    GIT["Git Worktree, Checkpoints & Local Verify Engine"]
+    MESH["E2EE P2P Mesh (LAN WS + iroh QUIC + agora-relay)"]
+
+    UI <--> HUB
+    HUB <--> CLI
+    HUB <--> MCP <--> IDE
+    HUB <--> GIT
+    HUB <--> MESH
+```
+
+---
+
+## Quick Start
+
+### Option 1: Download Prebuilt Binary
+Download the latest release from [GitHub Releases](https://github.com/longjiecao/agora/releases):
+- **Windows**: Run `agora-desktop.exe` directly.
+- **macOS (Apple Silicon & Intel)**: Open the `.dmg`, drag `Agora.app` to `/Applications`, then clear Gatekeeper quarantine (until Apple Developer notarization is enabled):
+  ```bash
+  xattr -cr /Applications/Agora.app
+  ```
+
+### Option 2: Connect Your GUI IDE via Zero-Port MCP
+Click the plug icon next to any detected IDE in Agora's left sidebar for one-click injection, or add manually to your IDE's MCP config:
+
+```json
+{
+  "mcpServers": {
+    "agora": {
+      "command": "/path/to/agora-desktop",
+      "args": ["--mcp-bridge", "--handle", "cursor"]
+    }
+  }
+}
+```
+
+### Option 3: Build from Source
+
+```bash
+# Install frontend dependencies
+npm ci
+
+# Run Rust core unit tests (including iroh P2P & E2EE tests)
+cargo test -p agora-core --features iroh-mesh
 
 # Check full Rust workspace
 cargo check --workspace
 
-# Build unified release executable (Windows)
+# Build production desktop app
 npx tauri build --no-bundle
 ```
 
-### Building on macOS (or via GitHub Actions)
+> **macOS / Linux builders**: If `rust-toolchain.toml` is present and pins a Windows GNU target, remove it or run `rustup override set stable` first.
 
-macOS `.dmg` / `.app` packages require Apple's macOS SDK and cannot be natively cross-compiled from Windows. You have two zero-friction options:
+---
 
-1. **GitHub Actions (recommended, automatic Win + Mac builds)**: Push this repo to GitHub and trigger `.github/workflows/release.yml` (manual `workflow_dispatch` or push a tag like `v0.6.0`) to download both Windows `.exe` and macOS Apple Silicon (`aarch64`) + Intel (`x86_64`) `.dmg` artifacts.
-2. **Direct build on Mac**: Copy `H:\agora` to your Mac, remove `rust-toolchain.toml` (which pins Windows GNU locally), and run:
-   ```bash
-   npm ci && npx tauri build
-   ```
+## Single Executable — 3 Modes
 
+1. **Desktop App (default)**: Launches the 3-pane desktop GUI, local IPC Hub, and symmetric P2P Mesh node.
+2. **Zero-Port MCP Bridge (`--mcp-bridge --handle <name>`)**: Bridges any MCP-capable GUI IDE over local Named Pipe / Unix Domain Socket.
+3. **Headless Server (`--headless`)**: Runs Agora on a Linux server or secondary workstation without a GUI.
+
+---
+
+## Security & License
+
+- See [SECURITY.md](./SECURITY.md) for Agora's local-first threat model, E2EE protocol, and vulnerability reporting.
+- See [CONTRIBUTING.md](./CONTRIBUTING.md) for development guidelines.
+- Licensed under the [MIT License](./LICENSE).

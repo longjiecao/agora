@@ -86,5 +86,10 @@ jobs:
             gh release create "${GITHUB_REF_NAME}" dist-release/* \
               --repo "${GITHUB_REPOSITORY}" \
               --title "Agora ${GITHUB_REF_NAME}" \
+              --notes "### macOS Installation Note
+Until Apple Developer notarization is enabled, macOS Gatekeeper may show \"Agora is damaged\" after downloading from a browser. Drag \`Agora.app\` to \`/Applications\` and run:
+\`\`\`bash
+xattr -cr /Applications/Agora.app
+\`\`\`" \
               --generate-notes
           fi

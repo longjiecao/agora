@@ -1,4 +1,5 @@
 import { AlertTriangle, CheckCircle2, Copy, Info, Terminal, X, XCircle } from "lucide-react";
+import { useI18n } from "../i18n";
 import {
   dismissToast,
   openLogDrawer,
@@ -41,6 +42,7 @@ function toastStyle(level: ToastItem["level"]) {
  * Lifts automatically above the bottom LogDrawer when open and subscribes only to toast slices.
  */
 export function ToastHost() {
+  const { tr } = useI18n();
   const toasts = useToasts();
   const { open: drawerOpen, height: drawerHeight } = useLogDrawerState();
 
@@ -84,7 +86,7 @@ export function ToastHost() {
                     className="inline-flex items-center gap-1 text-[var(--primary)] hover:underline font-medium"
                   >
                     <Terminal className="w-3 h-3" />
-                    查看日志
+                    {tr("查看日志", "View Logs")}
                   </button>
                   <button
                     type="button"
@@ -95,7 +97,7 @@ export function ToastHost() {
                     className="inline-flex items-center gap-1 text-[var(--muted)] hover:text-[var(--fg)]"
                   >
                     <Copy className="w-3 h-3" />
-                    复制报错
+                    {tr("复制报错", "Copy Error")}
                   </button>
                 </div>
               )}
@@ -103,7 +105,7 @@ export function ToastHost() {
             <button
               type="button"
               onClick={() => dismissToast(t.id)}
-              aria-label="关闭提示"
+              aria-label={tr("关闭提示", "Dismiss")}
               className="p-0.5 rounded text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--bg)] shrink-0"
             >
               <X className="w-3.5 h-3.5" />

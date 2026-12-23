@@ -1,0 +1,19 @@
+name: Feature Request
+description: Suggest a new capability or UX improvement for Agora
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case
+      description: What workflow friction or missing capability are you facing?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe how you envision this working in Agora.
+    validations:
+      required: true

@@ -1006,6 +1006,200 @@ pub fn prune_checkpoints(repo_path: impl AsRef<Path>, wt_id: &str) -> Result<()>
     Ok(())
 }
 
+/// Auto-detect a sensible default verification command for a local repository (R-17).
+pub fn detect_default_verify_command(repo_dir: impl AsRef<Path>) -> Option<String> {
+    let dir = repo_dir.as_ref();
+    if !dir.is_dir() {
+        return None;
+    }
+    if dir.join("Cargo.toml").is_file() {
+        return Some("cargo test".to_string());
+    }
+    let pkg = dir.join("package.json");
+    if pkg.is_file() {
+        if let Ok(raw) = std::fs::read_to_string(&pkg) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(scripts) = val.get("scripts").and_then(|s| s.as_object()) {
+                    if let Some(test_cmd) = scripts.get("test").and_then(|v| v.as_str()) {
+                        if !test_cmd.contains("no test specified") {
+                            return Some("npm test".to_string());
+                        }
+                    }
+                    if scripts.contains_key("build") {
+                        return Some("npm run build".to_string());
+                    }
+                }
+            }
+        }
+        return Some("npm run build".to_string());
+    }
+    if dir.join("go.mod").is_file() {
+        return Some("go test ./...".to_string());
+    }
+    if dir.join("pyproject.toml").is_file()
+        || dir.join("pytest.ini").is_file()
+        || dir.join("requirements.txt").is_file()
+    {
+        return Some("pytest".to_string());
+    }
+    None
+}
+
+/// Execute a room verification command inside `work_dir` with timeout, cancellation, and tree kill (R-17).
+pub async fn run_verify_command(
+    work_dir: PathBuf,
+    command: String,
+    timeout_secs: u64,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<crate::models::VerifyResult> {
+    use tokio::io::AsyncReadExt;
+
+    let cmd_str = command.trim().to_string();
+    if cmd_str.is_empty() {
+        bail!("verification command cannot be empty");
+    }
+    if !work_dir.is_dir() {
+        bail!("working directory does not exist: {}", work_dir.display());
+    }
+
+    let started = std::time::Instant::now();
+    let mut cmd = {
+        #[cfg(windows)]
+        {
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/C", &cmd_str]);
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            c.creation_flags(CREATE_NO_WINDOW);
+            c
+        }
+        #[cfg(not(windows))]
+        {
+            let mut c = tokio::process::Command::new("sh");
+            c.args(["-c", &cmd_str]);
+            c.process_group(0);
+            c
+        }
+    };
+
+    cmd.current_dir(&work_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn verification command: {cmd_str}"))?;
+
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+
+    let out_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        let mut chunk = [0u8; 2048];
+        if let Some(ref mut s) = stdout {
+            while let Ok(n) = s.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                let text = String::from_utf8_lossy(&chunk[..n]);
+                crate::runner::append_rolling_tail(&mut buf, &text, 8192);
+            }
+        }
+        buf
+    });
+
+    let err_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        let mut chunk = [0u8; 2048];
+        if let Some(ref mut s) = stderr {
+            while let Ok(n) = s.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                let text = String::from_utf8_lossy(&chunk[..n]);
+                crate::runner::append_rolling_tail(&mut buf, &text, 8192);
+            }
+        }
+        buf
+    });
+
+    let deadline = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs.clamp(10, 900)));
+    tokio::pin!(deadline);
+
+    async fn kill_verify_tree(child: &mut tokio::process::Child) {
+        if let Some(pid) = child.id() {
+            #[cfg(windows)]
+            {
+                let mut tk = hidden_command("taskkill");
+                tk.args(["/F", "/T", "/PID", &pid.to_string()]);
+                let _ = tk.output();
+            }
+            #[cfg(unix)]
+            {
+                crate::runner::terminate_child_tree(pid);
+            }
+        }
+        let _ = child.kill().await;
+    }
+
+    let (exit_code, timed_out, cancelled) = tokio::select! {
+        biased;
+        _ = crate::runner::wait_for_cancel(&mut cancel_rx) => {
+            kill_verify_tree(&mut child).await;
+            (-1, false, true)
+        }
+        _ = &mut deadline => {
+            kill_verify_tree(&mut child).await;
+            (-1, true, false)
+        }
+        res = child.wait() => {
+            match res {
+                Ok(status) => (status.code().unwrap_or(-1), false, false),
+                Err(_) => (-1, false, false),
+            }
+        }
+    };
+
+    if timed_out || cancelled {
+        out_task.abort();
+        err_task.abort();
+    }
+
+    let out_str = tokio::time::timeout(std::time::Duration::from_secs(2), out_task)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
+    let err_str = tokio::time::timeout(std::time::Duration::from_secs(2), err_task)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
+
+    let mut combined = String::new();
+    if !out_str.trim().is_empty() {
+        combined.push_str(out_str.trim());
+    }
+    if !err_str.trim().is_empty() {
+        if !combined.is_empty() {
+            combined.push_str("\n--- stderr ---\n");
+        }
+        combined.push_str(err_str.trim());
+    }
+    let mut final_tail = String::new();
+    crate::runner::append_rolling_tail(&mut final_tail, &combined, 8192);
+
+    Ok(crate::models::VerifyResult {
+        passed: !timed_out && !cancelled && exit_code == 0,
+        exit_code,
+        duration_ms: started.elapsed().as_millis() as u64,
+        command: cmd_str,
+        output_tail: final_tail,
+        timed_out,
+        cancelled,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

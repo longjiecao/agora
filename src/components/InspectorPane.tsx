@@ -17,10 +17,14 @@ import {
 } from "lucide-react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { api } from "../api";
+import { useI18n } from "../i18n";
 import { logUiSuccess, logUiWarn } from "../logStore";
+import { ArtifactsPanel } from "./ArtifactsPanel";
 import { MeshPanel } from "./MeshPanel";
+import { type DraftReviewComment, VerifyAutoFixBar } from "./VerifyAutoFixBar";
 import type {
   Agent,
+  Artifact,
   CheckpointInfo,
   McpGatewaySnapshot,
   McpServerRecord,
@@ -41,14 +45,21 @@ interface InspectorPaneProps {
   room: Room | null;
   agents: Agent[];
   worktrees: WorktreeRecord[];
+  artifacts: Artifact[];
   skills: SkillRecord[];
   mcpServers: McpServerRecord[];
   meshInfo: MeshInfoPayload | null;
+  roomWorking: boolean;
   width: number;
   onRefreshRoom: () => void;
+  onRefreshArtifacts: () => void;
   onRefreshMesh: () => void;
   onSyncAssets: () => void;
   onSendInlineComment: (agentHandle: string, file: string, line: number, note: string) => void;
+  onDispatchPrompt: (prompt: string) => Promise<void>;
+  onQuoteArtifactToChat: (artifact: Artifact) => void;
+  onPinArtifactToContext: (artifact: Artifact) => void;
+  onJumpToMessage?: (msgId: string) => void;
   onUseSkill: (skillName: string) => void;
   onBindRoomDirectory: () => void;
   onCollapse?: () => void;
@@ -123,19 +134,28 @@ export const InspectorPane = memo(function InspectorPane({
   room,
   agents,
   worktrees,
+  artifacts,
   skills,
   mcpServers,
   meshInfo,
+  roomWorking,
   width,
   onRefreshRoom,
+  onRefreshArtifacts,
   onRefreshMesh,
   onSyncAssets,
   onSendInlineComment,
+  onDispatchPrompt,
+  onQuoteArtifactToChat,
+  onPinArtifactToContext,
+  onJumpToMessage,
   onUseSkill,
   onBindRoomDirectory,
   onCollapse,
 }: InspectorPaneProps) {
-  const [tab, setTab] = useState<"diff" | "assets">("diff");
+  const { tr } = useI18n();
+  const [tab, setTab] = useState<"diff" | "artifacts" | "assets">("diff");
+  const [draftComments, setDraftComments] = useState<DraftReviewComment[]>([]);
   const [agentFilter, setAgentFilter] = useState<string>("all");
   const [assetQuery, setAssetQuery] = useState("");
   const [meshExpanded, setMeshExpanded] = useState(false);
@@ -177,6 +197,9 @@ export const InspectorPane = memo(function InspectorPane({
   // Reset room-scoped transient inspector state whenever switching rooms.
   useEffect(() => {
     setSelectedWtId("main");
+    setDraftComments([]);
+    setCommentTarget(null);
+    setCommentText("");
     setStatusMsg(null);
     setMainDirtyMerge(false);
     setCommentTarget(null);
@@ -399,10 +422,10 @@ export const InspectorPane = memo(function InspectorPane({
   const onlinePeerCount = meshInfo?.nodes.length ?? 0;
 
   function humanScopeLabel(scope: string): { text: string; shared: boolean } {
-    if (scope === "shared") return { text: "全员共享", shared: true };
-    if (scope === "node_only") return { text: "仅本机", shared: false };
+    if (scope === "shared") return { text: tr("全员共享", "Shared"), shared: true };
+    if (scope === "node_only") return { text: tr("仅本机", "Local only"), shared: false };
     if (scope.endsWith("-only")) {
-      return { text: `仅 @${scope.replace(/-only$/, "")}`, shared: false };
+      return { text: tr(`仅 @${scope.replace(/-only$/, "")}`, `Only @${scope.replace(/-only$/, "")}`), shared: false };
     }
     return { text: scope, shared: false };
   }
@@ -418,9 +441,9 @@ export const InspectorPane = memo(function InspectorPane({
       const res = await api.mergeWorktree(room.id, selectedWt.id, true, strategy);
       setStatusMsg(res.message);
       if (res.merged) {
-        logUiSuccess(res.message || "Worktree 变更已合入主分支", { source: "Git" });
+        logUiSuccess(res.message || tr("Worktree 变更已合入主分支", "Worktree changes merged into main"), { source: "Git" });
       } else {
-        logUiWarn(res.message || "合入未完成，请检查冲突或主目录改动", { source: "Git" });
+        logUiWarn(res.message || tr("合入未完成，请检查冲突或主目录改动", "Merge incomplete — check conflicts or main-dir changes"), { source: "Git" });
         if (res.main_dirty) {
           setMainDirtyMerge(true);
         }
@@ -440,7 +463,7 @@ export const InspectorPane = memo(function InspectorPane({
     try {
       const msg = await api.syncWorktreeFromMain(room.id, selectedWt.id);
       setStatusMsg(msg);
-      logUiSuccess(msg || "已同步主目录最新改动到 Worktree", { source: "Git" });
+      logUiSuccess(msg || tr("已同步主目录最新改动到 Worktree", "Synced latest main changes to worktree"), { source: "Git" });
       const d = await api.inspectWorktree(room.id, selectedWt.id);
       setDiff(d);
       onRefreshRoom();
@@ -454,11 +477,11 @@ export const InspectorPane = memo(function InspectorPane({
   async function handleVerify() {
     if (!room || !selectedWt) return;
     setBusy(true);
-    setStatusMsg("正在运行 hermes verify...");
+    setStatusMsg(tr("正在运行 hermes verify...", "Running hermes verify..."));
     try {
       await api.verifyWorktree(room.id, selectedWt.id, true);
-      setStatusMsg("Verify 执行完成");
-      logUiSuccess("Worktree Verify 执行完成", { source: "Git" });
+      setStatusMsg(tr("Verify 执行完成", "Verify complete"));
+      logUiSuccess(tr("Worktree Verify 执行完成", "Worktree verify complete"), { source: "Git" });
       onRefreshRoom();
     } catch (e) {
       setStatusMsg(String(e));
@@ -471,7 +494,7 @@ export const InspectorPane = memo(function InspectorPane({
     if (!skillName.trim() || !skillBody.trim()) return;
     try {
       await api.saveDistilledSkill(skillName.trim(), "shared", skillBody.trim());
-      logUiSuccess(`已保存共享技能「${skillName.trim()}」`, { source: "Assets" });
+      logUiSuccess(tr(`已保存共享技能「${skillName.trim()}」`, `Saved shared skill "${skillName.trim()}"`), { source: "Assets" });
       setSkillModal(false);
       setSkillName("");
       setSkillBody("");
@@ -490,29 +513,44 @@ export const InspectorPane = memo(function InspectorPane({
       <div className="h-[38px] shrink-0 px-2.5 border-b border-[var(--border)] flex items-center gap-1 text-xs">
         <button
           onClick={() => setTab("diff")}
-          className={`px-2.5 py-1 rounded-md font-medium transition ${
+          className={`px-2 py-1 rounded-md font-medium transition ${
             tab === "diff"
               ? "bg-[var(--card)] border border-[var(--border)] text-[var(--fg)]"
               : "text-[var(--muted)] hover:text-[var(--fg)]"
           }`}
         >
-          变更审查
+          {tr("变更审查", "Changes")}
+        </button>
+        <button
+          onClick={() => setTab("artifacts")}
+          className={`px-2 py-1 rounded-md font-medium transition inline-flex items-center gap-1 ${
+            tab === "artifacts"
+              ? "bg-[var(--card)] border border-[var(--border)] text-[var(--fg)]"
+              : "text-[var(--muted)] hover:text-[var(--fg)]"
+          }`}
+        >
+          <span>{tr("产物", "Artifacts")}</span>
+          {artifacts.length > 0 && (
+            <span className="px-1 rounded bg-[var(--primary)]/15 text-[var(--primary)] text-[10px] font-semibold tabular-nums">
+              {artifacts.length}
+            </span>
+          )}
         </button>
         <button
           onClick={() => setTab("assets")}
-          className={`px-2.5 py-1 rounded-md font-medium transition ${
+          className={`px-2 py-1 rounded-md font-medium transition ${
             tab === "assets"
               ? "bg-[var(--card)] border border-[var(--border)] text-[var(--fg)]"
               : "text-[var(--muted)] hover:text-[var(--fg)]"
           }`}
         >
-          MCP 与技能
+          {tr("MCP 与技能", "MCP & Skills")}
         </button>
         {onCollapse && (
           <button
             type="button"
             onClick={onCollapse}
-            title="折叠右侧审查栏"
+            title={tr("折叠右侧审查栏", "Collapse right inspector")}
             className="ml-auto p-1 rounded-md text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--card)] transition"
           >
             <PanelRightClose className="w-3.5 h-3.5" />
@@ -526,7 +564,7 @@ export const InspectorPane = memo(function InspectorPane({
           {remoteDiffs.length > 0 && (
             <div className="p-2.5 rounded-xl border border-[var(--primary)]/50 bg-[var(--card)] space-y-2">
               <div className="font-semibold text-[var(--primary)]">
-                远端电脑回传补丁 ({remoteDiffs.length})
+                {tr(`远端电脑回传补丁 (${remoteDiffs.length})`, `Remote patches returned (${remoteDiffs.length})`)}
               </div>
               {remoteDiffs.map((rd) => (
                 <div
@@ -563,7 +601,7 @@ export const InspectorPane = memo(function InspectorPane({
                     }}
                     className="w-full py-1 rounded bg-[var(--primary)] text-white font-medium hover:opacity-90 disabled:opacity-50"
                   >
-                    应用远端补丁至本机工作区 (git apply)
+                    {tr("应用远端补丁至本机工作区 (git apply)", "Apply remote patch to workspace (git apply)")}
                   </button>
                 </div>
               ))}
@@ -573,15 +611,20 @@ export const InspectorPane = memo(function InspectorPane({
           {/* Workspace Directory Bar (Bind / Change directory anytime) */}
           {room && !room.repo_path ? (
             <div className="p-4 rounded-xl border border-dashed border-[var(--border)] bg-[var(--card)]/60 text-center space-y-2.5">
-              <div className="text-[var(--fg)] font-medium">当前为自由讨论工作区</div>
+              <div className="text-[var(--fg)] font-medium">
+                {tr("当前为自由讨论工作区", "Discussion Workspace")}
+              </div>
               <p className="text-[var(--muted)] leading-relaxed">
-                暂未绑定本地目录，可直接群聊、查资料、讨论方案；需要开始写代码时随时绑定目录即可升级，历史会话完整保留。
+                {tr(
+                  "暂未绑定本地目录，可直接群聊、查资料、讨论方案；需要开始写代码时随时绑定目录即可升级，历史会话完整保留。",
+                  "No local repository bound yet. Chat freely or bind a local folder anytime without losing chat history.",
+                )}
               </p>
               <button
                 onClick={onBindRoomDirectory}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[var(--primary)] text-white font-medium hover:opacity-90"
               >
-                <FolderOpen className="w-3.5 h-3.5" /> 绑定本地目录
+                <FolderOpen className="w-3.5 h-3.5" /> {tr("绑定本地目录", "Bind Local Folder")}
               </button>
             </div>
           ) : (
@@ -601,9 +644,27 @@ export const InspectorPane = memo(function InspectorPane({
                     onClick={onBindRoomDirectory}
                     className="shrink-0 text-[11px] text-[var(--primary)] hover:underline font-medium"
                   >
-                    更换目录
+                    {tr("更换目录", "Change")}
                   </button>
                 </div>
+              )}
+
+              {room && room.repo_path && (
+                <VerifyAutoFixBar
+                  room={room}
+                  agents={agents}
+                  activeWorktreeId={selectedWt ? selectedWt.id : null}
+                  defaultTargetHandle={selectedAgent?.handle ?? agents[0]?.handle ?? null}
+                  currentDiff={selectedWt ? diff : mainDiff}
+                  roomWorking={roomWorking}
+                  draftComments={draftComments}
+                  onRemoveDraftComment={(id) =>
+                    setDraftComments((prev) => prev.filter((c) => c.id !== id))
+                  }
+                  onClearDraftComments={() => setDraftComments([])}
+                  onDispatchPrompt={onDispatchPrompt}
+                  onRefreshRoom={onRefreshRoom}
+                />
               )}
 
               {/* Always-accessible switcher: Main Repo vs Active Worktrees */}
@@ -617,7 +678,7 @@ export const InspectorPane = memo(function InspectorPane({
                         : "border-[var(--border)] text-[var(--muted)] hover:text-[var(--fg)]"
                     }`}
                   >
-                    主目录 ({room.base_branch})
+                    {tr(`主目录 (${room.base_branch})`, `Main (${room.base_branch})`)}
                   </button>
                   {activeWorktrees.map((w) => (
                     <button
@@ -638,7 +699,7 @@ export const InspectorPane = memo(function InspectorPane({
               {!selectedWt ? (
                 room && room.repo_path && !room.base_branch ? (
                   <div className="p-4 rounded-xl border border-dashed border-[var(--border)] text-[var(--muted)] text-center leading-relaxed">
-                    当前目录不是 Git 仓库，Agent 将直接读写该目录中的文件（不启用 Worktree 分支隔离）。
+                    {tr("当前目录不是 Git 仓库，Agent 将直接读写该目录中的文件（不启用 Worktree 分支隔离）。", "Not a Git repo; agents read/write files directly (no worktree branch isolation).")}
                   </div>
                 ) : (
                   <div className="space-y-2.5">
@@ -646,15 +707,15 @@ export const InspectorPane = memo(function InspectorPane({
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-semibold text-[var(--fg)] inline-flex items-center gap-1.5">
                           <GitBranch className="w-3.5 h-3.5 text-[var(--primary)]" />
-                          主目录实时变更 · {room?.base_branch}
+                          {tr(`主目录实时变更 · ${room?.base_branch}`, `Main live changes · ${room?.base_branch}`)}
                         </span>
                         <div className="flex items-center gap-1.5 shrink-0">
                           <button
                             onClick={() => setShowMainCheckpoints((v) => !v)}
-                            title={`主目录安全快照 (${mainCheckpoints.length})`}
+                            title={tr(`主目录安全快照 (${mainCheckpoints.length})`, `Main snapshots (${mainCheckpoints.length})`)}
                             className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--primary)] text-[11px] text-[var(--muted)] hover:text-[var(--fg)]"
                           >
-                            <RotateCcw className="w-3 h-3" /> 快照 ({mainCheckpoints.length})
+                            <RotateCcw className="w-3 h-3" /> {tr(`快照 (${mainCheckpoints.length})`, `Snapshots (${mainCheckpoints.length})`)}
                           </button>
                           <button
                             onClick={() => {
@@ -662,7 +723,7 @@ export const InspectorPane = memo(function InspectorPane({
                               api.inspectMainRepo(room.id).then(setMainDiff).catch(() => {});
                               api.listMainCheckpoints(room.id).then(setMainCheckpoints).catch(() => {});
                             }}
-                            title="刷新主目录变更"
+                            title={tr("刷新主目录变更", "Refresh main changes")}
                             className="p-1 rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--muted)] hover:text-[var(--fg)]"
                           >
                             <RefreshCw className="w-3 h-3" />
@@ -670,16 +731,16 @@ export const InspectorPane = memo(function InspectorPane({
                         </div>
                       </div>
                       <div className="text-[11px] text-[var(--muted)] leading-relaxed">
-                        当前为「主目录直连协同」模式，所有成员实时共享最新代码；每次 CLI 动手前均会自动保存隐藏快照。
+                        {tr("当前为「主目录直连协同」模式，所有成员实时共享最新代码；每次 CLI 动手前均会自动保存隐藏快照。", "Direct main-dir collaboration: everyone shares the latest code in real time; a hidden snapshot is auto-saved before each CLI action.")}
                       </div>
                       {statusMsg && <div className="text-[11px] text-[var(--primary)]">{statusMsg}</div>}
                       {showMainCheckpoints && (
                         <div className="p-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] space-y-1.5">
                           <div className="text-[11px] font-medium text-[var(--fg)]">
-                            主目录时间旅行快照（一键回滚）
+                            {tr("主目录时间旅行快照（一键回滚）", "Main time-travel snapshots (one-click rollback)")}
                           </div>
                           {mainCheckpoints.length === 0 ? (
-                            <div className="text-[11px] text-[var(--muted)]">暂无主目录快照</div>
+                            <div className="text-[11px] text-[var(--muted)]">{tr("暂无主目录快照", "No main snapshots yet")}</div>
                           ) : (
                             <div className="space-y-1 max-h-36 overflow-y-auto scroll-thin">
                               {mainCheckpoints.slice(0, 12).map((cp) => (
@@ -705,7 +766,7 @@ export const InspectorPane = memo(function InspectorPane({
                                     }}
                                     className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] text-[10px] shrink-0"
                                   >
-                                    回滚到此
+                                    {tr("回滚到此", "Roll back here")}
                                   </button>
                                 </div>
                               ))}
@@ -718,13 +779,13 @@ export const InspectorPane = memo(function InspectorPane({
                     <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] overflow-hidden">
                       <div className="px-3 py-2 border-b border-[var(--border)] flex items-center justify-between text-[var(--muted)]">
                         <span className="font-medium text-[var(--fg)]">
-                          主目录变更 ({mainDiff?.files.length ?? 0})
+                          {tr(`主目录变更 (${mainDiff?.files.length ?? 0})`, `Main changes (${mainDiff?.files.length ?? 0})`)}
                         </span>
-                        <span className="text-[11px]">含未提交修改</span>
+                        <span className="text-[11px]">{tr("含未提交修改", "incl. uncommitted changes")}</span>
                       </div>
                       {!mainDiff || mainDiff.files.length === 0 ? (
                         <div className="p-4 text-center text-[var(--muted)]">
-                          主目录工作区干净，暂无未提交改动
+                          {tr("主目录工作区干净，暂无未提交改动", "Main workspace is clean — no uncommitted changes")}
                         </div>
                       ) : (
                         <div className="p-2 space-y-2">
@@ -754,11 +815,16 @@ export const InspectorPane = memo(function InspectorPane({
                                 {sec.lines.slice(0, 120).map((ln, idx) => (
                                   <div
                                     key={idx}
+                                    onClick={() => {
+                                      if (ln.lineNo !== null && (ln.kind === "add" || ln.kind === "del")) {
+                                        setCommentTarget({ file: sec.file, line: ln.lineNo });
+                                      }
+                                    }}
                                     className={`px-2 py-0.5 whitespace-pre ${
                                       ln.kind === "add"
-                                        ? "bg-[#22c55e]/12 text-[#22c55e]"
+                                        ? "bg-[#22c55e]/12 text-[#22c55e] cursor-pointer hover:bg-[#22c55e]/20"
                                         : ln.kind === "del"
-                                          ? "bg-[#ef4444]/12 text-[#f87171]"
+                                          ? "bg-[#ef4444]/12 text-[#f87171] cursor-pointer hover:bg-[#ef4444]/20"
                                           : ln.kind === "meta"
                                             ? "text-[var(--primary)]/80 bg-[var(--card)]/50"
                                             : "text-[var(--muted)]"
@@ -770,6 +836,51 @@ export const InspectorPane = memo(function InspectorPane({
                               </div>
                             </div>
                           ))}
+                          {commentTarget && (
+                            <div className="p-2.5 rounded-lg border border-[var(--primary)] bg-[var(--bg)] font-sans space-y-1.5">
+                              <div className="font-medium text-[11px]">
+                                {commentTarget.file}:{commentTarget.line} {tr("审查意见", "Review Note")}
+                              </div>
+                              <input
+                                value={commentText}
+                                onChange={(e) => setCommentText(e.target.value)}
+                                placeholder={tr("输入修改意见，加入待回抛草稿或立即发送...", "Enter review comment...")}
+                                className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] text-xs focus:outline-none"
+                              />
+                              <div className="flex justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setCommentTarget(null)}
+                                  className="px-2 py-0.5 rounded border border-[var(--border)] text-[var(--muted)]"
+                                >
+                                  {tr("取消", "Cancel")}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={!commentText.trim()}
+                                  onClick={() => {
+                                    const note = commentText.trim();
+                                    if (note) {
+                                      setDraftComments((prev) => [
+                                        ...prev,
+                                        {
+                                          id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                                          file: commentTarget.file,
+                                          line: commentTarget.line,
+                                          note,
+                                        },
+                                      ]);
+                                    }
+                                    setCommentText("");
+                                    setCommentTarget(null);
+                                  }}
+                                  className="px-2 py-0.5 rounded bg-[var(--primary)] text-white disabled:opacity-40"
+                                >
+                                  {tr("加入草稿箱", "Add to Draft")}
+                                </button>
+                              </div>
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
@@ -792,14 +903,14 @@ export const InspectorPane = memo(function InspectorPane({
                           : "bg-[#ef4444]/15 text-[#ef4444]"
                       }`}
                     >
-                      {precheck.can_merge ? "可合并" : "存在冲突"}
+                      {precheck.can_merge ? tr("可合并", "Mergeable") : tr("存在冲突", "Conflicts")}
                     </span>
                   )}
                 </div>
 
                 <div className="flex items-center justify-between text-[var(--muted)]">
                   <span>
-                    目标分支 <code className="text-[var(--fg)]">{room?.base_branch}</code>
+                    {tr("目标分支", "Target branch")} <code className="text-[var(--fg)]">{room?.base_branch}</code>
                   </span>
                   <span
                     className={
@@ -821,12 +932,12 @@ export const InspectorPane = memo(function InspectorPane({
                     className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 rounded-md bg-[var(--primary)] text-white font-medium hover:opacity-90 disabled:opacity-45"
                   >
                     <GitMerge className="w-3.5 h-3.5" />
-                    <span>{selectedWt.status === "merged" ? "已合并" : `合并至 ${room?.base_branch}`}</span>
+                    <span>{selectedWt.status === "merged" ? tr("已合并", "Merged") : tr(`合并至 ${room?.base_branch}`, `Merge to ${room?.base_branch}`)}</span>
                   </button>
                   <button
                     disabled={busy}
                     onClick={handleSyncFromMain}
-                    title="将主目录最新提交与未提交改动热同步到此 Worktree"
+                    title={tr("将主目录最新提交与未提交改动热同步到此 Worktree", "Hot-sync latest main commits and uncommitted changes into this worktree")}
                     className="px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--primary)] text-[var(--muted)] hover:text-[var(--fg)]"
                   >
                     <RefreshCw className="w-3.5 h-3.5" />
@@ -834,7 +945,7 @@ export const InspectorPane = memo(function InspectorPane({
                   <button
                     disabled={busy}
                     onClick={() => setShowCheckpoints((v) => !v)}
-                    title={`本机时间旅行快照 (${checkpoints.length})`}
+                    title={tr(`本机时间旅行快照 (${checkpoints.length})`, `Local snapshots (${checkpoints.length})`)}
                     className="px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 text-[var(--muted)] hover:text-[var(--fg)]"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
@@ -842,14 +953,14 @@ export const InspectorPane = memo(function InspectorPane({
                   <button
                     disabled={busy}
                     onClick={handleVerify}
-                    title="运行 hermes verify"
+                    title={tr("运行 hermes verify", "Run hermes verify")}
                     className="px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 text-[var(--muted)] hover:text-[var(--fg)]"
                   >
                     <ShieldCheck className="w-3.5 h-3.5" />
                   </button>
                   <button
                     onClick={() => openPath(selectedWt.worktree_path).catch((e) => setStatusMsg(String(e)))}
-                    title="在外部资源管理器打开 Worktree"
+                    title={tr("在外部资源管理器打开 Worktree", "Open worktree in file explorer")}
                     className="px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--fg)]/30 text-[var(--muted)] hover:text-[var(--fg)]"
                   >
                     <ExternalLink className="w-3.5 h-3.5" />
@@ -870,7 +981,7 @@ export const InspectorPane = memo(function InspectorPane({
                         setBusy(false);
                       }
                     }}
-                    title="清理并移除此 Worktree 分支视图"
+                    title={tr("清理并移除此 Worktree 分支视图", "Clean up and remove this worktree branch view")}
                     className="px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[#ef4444]/50 text-[var(--muted)] hover:text-[#ef4444]"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -880,7 +991,7 @@ export const InspectorPane = memo(function InspectorPane({
                 {mainDirtyMerge && (
                   <div className="p-2 rounded-lg border border-[#eab308]/50 bg-[#eab308]/10 space-y-1.5">
                     <div className="text-[11px] text-[#eab308] font-medium">
-                      主目录存在未提交改动，请选择闭环合并方式：
+                      {tr("主目录存在未提交改动，请选择闭环合并方式：", "Main dir has uncommitted changes — choose a merge strategy:")}
                     </div>
                     <div className="flex gap-1.5">
                       <button
@@ -888,14 +999,14 @@ export const InspectorPane = memo(function InspectorPane({
                         onClick={() => handleMerge("auto_stash")}
                         className="flex-1 py-1 rounded bg-[var(--primary)] text-white text-[11px] font-medium hover:opacity-90"
                       >
-                        暂存主目录并合并
+                        {tr("暂存主目录并合并", "Stash main & merge")}
                       </button>
                       <button
                         disabled={busy}
                         onClick={() => handleMerge("apply_patch")}
                         className="flex-1 py-1 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] text-[11px] font-medium"
                       >
-                        补丁合入主目录
+                        {tr("补丁合入主目录", "Apply patch to main")}
                       </button>
                     </div>
                   </div>
@@ -904,7 +1015,7 @@ export const InspectorPane = memo(function InspectorPane({
                 {precheck && !precheck.can_merge && room && (
                   <div className="p-2 rounded-lg border border-[#ef4444]/40 bg-[#ef4444]/10 space-y-1.5">
                     <div className="text-[#f87171]">
-                      冲突文件：{precheck.conflicted_files.join(", ") || "存在合并冲突"}
+                      {tr("冲突文件：", "Conflicting files:")} {precheck.conflicted_files.join(", ") || tr("存在合并冲突", "Merge conflict")}
                     </div>
                     <button
                       onClick={async () => {
@@ -914,11 +1025,11 @@ export const InspectorPane = memo(function InspectorPane({
                           room.base_branch,
                           precheck.conflicted_files,
                         );
-                        setStatusMsg("已派发 Agent 执行自动 Rebase 解冲突");
+                        setStatusMsg(tr("已派发 Agent 执行自动 Rebase 解冲突", "Dispatched agent to auto-rebase and resolve conflicts"));
                       }}
                       className="w-full py-1 rounded bg-[#ef4444] text-white font-medium hover:opacity-90"
                     >
-                      派 @{selectedAgent?.handle ?? agents[0]?.handle ?? "agent"} 自动 Rebase 解冲突
+                      {tr("派", "Dispatch")} @{selectedAgent?.handle ?? agents[0]?.handle ?? "agent"} {tr("自动 Rebase 解冲突", "to auto-rebase and resolve conflicts")}
                     </button>
                   </div>
                 )}
@@ -926,10 +1037,10 @@ export const InspectorPane = memo(function InspectorPane({
                 {showCheckpoints && room && (
                   <div className="p-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] space-y-1.5">
                     <div className="font-medium text-[var(--fg)]">
-                      本机通用快照 ({checkpoints.length})
+                      {tr(`本机通用快照 (${checkpoints.length})`, `Local snapshots (${checkpoints.length})`)}
                     </div>
                     {checkpoints.length === 0 ? (
-                      <div className="text-[var(--muted)]">暂无快照（每次派活前后自动生成）</div>
+                      <div className="text-[var(--muted)]">{tr("暂无快照（每次派活前后自动生成）", "No snapshots (auto-created before/after each dispatch)")}</div>
                     ) : (
                       checkpoints.slice(0, 6).map((cp) => (
                         <div
@@ -949,7 +1060,7 @@ export const InspectorPane = memo(function InspectorPane({
                             }}
                             className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] shrink-0"
                           >
-                            回滚
+                            {tr("回滚", "Roll back")}
                           </button>
                         </div>
                       ))
@@ -968,14 +1079,14 @@ export const InspectorPane = memo(function InspectorPane({
               <div className="flex-1 min-h-0 rounded-xl border border-[var(--border)] bg-[var(--card)] flex flex-col overflow-hidden">
                 <div className="px-2.5 py-2 border-b border-[var(--border)] bg-[var(--bg)] flex items-center justify-between">
                   <span className="font-medium">
-                    文件变更 ({diff?.files.length ?? 0})
+                    {tr(`文件变更 (${diff?.files.length ?? 0})`, `File changes (${diff?.files.length ?? 0})`)}
                   </span>
-                  <span className="text-[var(--muted)]">点击代码行批注</span>
+                  <span className="text-[var(--muted)]">{tr("点击代码行批注", "Click a code line to comment")}</span>
                 </div>
                 <div className="flex-1 p-2 font-mono text-xs space-y-2 overflow-y-auto scroll-thin">
                   {parsedSections.length === 0 ? (
                     <div className="text-center font-sans text-[var(--muted)] py-6">
-                      暂无未合并的代码改动
+                      {tr("暂无未合并的代码改动", "No unmerged code changes")}
                     </div>
                   ) : (
                     parsedSections.map((sec) => (
@@ -1000,7 +1111,7 @@ export const InspectorPane = memo(function InspectorPane({
                               }}
                               className="font-sans text-[11px] font-normal px-1.5 py-0.5 rounded border border-[var(--border)] text-[var(--muted)] hover:text-[var(--fg)] shrink-0"
                             >
-                              撤销此文件
+                              {tr("撤销此文件", "Revert this file")}
                             </button>
                           )}
                         </div>
@@ -1033,13 +1144,13 @@ export const InspectorPane = memo(function InspectorPane({
                   {commentTarget && (
                     <div className="p-2.5 rounded-lg border border-[var(--primary)] bg-[var(--bg)] font-sans space-y-1.5">
                       <div className="font-medium">
-                        {commentTarget.file}:{commentTarget.line} 批注 → @
+                        {commentTarget.file}:{commentTarget.line} {tr("批注 → @", "Comment → @")}
                         {selectedAgent?.handle ?? agents[0]?.handle ?? "agent"}
                       </div>
                       <input
                         value={commentText}
                         onChange={(e) => setCommentText(e.target.value)}
-                        placeholder="输入修改意见，直接发回返工..."
+                        placeholder={tr("输入修改意见，直接发回返工...", "Type revision feedback to send back...")}
                         className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] text-xs focus:outline-none"
                       />
                       <div className="flex justify-end gap-1.5">
@@ -1047,7 +1158,29 @@ export const InspectorPane = memo(function InspectorPane({
                           onClick={() => setCommentTarget(null)}
                           className="px-2 py-0.5 rounded border border-[var(--border)] text-[var(--muted)]"
                         >
-                          取消
+                          {tr("取消", "Cancel")}
+                        </button>
+                        <button
+                          disabled={!commentText.trim()}
+                          onClick={() => {
+                            const note = commentText.trim();
+                            if (note) {
+                              setDraftComments((prev) => [
+                                ...prev,
+                                {
+                                  id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                                  file: commentTarget.file,
+                                  line: commentTarget.line,
+                                  note,
+                                },
+                              ]);
+                            }
+                            setCommentText("");
+                            setCommentTarget(null);
+                          }}
+                          className="px-2 py-0.5 rounded border border-[var(--primary)]/50 text-[var(--primary)] hover:bg-[var(--primary)]/10 disabled:opacity-40"
+                        >
+                          {tr("加入草稿", "Add Draft")}
                         </button>
                         <button
                           disabled={!commentText.trim()}
@@ -1065,7 +1198,7 @@ export const InspectorPane = memo(function InspectorPane({
                           }}
                           className="px-2 py-0.5 rounded bg-[var(--primary)] text-white disabled:opacity-40"
                         >
-                          提交批注
+                          {tr("立即发送", "Send Now")}
                         </button>
                       </div>
                     </div>
@@ -1077,6 +1210,15 @@ export const InspectorPane = memo(function InspectorPane({
             </>
           )}
         </div>
+      ) : tab === "artifacts" ? (
+        <ArtifactsPanel
+          room={room}
+          artifacts={artifacts}
+          onRefreshArtifacts={onRefreshArtifacts}
+          onQuoteArtifactToChat={onQuoteArtifactToChat}
+          onPinToRoomContext={onPinArtifactToContext}
+          onJumpToMessage={onJumpToMessage}
+        />
       ) : (
         /* Tab 2: Agent Capability Panel (Per-Agent Filter + Search + MCP Tools + Skills + Collapsible Cross-Machine) */
         <div className="flex-1 min-h-0 p-2.5 space-y-2.5 overflow-y-auto scroll-thin text-xs">
@@ -1091,7 +1233,7 @@ export const InspectorPane = memo(function InspectorPane({
                     : "border-[var(--border)] bg-[var(--card)] text-[var(--muted)] hover:text-[var(--fg)]"
                 }`}
               >
-                全部
+                {tr("全部", "All")}
               </button>
               {agents.map((a) => {
                 const key = a.handle.toLowerCase();
@@ -1118,7 +1260,7 @@ export const InspectorPane = memo(function InspectorPane({
                     : "border-[var(--border)] bg-[var(--card)] text-[var(--muted)] hover:text-[var(--fg)]"
                 }`}
               >
-                全员共享
+                {tr("全员共享", "Shared")}
               </button>
             </div>
             <div className="relative">
@@ -1126,7 +1268,7 @@ export const InspectorPane = memo(function InspectorPane({
               <input
                 value={assetQuery}
                 onChange={(e) => setAssetQuery(e.target.value)}
-                placeholder="搜索 Skill 技能或 MCP 工具..."
+                placeholder={tr("搜索 Skill 技能或 MCP 工具...", "Search skills or MCP tools...")}
                 className="w-full pl-8 pr-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] text-xs focus:outline-none focus:border-[var(--primary)]"
               />
             </div>
@@ -1137,7 +1279,7 @@ export const InspectorPane = memo(function InspectorPane({
             <div className="flex items-center justify-between">
               <span className="font-semibold inline-flex items-center gap-1.5">
                 <Plug className="w-3.5 h-3.5 text-[var(--primary)]" />
-                MCP 工具 ({filteredMcps.length})
+                {tr(`MCP 工具 (${filteredMcps.length})`, `MCP tools (${filteredMcps.length})`)}
               </span>
               <button
                 onClick={async () => {
@@ -1149,7 +1291,7 @@ export const InspectorPane = memo(function InspectorPane({
                 }}
                 className="text-[var(--muted)] hover:text-[var(--fg)] inline-flex items-center gap-1"
               >
-                <RefreshCw className="w-3 h-3" /> 同步
+                <RefreshCw className="w-3 h-3" /> {tr("同步", "Sync")}
               </button>
             </div>
 
@@ -1159,8 +1301,8 @@ export const InspectorPane = memo(function InspectorPane({
               {filteredMcps.length === 0 ? (
                 <div className="text-[11px] leading-relaxed">
                   {agentFilter === "all"
-                    ? "未在各客户端配置文件中检测到第三方 MCP 服务，可点击「同步」重新扫描。"
-                    : `当前筛选（@${agentFilter}）下暂无外部 MCP 配置。`}
+                    ? tr("未在各客户端配置文件中检测到第三方 MCP 服务，可点击「同步」重新扫描。", "No third-party MCP services found in client config files — click Sync to rescan.")
+                    : tr(`当前筛选（@${agentFilter}）下暂无外部 MCP 配置。`, `No external MCP config under the current filter (@${agentFilter}).`)}
                 </div>
               ) : (
                 filteredMcps.map((m) => (
@@ -1178,7 +1320,7 @@ export const InspectorPane = memo(function InspectorPane({
                             key={owner}
                             className="px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--border)] text-[10px] text-[var(--fg)]/80"
                           >
-                            {owner === "*" ? "通用" : `@${owner}`}
+                            {owner === "*" ? tr("通用", "Universal") : `@${owner}`}
                           </span>
                         ))}
                       </div>
@@ -1188,23 +1330,23 @@ export const InspectorPane = memo(function InspectorPane({
                     )}
                     <div className="flex items-center justify-between gap-1.5">
                       <span className="text-[10px] text-[var(--muted)] tabular-nums">
-                        {m.transport} · {m.tools.length} 个工具
+                        {tr(`${m.transport} · ${m.tools.length} 个工具`, `${m.transport} · ${m.tools.length} tools`)}
                       </span>
                       <div className="flex items-center gap-1">
                         <button
                           onClick={async () => {
                             try {
-                              setMcpHint(`正在探测 ${m.id} 工具列表...`);
+                              setMcpHint(tr(`正在探测 ${m.id} 工具列表...`, `Probing ${m.id} tool list...`));
                               const tools = await api.mcpProbeServer(m.id);
-                              setMcpHint(`${m.id} 探测成功：发现 ${tools.length} 个工具`);
+                              setMcpHint(tr(`${m.id} 探测成功：发现 ${tools.length} 个工具`, `${m.id} probed: found ${tools.length} tools`));
                               setMcpGw(await api.mcpGatewaySnapshot());
                             } catch (e) {
-                              setMcpHint(`探测失败: ${String(e)}`);
+                              setMcpHint(tr(`探测失败: ${String(e)}`, `Probe failed: ${String(e)}`));
                             }
                           }}
                           className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--fg)]/30 text-[10px]"
                         >
-                          探测
+                          {tr("探测", "Probe")}
                         </button>
                         {(onlinePeerCount > 0 || m.exposed) && (
                           <button
@@ -1214,7 +1356,7 @@ export const InspectorPane = memo(function InspectorPane({
                                 setMcpHint(msg);
                                 setMcpGw(await api.mcpGatewaySnapshot());
                               } catch (e) {
-                                setMcpHint(`操作失败: ${String(e)}`);
+                                setMcpHint(tr(`操作失败: ${String(e)}`, `Operation failed: ${String(e)}`));
                               }
                             }}
                             className={`px-2 py-0.5 rounded text-[10px] border ${
@@ -1223,7 +1365,7 @@ export const InspectorPane = memo(function InspectorPane({
                                 : "border-[var(--border)] bg-[var(--card)] text-[var(--muted)]"
                             }`}
                           >
-                            {m.exposed ? "允许跨机" : "仅本机"}
+                            {m.exposed ? tr("允许跨机", "Cross-machine") : tr("仅本机", "Local only")}
                           </button>
                         )}
                       </div>
@@ -1234,14 +1376,14 @@ export const InspectorPane = memo(function InspectorPane({
             </div>
 
             <div className="text-[10px] text-[var(--muted)]/80">
-              仅展示配置文件中已注册的外部 MCP（IDE 内置工具不在此列）
+              {tr("仅展示配置文件中已注册的外部 MCP（IDE 内置工具不在此列）", "Shows only external MCP registered in config files (built-in IDE tools excluded)")}
             </div>
 
             {/* Remote MCP Catalog (shown only when remote nodes expose MCP servers) */}
             {(mcpGw?.remote_nodes.length ?? 0) > 0 && (
               <div className="pt-2 border-t border-[var(--border)] space-y-1.5">
                 <div className="font-medium text-[var(--fg)]">
-                  远端节点 MCP 目录（原地运行 + 代理调用）
+                  {tr("远端节点 MCP 目录（原地运行 + 代理调用）", "Remote node MCP catalog (run in place + proxy call)")}
                 </div>
                 {mcpGw!.remote_nodes.map((rn) => (
                   <div
@@ -1249,12 +1391,12 @@ export const InspectorPane = memo(function InspectorPane({
                     className="p-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] space-y-1.5"
                   >
                     <div className="font-mono text-[11px] text-[var(--primary)]">
-                      {rn.node_name} ({rn.entries.length} 个已暴露服务)
+                      {tr(`${rn.node_name} (${rn.entries.length} 个已暴露服务)`, `${rn.node_name} (${rn.entries.length} exposed services)`)}
                     </div>
                     {rn.entries.map((ent) => (
                       <div key={ent.server_id} className="space-y-1 pl-1 border-l border-[var(--border)]">
                         <div className="font-mono text-[var(--fg)]">
-                          {rn.node_name}:{ent.server_id} ({ent.tools.length} 工具)
+                          {tr(`${rn.node_name}:${ent.server_id} (${ent.tools.length} 工具)`, `${rn.node_name}:${ent.server_id} (${ent.tools.length} tools)`)}
                         </div>
                         <div className="flex flex-wrap gap-1">
                           {ent.tools.slice(0, 6).map((t) => (
@@ -1279,7 +1421,7 @@ export const InspectorPane = memo(function InspectorPane({
                                   return;
                                 }
                                 try {
-                                  setMcpCallOutput(`正在代理调用 ${rn.node_name}:${ent.server_id}/${t.name}...`);
+                                  setMcpCallOutput(tr(`正在代理调用 ${rn.node_name}:${ent.server_id}/${t.name}...`, `Proxying call to ${rn.node_name}:${ent.server_id}/${t.name}...`));
                                   const res = await api.mcpProxyCall(
                                     rn.node_id,
                                     ent.server_id,
@@ -1289,7 +1431,7 @@ export const InspectorPane = memo(function InspectorPane({
                                   );
                                   setMcpCallOutput(JSON.stringify(res, null, 2));
                                 } catch (e) {
-                                  setMcpCallOutput(`代理调用失败: ${String(e)}`);
+                                  setMcpCallOutput(tr(`代理调用失败: ${String(e)}`, `Proxy call failed: ${String(e)}`));
                                 }
                               }}
                               className="px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] font-mono text-[10px]"
@@ -1303,7 +1445,7 @@ export const InspectorPane = memo(function InspectorPane({
                     {rn.templates.length > 0 && (
                       <div className="pt-1 border-t border-[var(--border)]/60 space-y-1">
                         <div className="text-[10px] text-[var(--muted)]">
-                          可复用无状态模板（密钥留本地）：
+                          {tr("可复用无状态模板（密钥留本地）：", "Reusable stateless templates (keys stay local):")}
                         </div>
                         <div className="flex flex-wrap gap-1">
                           {rn.templates.map((tpl) => (
@@ -1323,12 +1465,12 @@ export const InspectorPane = memo(function InspectorPane({
                                   setMcpGw(await api.mcpGatewaySnapshot());
                                   onSyncAssets();
                                 } catch (e) {
-                                  setMcpHint(`导入失败: ${String(e)}`);
+                                  setMcpHint(tr(`导入失败: ${String(e)}`, `Import failed: ${String(e)}`));
                                 }
                               }}
                               className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] text-[10px]"
                             >
-                              + 导入 {tpl.server_id}
+                              {tr(`+ 导入 ${tpl.server_id}`, `+ Import ${tpl.server_id}`)}
                             </button>
                           ))}
                         </div>
@@ -1342,12 +1484,12 @@ export const InspectorPane = memo(function InspectorPane({
             {pendingTemplate && (
               <div className="p-2.5 rounded-lg border border-[var(--primary)] bg-[var(--bg)] space-y-2">
                 <div className="flex items-center justify-between text-[11px] font-medium">
-                  <span>导入无状态模板「{pendingTemplate.server_id}」（密钥仅存本地）</span>
+                  <span>{tr(`导入无状态模板「${pendingTemplate.server_id}」（密钥仅存本地）`, `Import stateless template "${pendingTemplate.server_id}" (key stays local)`)}</span>
                   <button
                     onClick={() => setPendingTemplate(null)}
                     className="text-[var(--muted)] hover:text-[var(--fg)]"
                   >
-                    取消
+                    {tr("取消", "Cancel")}
                   </button>
                 </div>
                 <div className="space-y-1.5">
@@ -1360,7 +1502,7 @@ export const InspectorPane = memo(function InspectorPane({
                         onChange={(e) =>
                           setTemplateEnvValues((prev) => ({ ...prev, [k]: e.target.value }))
                         }
-                        placeholder={`输入本地 ${k}`}
+                        placeholder={tr(`输入本地 ${k}`, `Enter local ${k}`)}
                         className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] font-mono text-[11px] focus:outline-none"
                       />
                     </div>
@@ -1376,12 +1518,12 @@ export const InspectorPane = memo(function InspectorPane({
                         setMcpGw(await api.mcpGatewaySnapshot());
                         onSyncAssets();
                       } catch (e) {
-                        setMcpHint(`导入失败: ${String(e)}`);
+                        setMcpHint(tr(`导入失败: ${String(e)}`, `Import failed: ${String(e)}`));
                       }
                     }}
                     className="px-2.5 py-1 rounded bg-[var(--primary)] text-white text-[11px] font-medium"
                   >
-                    确认写入本地配置
+                    {tr("确认写入本地配置", "Confirm & write local config")}
                   </button>
                 </div>
               </div>
@@ -1391,13 +1533,13 @@ export const InspectorPane = memo(function InspectorPane({
               <div className="p-2.5 rounded-lg border border-[var(--primary)] bg-[var(--bg)] space-y-2">
                 <div className="flex items-center justify-between text-[11px] font-medium">
                   <span className="truncate">
-                    调用 {pendingProxyTool.nodeName}:{pendingProxyTool.serverId}/{pendingProxyTool.tool.name}
+                    {tr(`调用 ${pendingProxyTool.nodeName}:${pendingProxyTool.serverId}/${pendingProxyTool.tool.name}`, `Call ${pendingProxyTool.nodeName}:${pendingProxyTool.serverId}/${pendingProxyTool.tool.name}`)}
                   </span>
                   <button
                     onClick={() => setPendingProxyTool(null)}
                     className="text-[var(--muted)] hover:text-[var(--fg)] shrink-0"
                   >
-                    取消
+                    {tr("取消", "Cancel")}
                   </button>
                 </div>
                 <textarea
@@ -1413,7 +1555,7 @@ export const InspectorPane = memo(function InspectorPane({
                         const parsed = JSON.parse(proxyArgsJson || "{}") as Record<string, unknown>;
                         const tgt = pendingProxyTool;
                         setPendingProxyTool(null);
-                        setMcpCallOutput(`正在代理调用 ${tgt.nodeName}:${tgt.serverId}/${tgt.tool.name}...`);
+                        setMcpCallOutput(tr(`正在代理调用 ${tgt.nodeName}:${tgt.serverId}/${tgt.tool.name}...`, `Proxying call to ${tgt.nodeName}:${tgt.serverId}/${tgt.tool.name}...`));
                         const res = await api.mcpProxyCall(
                           tgt.nodeId,
                           tgt.serverId,
@@ -1423,12 +1565,12 @@ export const InspectorPane = memo(function InspectorPane({
                         );
                         setMcpCallOutput(JSON.stringify(res, null, 2));
                       } catch (e) {
-                        setMcpCallOutput(`代理调用失败: ${String(e)}`);
+                        setMcpCallOutput(tr(`代理调用失败: ${String(e)}`, `Proxy call failed: ${String(e)}`));
                       }
                     }}
                     className="px-2.5 py-1 rounded bg-[var(--primary)] text-white text-[11px] font-medium"
                   >
-                    执行远程工具
+                    {tr("执行远程工具", "Run remote tool")}
                   </button>
                 </div>
               </div>
@@ -1437,8 +1579,8 @@ export const InspectorPane = memo(function InspectorPane({
             {mcpCallOutput && (
               <div className="p-2 rounded border border-[var(--border)] bg-[var(--bg)] space-y-1">
                 <div className="flex items-center justify-between text-[10px] text-[var(--muted)]">
-                  <span>远程 MCP 代理调用返回</span>
-                  <button onClick={() => setMcpCallOutput(null)}>关闭</button>
+                  <span>{tr("远程 MCP 代理调用返回", "Remote MCP proxy call result")}</span>
+                  <button onClick={() => setMcpCallOutput(null)}>{tr("关闭", "Close")}</button>
                 </div>
                 <pre className="font-mono text-[10px] max-h-28 overflow-auto whitespace-pre-wrap">
                   {mcpCallOutput}
@@ -1452,7 +1594,7 @@ export const InspectorPane = memo(function InspectorPane({
             <div className="flex items-center justify-between">
               <span className="font-semibold inline-flex items-center gap-1.5">
                 <Sparkles className="w-3.5 h-3.5 text-[var(--primary)]" />
-                Skill 技能库 ({filteredSkills.length})
+                {tr(`Skill 技能库 (${filteredSkills.length})`, `Skill library (${filteredSkills.length})`)}
               </span>
               <button
                 onClick={async () => {
@@ -1470,7 +1612,7 @@ export const InspectorPane = memo(function InspectorPane({
                 }}
                 className="text-[var(--primary)] hover:underline font-medium"
               >
-                + 从群聊提炼
+                {tr("+ 从群聊提炼", "+ Distill from chat")}
               </button>
             </div>
 
@@ -1481,21 +1623,21 @@ export const InspectorPane = memo(function InspectorPane({
                 <input
                   value={skillName}
                   onChange={(e) => setSkillName(e.target.value)}
-                  placeholder="技能名 (如 rust-worktree-ops)"
+                  placeholder={tr("技能名 (如 rust-worktree-ops)", "Skill name (e.g. rust-worktree-ops)")}
                   className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] text-xs focus:outline-none"
                 />
                 <textarea
                   rows={3}
                   value={skillBody}
                   onChange={(e) => setSkillBody(e.target.value)}
-                  placeholder="输入 SKILL.md 内容（将自动写入本机共享技能库并挂载至已接入 Agent）..."
+                  placeholder={tr("输入 SKILL.md 内容（将自动写入本机共享技能库并挂载至已接入 Agent）...", "Enter SKILL.md content (auto-saved to the local shared skill library and mounted to connected agents)...")}
                   className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] text-xs focus:outline-none"
                 />
                 <button
                   onClick={handleSaveSkill}
                   className="w-full py-1 rounded bg-[var(--primary)] text-white inline-flex items-center justify-center gap-1"
                 >
-                  <Check className="w-3.5 h-3.5" /> 写入共享技能库
+                  <Check className="w-3.5 h-3.5" /> {tr("写入共享技能库", "Write to shared skill library")}
                 </button>
               </div>
             )}
@@ -1503,7 +1645,7 @@ export const InspectorPane = memo(function InspectorPane({
             <div className="space-y-1.5 max-h-[320px] overflow-y-auto scroll-thin">
               {filteredSkills.length === 0 ? (
                 <div className="text-[11px] text-[var(--muted)] py-2 text-center">
-                  没有匹配的 Skill 技能
+                  {tr("没有匹配的 Skill 技能", "No matching skills")}
                 </div>
               ) : (
                 filteredSkills.map((s) => {
@@ -1518,27 +1660,27 @@ export const InspectorPane = memo(function InspectorPane({
                         <div className="flex items-center gap-1 shrink-0">
                           <button
                             onClick={() => onUseSkill(s.name)}
-                            title="填入底部输入框，立即在群聊中调用此技能"
+                            title={tr("填入底部输入框，立即在群聊中调用此技能", "Fill into the input box to call this skill in chat")}
                             className="hidden group-hover:inline-flex px-1.5 py-0.5 rounded bg-[var(--primary)] text-white text-[10px] font-medium"
                           >
-                            使用
+                            {tr("使用", "Use")}
                           </button>
                           {!badge.shared && s.scope !== "node_only" && (
                             <button
                               onClick={async () => {
                                 try {
                                   await api.promoteSkillToShared(s.name, room?.id ?? null);
-                                  setSkillSyncHint(`已将「${s.name}」设为全员共享技能`);
+                                  setSkillSyncHint(tr(`已将「${s.name}」设为全员共享技能`, `Set "${s.name}" as a shared skill`));
                                   setTimeout(() => setSkillSyncHint(null), 3000);
                                   onSyncAssets();
                                 } catch (e) {
-                                  setSkillSyncHint(`共享失败: ${String(e)}`);
+                                  setSkillSyncHint(tr(`共享失败: ${String(e)}`, `Share failed: ${String(e)}`));
                                 }
                               }}
-                              title="复制到本机共享技能库，供所有 Agent 共同使用"
+                              title={tr("复制到本机共享技能库，供所有 Agent 共同使用", "Copy to the local shared skill library for all agents")}
                               className="hidden group-hover:inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] text-[10px] text-[var(--muted)] hover:text-[var(--fg)]"
                             >
-                              <Share2 className="w-2.5 h-2.5" /> 共享
+                              <Share2 className="w-2.5 h-2.5" /> {tr("共享", "Share")}
                             </button>
                           )}
                           <span
@@ -1577,7 +1719,7 @@ export const InspectorPane = memo(function InspectorPane({
               <div className="pt-2 border-t border-[var(--border)] space-y-1.5">
                 <div className="flex items-center justify-between">
                   <span className="font-medium text-[var(--fg)]">
-                    跨机 Skill 对比与同步 ({skillDiffs.length})
+                    {tr(`跨机 Skill 对比与同步 (${skillDiffs.length})`, `Cross-machine skill diff & sync (${skillDiffs.length})`)}
                   </span>
                   <button
                     onClick={() =>
@@ -1588,12 +1730,12 @@ export const InspectorPane = memo(function InspectorPane({
                     }
                     className="text-[var(--muted)] hover:text-[var(--fg)] inline-flex items-center gap-1"
                   >
-                    <RefreshCw className="w-3 h-3" /> 刷新
+                    <RefreshCw className="w-3 h-3" /> {tr("刷新", "Refresh")}
                   </button>
                 </div>
                 {skillDiffs.length === 0 ? (
                   <div className="text-[var(--muted)]">
-                    连接其他机器的 Agora 后自动上报 Skill 清单并按 hash 对比差量
+                    {tr("连接其他机器的 Agora 后自动上报 Skill 清单并按 hash 对比差量", "Connecting other Agora nodes auto-reports skill manifests and diffs them by hash")}
                   </div>
                 ) : (
                   <div className="space-y-1.5 max-h-[200px] overflow-y-auto scroll-thin">
@@ -1620,21 +1762,21 @@ export const InspectorPane = memo(function InspectorPane({
                             }`}
                           >
                             {d.status === "conflict"
-                              ? "同名冲突"
+                              ? tr("同名冲突", "Name conflict")
                               : d.status === "remote_only"
-                                ? `仅 ${d.remote_node_name}`
+                                ? tr(`仅 ${d.remote_node_name}`, `Only ${d.remote_node_name}`)
                                 : d.status === "local_only"
-                                  ? "仅本机"
+                                  ? tr("仅本机", "Local only")
                                   : d.status === "node_exclusive"
-                                    ? "机器专属(隔离)"
-                                    : "已同步"}
+                                    ? tr("机器专属(隔离)", "Machine-exclusive (isolated)")
+                                    : tr("已同步", "Synced")}
                           </span>
                         </div>
                         <div className="flex items-center gap-1.5 flex-wrap">
                           {d.status === "remote_only" && (
                             <button
                               disabled={Boolean(room?.local_only)}
-                              title={room?.local_only ? "当前房间已开启「仅限本机」，禁止跨机拉取 Skill" : undefined}
+                              title={room?.local_only ? tr("当前房间已开启「仅限本机」，禁止跨机拉取 Skill", "Room is local-only — cross-machine skill pull disabled") : undefined}
                               onClick={async () => {
                                 try {
                                   await api.pullRemoteSkill(
@@ -1643,7 +1785,7 @@ export const InspectorPane = memo(function InspectorPane({
                                     null,
                                     room?.id ?? null,
                                   );
-                                  setSkillSyncHint(`已从 ${d.remote_node_name} 拉取并挂载 ${d.name}`);
+                                  setSkillSyncHint(tr(`已从 ${d.remote_node_name} 拉取并挂载 ${d.name}`, `Pulled and mounted ${d.name} from ${d.remote_node_name}`));
                                   onSyncAssets();
                                 } catch (e) {
                                   setSkillSyncHint(String(e));
@@ -1651,13 +1793,13 @@ export const InspectorPane = memo(function InspectorPane({
                               }}
                               className="px-2 py-0.5 rounded bg-[var(--primary)] text-white text-[11px] disabled:opacity-45 disabled:cursor-not-allowed"
                             >
-                              拉取到本机
+                              {tr("拉取到本机", "Pull to this machine")}
                             </button>
                           )}
                           {d.status === "local_only" && (
                             <button
                               disabled={Boolean(room?.local_only)}
-                              title={room?.local_only ? "当前房间已开启「仅限本机」，禁止跨机推送 Skill" : undefined}
+                              title={room?.local_only ? tr("当前房间已开启「仅限本机」，禁止跨机推送 Skill", "Room is local-only — cross-machine skill push disabled") : undefined}
                               onClick={async () => {
                                 try {
                                   const msg = await api.pushLocalSkill(
@@ -1677,13 +1819,13 @@ export const InspectorPane = memo(function InspectorPane({
                               }}
                               className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] text-[11px] disabled:opacity-45 disabled:cursor-not-allowed"
                             >
-                            推送至 {d.remote_node_name}
+                            {tr(`推送至 ${d.remote_node_name}`, `Push to ${d.remote_node_name}`)}
                           </button>
                         )}
                         {d.status === "conflict" && (
                           <button
                             disabled={Boolean(room?.local_only)}
-                            title={room?.local_only ? "当前房间已开启「仅限本机」，禁止跨机对比 Skill" : undefined}
+                            title={room?.local_only ? tr("当前房间已开启「仅限本机」，禁止跨机对比 Skill", "Room is local-only — cross-machine skill compare disabled") : undefined}
                             onClick={async () => {
                               try {
                                 const cmp = await api.compareRemoteSkill(
@@ -1699,7 +1841,7 @@ export const InspectorPane = memo(function InspectorPane({
                             }}
                             className="px-2 py-0.5 rounded border border-[#f59e0b]/45 bg-[#f59e0b]/15 text-[var(--fg)] hover:bg-[#f59e0b]/25 text-[11px] disabled:opacity-45 disabled:cursor-not-allowed"
                           >
-                            对比 Diff & 合并
+                            {tr("对比 Diff & 合并", "Compare diff & merge")}
                           </button>
                         )}
                       </div>
@@ -1712,13 +1854,13 @@ export const InspectorPane = memo(function InspectorPane({
                 <div className="p-2 rounded-lg border border-[#f59e0b]/50 bg-[var(--bg)] space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-mono font-medium text-[var(--fg)] min-w-0 truncate">
-                      {skillCompare.name} · 本机 vs {skillCompare.remote_node_name}
+                      {tr(`${skillCompare.name} · 本机 vs ${skillCompare.remote_node_name}`, `${skillCompare.name} · local vs ${skillCompare.remote_node_name}`)}
                     </span>
                     <button
                       onClick={() => setSkillCompare(null)}
                       className="text-[var(--muted)] hover:text-[var(--fg)] shrink-0"
                     >
-                      关闭
+                      {tr("关闭", "Close")}
                     </button>
                   </div>
                   <pre className="p-2 rounded bg-[var(--card)] border border-[var(--border)] font-mono text-[10px] max-h-32 overflow-auto whitespace-pre-wrap">
@@ -1741,7 +1883,7 @@ export const InspectorPane = memo(function InspectorPane({
                             mergedSkillDraft,
                             room?.id ?? null,
                           );
-                          setSkillSyncHint(`已保存合并后的 ${skillCompare.name} 至本机共享库`);
+                          setSkillSyncHint(tr(`已保存合并后的 ${skillCompare.name} 至本机共享库`, `Saved merged ${skillCompare.name} to the local shared library`));
                           setSkillCompare(null);
                           onSyncAssets();
                         } catch (e) {
@@ -1750,7 +1892,7 @@ export const InspectorPane = memo(function InspectorPane({
                       }}
                       className="px-2 py-1 rounded bg-[var(--primary)] text-white text-[11px] disabled:opacity-45"
                     >
-                      保存合并版
+                      {tr("保存合并版", "Save merged version")}
                     </button>
                     <button
                       disabled={Boolean(room?.local_only)}
@@ -1774,7 +1916,7 @@ export const InspectorPane = memo(function InspectorPane({
                       }}
                       className="px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] text-[11px] disabled:opacity-45"
                     >
-                      以本机覆盖远端
+                      {tr("以本机覆盖远端", "Overwrite remote with local")}
                     </button>
                   </div>
                 </div>

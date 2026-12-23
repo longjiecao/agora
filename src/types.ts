@@ -30,6 +30,7 @@ export interface Room {
   pinned_context?: string;
   cold_start_context_limit?: number;
   run_budget_secs?: number;
+  verify_command?: string;
   worktree_env_files: string[];
   local_only: boolean;
   status: RoomStatus;
@@ -453,3 +454,40 @@ export type HubEvent =
   | { type: "usage_updated"; summary: UsageSummary }
   | { type: "nodes_updated" }
   | { type: "log_entry"; entry: LogEntry };
+
+export interface VerifyResult {
+  passed: boolean;
+  exit_code: number;
+  duration_ms: number;
+  command: string;
+  output_tail: string;
+  timed_out: boolean;
+  cancelled: boolean;
+}
+
+export type ArtifactKind = "doc" | "code" | "diagram" | "table";
+
+export interface Artifact {
+  id: string;
+  room_id: string;
+  title: string;
+  kind: ArtifactKind | string;
+  pinned: boolean;
+  active_version: number;
+  latest_content: string;
+  author_handle: string;
+  source_msg_id: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ArtifactRevision {
+  id: string;
+  artifact_id: string;
+  version: number;
+  content: string;
+  author_handle: string;
+  source_msg_id: string | null;
+  note: string;
+  created_at: number;
+}

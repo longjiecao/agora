@@ -13,9 +13,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
-    adapter, new_id, now_ms, Agent, AgentStatus, AuthorizedPeerInfo, ChainStatus, CollabMode,
-    DispatchPlan, MeshSettings, Message, MsgType, RemoteNodeProfile, Room, RoomStatus, TurnChain,
-    UsageEntry, UsageSummary, VerifyStatus, WorktreeRecord, WorktreeStatus, WriteMode,
+    adapter, new_id, now_ms, Agent, AgentStatus, Artifact, ArtifactRevision, AuthorizedPeerInfo,
+    ChainStatus, CollabMode, DispatchPlan, MeshSettings, Message, MsgType, RemoteNodeProfile,
+    Room, RoomStatus, TurnChain, UsageEntry, UsageSummary, VerifyStatus, WorktreeRecord,
+    WorktreeStatus, WriteMode,
 };
 
 /// A thread-safe SQLite database handle.
@@ -65,7 +66,7 @@ pub struct QueuedTurnRecord {
 // Column lists keep SELECT statements in sync with the row mappers below.
 const ROOM_COLS: &str = "id, name, repo_path, base_branch, collab_mode, lead_agent_id, \
      max_auto_hops, anti_sycophancy, rolling_summary, pinned_context, cold_start_context_limit, \
-     run_budget_secs, worktree_env_files, local_only, status, created_at";
+     run_budget_secs, verify_command, worktree_env_files, local_only, status, created_at";
 const AGENT_COLS: &str = "id, room_id, handle, display_name, adapter_type, model, reasoning, \
      write_mode, system_prompt, external_session_id, adapter_config_json, capabilities_json, status, \
      last_seen_seq";
@@ -116,6 +117,7 @@ fn room_from_row(row: &rusqlite::Row) -> rusqlite::Result<Room> {
             .filter(|v| *v > 0)
             .map(|v| v as u64)
             .unwrap_or(crate::models::DEFAULT_RUN_BUDGET_SECS),
+        verify_command: row.get::<_, String>("verify_command").unwrap_or_default(),
         worktree_env_files: json_or_default(&env),
         local_only: row.get("local_only")?,
         status: RoomStatus::parse(&row.get::<_, String>("status")?),
@@ -480,6 +482,12 @@ impl Db {
             "run_budget_secs",
             "ALTER TABLE rooms ADD COLUMN run_budget_secs INTEGER NOT NULL DEFAULT 1800",
         )?;
+        Self::ensure_column(
+            &conn,
+            "rooms",
+            "verify_command",
+            "ALTER TABLE rooms ADD COLUMN verify_command TEXT NOT NULL DEFAULT ''",
+        )?;
 
         // R-14 A+B: remote_nodes extensions + mesh_settings + hashed mesh_peer_tokens
         Self::ensure_column(
@@ -566,6 +574,35 @@ impl Db {
             "relay_proxy_url",
             "ALTER TABLE mesh_settings ADD COLUMN relay_proxy_url TEXT",
         )?;
+
+        // R-18: Room-scoped persistent Artifacts & versioned revisions (preserved across chat clears)
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS artifacts (
+                id             TEXT PRIMARY KEY,
+                room_id        TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+                title          TEXT NOT NULL,
+                kind           TEXT NOT NULL DEFAULT 'doc',
+                pinned         INTEGER NOT NULL DEFAULT 0,
+                active_version INTEGER NOT NULL DEFAULT 1,
+                created_at     INTEGER NOT NULL,
+                updated_at     INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS artifact_revisions (
+                id            TEXT PRIMARY KEY,
+                artifact_id   TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
+                version       INTEGER NOT NULL,
+                content       TEXT NOT NULL,
+                author_handle TEXT NOT NULL,
+                source_msg_id TEXT,
+                note          TEXT NOT NULL DEFAULT '',
+                created_at    INTEGER NOT NULL,
+                UNIQUE(artifact_id, version)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_artifacts_room ON artifacts(room_id, pinned DESC, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_artifact_revisions_art ON artifact_revisions(artifact_id, version DESC);",
+        )?;
         Ok(())
     }
 
@@ -605,9 +642,9 @@ impl Db {
         conn.execute(
             "INSERT INTO rooms (id, name, repo_path, base_branch, collab_mode, lead_agent_id,
                                 max_auto_hops, anti_sycophancy, rolling_summary, pinned_context,
-                                cold_start_context_limit, run_budget_secs, worktree_env_files,
-                                local_only, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                                cold_start_context_limit, run_budget_secs, verify_command,
+                                worktree_env_files, local_only, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 room.id,
                 room.name,
@@ -621,6 +658,7 @@ impl Db {
                 room.pinned_context,
                 cold_limit,
                 budget,
+                room.verify_command,
                 to_json(&room.worktree_env_files)?,
                 room.local_only,
                 room.status.as_str(),
@@ -1990,6 +2028,236 @@ impl Db {
             params![room_id],
         )?)
     }
+
+    pub fn update_room_verify_command(&self, room_id: &str, command: &str) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE rooms SET verify_command = ?1 WHERE id = ?2",
+            params![command.trim(), room_id],
+        )?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Artifacts & Revisions (R-18)
+    // -----------------------------------------------------------------------
+
+    pub fn list_artifacts(&self, room_id: &str) -> Result<Vec<Artifact>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT a.id, a.room_id, a.title, a.kind, a.pinned, a.active_version,
+                    a.created_at, a.updated_at,
+                    COALESCE(r.content, '') AS latest_content,
+                    COALESCE(r.author_handle, 'human') AS author_handle,
+                    r.source_msg_id
+             FROM artifacts a
+             LEFT JOIN artifact_revisions r
+               ON r.artifact_id = a.id AND r.version = a.active_version
+             WHERE a.room_id = ?1
+             ORDER BY a.pinned DESC, a.updated_at DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![room_id], |row| {
+                Ok(Artifact {
+                    id: row.get(0)?,
+                    room_id: row.get(1)?,
+                    title: row.get(2)?,
+                    kind: row.get(3)?,
+                    pinned: row.get::<_, i64>(4)? != 0,
+                    active_version: row.get(5)?,
+                    created_at: row.get(6)?,
+                    updated_at: row.get(7)?,
+                    latest_content: row.get(8)?,
+                    author_handle: row.get(9)?,
+                    source_msg_id: row.get(10)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_artifact_revisions(&self, artifact_id: &str) -> Result<Vec<ArtifactRevision>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, artifact_id, version, content, author_handle, source_msg_id, note, created_at
+             FROM artifact_revisions
+             WHERE artifact_id = ?1
+             ORDER BY version DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![artifact_id], |row| {
+                Ok(ArtifactRevision {
+                    id: row.get(0)?,
+                    artifact_id: row.get(1)?,
+                    version: row.get(2)?,
+                    content: row.get(3)?,
+                    author_handle: row.get(4)?,
+                    source_msg_id: row.get(5)?,
+                    note: row.get(6)?,
+                    created_at: row.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_artifact(
+        &self,
+        room_id: &str,
+        title: &str,
+        kind: &str,
+        content: &str,
+        author_handle: &str,
+        source_msg_id: Option<&str>,
+        note: &str,
+    ) -> Result<Artifact> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let now = now_ms();
+        let art_id = new_id();
+        let rev_id = new_id();
+        let clean_title = title.trim();
+        let final_title = if clean_title.is_empty() {
+            "Untitled Artifact"
+        } else {
+            clean_title
+        };
+        let clean_kind = match kind.trim() {
+            "code" | "diagram" | "table" | "doc" => kind.trim(),
+            _ => "doc",
+        };
+        let author = if author_handle.trim().is_empty() {
+            "human"
+        } else {
+            author_handle.trim()
+        };
+        tx.execute(
+            "INSERT INTO artifacts (id, room_id, title, kind, pinned, active_version, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 0, 1, ?5, ?5)",
+            params![art_id, room_id, final_title, clean_kind, now],
+        )?;
+        tx.execute(
+            "INSERT INTO artifact_revisions (id, artifact_id, version, content, author_handle, source_msg_id, note, created_at)
+             VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7)",
+            params![rev_id, art_id, content, author, source_msg_id, note.trim(), now],
+        )?;
+        tx.commit()?;
+        Ok(Artifact {
+            id: art_id,
+            room_id: room_id.to_string(),
+            title: final_title.to_string(),
+            kind: clean_kind.to_string(),
+            pinned: false,
+            active_version: 1,
+            latest_content: content.to_string(),
+            author_handle: author.to_string(),
+            source_msg_id: source_msg_id.map(|s| s.to_string()),
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub fn append_artifact_revision(
+        &self,
+        artifact_id: &str,
+        content: &str,
+        author_handle: &str,
+        source_msg_id: Option<&str>,
+        note: &str,
+    ) -> Result<Artifact> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let now = now_ms();
+        let (room_id, title, kind, pinned, created_at): (String, String, String, i64, i64) = tx
+            .query_row(
+                "SELECT room_id, title, kind, pinned, created_at FROM artifacts WHERE id = ?1",
+                params![artifact_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .map_err(|_| anyhow::anyhow!("artifact not found"))?;
+        let max_ver: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM artifact_revisions WHERE artifact_id = ?1",
+            params![artifact_id],
+            |row| row.get(0),
+        )?;
+        let next_ver = max_ver + 1;
+        let rev_id = new_id();
+        let author = if author_handle.trim().is_empty() {
+            "human"
+        } else {
+            author_handle.trim()
+        };
+        tx.execute(
+            "INSERT INTO artifact_revisions (id, artifact_id, version, content, author_handle, source_msg_id, note, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![rev_id, artifact_id, next_ver, content, author, source_msg_id, note.trim(), now],
+        )?;
+        tx.execute(
+            "UPDATE artifacts SET active_version = ?1, updated_at = ?2 WHERE id = ?3",
+            params![next_ver, now, artifact_id],
+        )?;
+        tx.commit()?;
+        Ok(Artifact {
+            id: artifact_id.to_string(),
+            room_id,
+            title,
+            kind,
+            pinned: pinned != 0,
+            active_version: next_ver,
+            latest_content: content.to_string(),
+            author_handle: author.to_string(),
+            source_msg_id: source_msg_id.map(|s| s.to_string()),
+            created_at,
+            updated_at: now,
+        })
+    }
+
+    pub fn update_artifact_meta(
+        &self,
+        artifact_id: &str,
+        title: Option<&str>,
+        pinned: Option<bool>,
+        active_version: Option<i64>,
+    ) -> Result<()> {
+        let conn = self.conn()?;
+        let now = now_ms();
+        if let Some(t) = title {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() {
+                conn.execute(
+                    "UPDATE artifacts SET title = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![trimmed, now, artifact_id],
+                )?;
+            }
+        }
+        if let Some(p) = pinned {
+            conn.execute(
+                "UPDATE artifacts SET pinned = ?1, updated_at = ?2 WHERE id = ?3",
+                params![if p { 1i64 } else { 0i64 }, now, artifact_id],
+            )?;
+        }
+        if let Some(v) = active_version {
+            let exists: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM artifact_revisions WHERE artifact_id = ?1 AND version = ?2",
+                params![artifact_id, v],
+                |row| row.get(0),
+            )?;
+            if exists > 0 {
+                conn.execute(
+                    "UPDATE artifacts SET active_version = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![v, now, artifact_id],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn delete_artifact(&self, artifact_id: &str) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute("DELETE FROM artifacts WHERE id = ?1", params![artifact_id])?;
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2016,6 +2284,7 @@ mod tests {
             pinned_context: String::new(),
             cold_start_context_limit: 8,
             run_budget_secs: crate::models::DEFAULT_RUN_BUDGET_SECS,
+            verify_command: String::new(),
             worktree_env_files: vec![".env".to_string()],
             local_only: false,
             status: RoomStatus::Idle,
@@ -2378,5 +2647,59 @@ mod tests {
         assert_eq!(migrated.list_rooms().unwrap().len(), 2);
         drop(migrated);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn verify_command_and_artifacts_survive_chat_clear() {
+        let db = Db::open_in_memory().unwrap();
+        let room = test_room();
+        db.create_room(&room).unwrap();
+
+        db.update_room_verify_command(&room.id, "cargo test -p agora-core")
+            .unwrap();
+        let updated = db.get_room(&room.id).unwrap().unwrap();
+        assert_eq!(updated.verify_command, "cargo test -p agora-core");
+
+        let art = db
+            .create_artifact(
+                &room.id,
+                "Architecture Spec",
+                "doc",
+                "# v1\nInitial spec",
+                "hermes",
+                None,
+                "v1",
+            )
+            .unwrap();
+        assert_eq!(art.active_version, 1);
+
+        let art_v2 = db
+            .append_artifact_revision(&art.id, "# v2\nRevised spec", "agy", None, "review fix")
+            .unwrap();
+        assert_eq!(art_v2.active_version, 2);
+        assert_eq!(art_v2.latest_content, "# v2\nRevised spec");
+
+        let revs = db.list_artifact_revisions(&art.id).unwrap();
+        assert_eq!(revs.len(), 2);
+        assert_eq!(revs[0].version, 2);
+        assert_eq!(revs[1].version, 1);
+
+        // Clearing chat messages MUST preserve room artifacts.
+        db.clear_room_messages(&room.id).unwrap();
+        let list = db.list_artifacts(&room.id).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, "Architecture Spec");
+
+        // Switching active version back to v1 and pinning works.
+        db.update_artifact_meta(&art.id, Some("Spec Final"), Some(true), Some(1))
+            .unwrap();
+        let list2 = db.list_artifacts(&room.id).unwrap();
+        assert!(list2[0].pinned);
+        assert_eq!(list2[0].title, "Spec Final");
+        assert_eq!(list2[0].active_version, 1);
+        assert_eq!(list2[0].latest_content, "# v1\nInitial spec");
+
+        db.delete_artifact(&art.id).unwrap();
+        assert!(db.list_artifacts(&room.id).unwrap().is_empty());
     }
 }

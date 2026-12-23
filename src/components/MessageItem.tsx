@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from "react";
-import { Check, ChevronDown, Copy, CornerUpLeft, Image as ImageIcon } from "lucide-react";
+import React, { useEffect, useId, useState } from "react";
+import { BookMarked, Check, ChevronDown, Copy, CornerUpLeft, Image as ImageIcon } from "lucide-react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { api } from "../api";
+import { useI18n } from "../i18n";
 import type { DecisionOption, DispatchPlan, Message } from "../types";
 
 function initials(handle: string): string {
@@ -18,6 +19,7 @@ function formatMsgTime(ts: number): string {
 }
 
 function AttachedImagePreview({ path }: { path: string }) {
+  const { tr } = useI18n();
   const [src, setSrc] = useState<string | null>(null);
   useEffect(() => {
     let cancelled = false;
@@ -36,7 +38,7 @@ function AttachedImagePreview({ path }: { path: string }) {
       <button
         type="button"
         onClick={() => openPath(path).catch(() => {})}
-        title={`点击查看大图: ${fileName}`}
+        title={tr(`点击查看大图: ${fileName}`, `Open full image: ${fileName}`)}
         className="mt-1.5 block rounded-lg overflow-hidden border border-white/25 hover:opacity-95 transition text-left"
       >
         <img
@@ -86,6 +88,7 @@ function renderInline(text: string): React.ReactNode {
 }
 
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
+  const { tr } = useI18n();
   const [copied, setCopied] = useState(false);
   return (
     <div className="my-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg)] overflow-hidden">
@@ -104,7 +107,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
           className="inline-flex items-center gap-1 hover:text-[var(--fg)] transition"
         >
           {copied ? <Check className="w-3 h-3 text-[#22c55e]" /> : <Copy className="w-3 h-3" />}
-          <span>{copied ? "已复制" : "复制"}</span>
+          <span>{copied ? tr("已复制", "Copied") : tr("复制", "Copy")}</span>
         </button>
       </div>
       <pre className="p-2.5 overflow-x-auto font-mono text-[11px] leading-relaxed text-[var(--fg)]/90">
@@ -114,7 +117,191 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   );
 }
 
-/** Fast, zero-dependency Markdown renderer (fenced code blocks, headings, lists, inline bold/code). */
+let mermaidInitPromise: Promise<typeof import("mermaid")> | null = null;
+
+function loadMermaid() {
+  if (!mermaidInitPromise) {
+    mermaidInitPromise = import("mermaid").then((mod) => {
+      mod.default.initialize({
+        startOnLoad: false,
+        securityLevel: "strict",
+        theme: "neutral",
+      });
+      return mod;
+    });
+  }
+  return mermaidInitPromise;
+}
+
+function MermaidBlock({ code }: { code: string }) {
+  const { tr } = useI18n();
+  const uid = useId().replace(/:/g, "");
+  const [svg, setSvg] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [showSource, setShowSource] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    setErr(null);
+    loadMermaid()
+      .then((mod) => mod.default.render(`mmd_${uid}_${Date.now()}`, code))
+      .then(({ svg: rendered }) => {
+        if (!cancelled) setSvg(rendered);
+      })
+      .catch((e) => {
+        if (!cancelled) {
+          setSvg(null);
+          setErr(e instanceof Error ? e.message : String(e));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [code, uid]);
+
+  return (
+    <div className="my-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg)] overflow-hidden">
+      <div className="px-2.5 py-1 border-b border-[var(--border)]/60 flex items-center justify-between text-[10px] text-[var(--muted)]">
+        <span className="font-mono">mermaid</span>
+        <button
+          type="button"
+          onClick={() => setShowSource((v) => !v)}
+          className="hover:text-[var(--fg)] transition"
+        >
+          {showSource ? tr("查看图表", "Diagram") : tr("查看源码", "Source")}
+        </button>
+      </div>
+      {showSource || err || !svg ? (
+        <div className="p-2.5 space-y-1.5">
+          {err && (
+            <div className="text-[10px] text-[#eab308]">
+              {tr("Mermaid 渲染回退源码：", "Mermaid fallback: ")}
+              {err.slice(0, 120)}
+            </div>
+          )}
+          <pre className="overflow-x-auto font-mono text-[11px] leading-relaxed text-[var(--fg)]/90">
+            {code}
+          </pre>
+        </div>
+      ) : (
+        <div
+          className="p-3 overflow-x-auto flex justify-center bg-white/85 dark:bg-white/90"
+          dangerouslySetInnerHTML={{ __html: svg }}
+        />
+      )}
+    </div>
+  );
+}
+
+function splitTableRow(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+  return trimmed.split("|").map((cell) => cell.trim());
+}
+
+function isTableSeparator(line: string): boolean {
+  const t = line.trim();
+  if (!t.includes("|")) return false;
+  const cells = splitTableRow(t);
+  return cells.length >= 2 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+}
+
+function renderTextSegment(seg: string, segIdx: number): React.ReactNode {
+  const lines = seg.split("\n");
+  const blocks: React.ReactNode[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    // Detect GFM Markdown table: header row + separator row
+    if (
+      line.includes("|") &&
+      i + 1 < lines.length &&
+      isTableSeparator(lines[i + 1])
+    ) {
+      const headers = splitTableRow(line);
+      const rows: string[][] = [];
+      i += 2;
+      while (i < lines.length && lines[i].trim().includes("|")) {
+        rows.push(splitTableRow(lines[i]));
+        i += 1;
+      }
+      blocks.push(
+        <div
+          key={`${segIdx}-tbl-${i}`}
+          className="my-1.5 overflow-x-auto rounded-lg border border-[var(--border)] bg-[var(--bg)]"
+        >
+          <table className="w-full text-left border-collapse text-[11px]">
+            <thead>
+              <tr className="border-b border-[var(--border)] bg-[var(--card)]">
+                {headers.map((h, hi) => (
+                  <th key={hi} className="px-2.5 py-1.5 font-semibold text-[var(--fg)] whitespace-nowrap">
+                    {renderInline(h)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--border)]/50">
+              {rows.map((r, ri) => (
+                <tr key={ri} className={ri % 2 === 1 ? "bg-[var(--card)]/40" : ""}>
+                  {headers.map((_, ci) => (
+                    <td key={ci} className="px-2.5 py-1.5 align-top break-words">
+                      {renderInline(r[ci] ?? "")}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>,
+      );
+      continue;
+    }
+
+    if (!line.trim()) {
+      blocks.push(<div key={`${segIdx}-sp-${i}`} className="h-1" />);
+      i += 1;
+      continue;
+    }
+
+    const hMatch = line.match(/^(#{1,3})\s+(.*)$/);
+    if (hMatch) {
+      blocks.push(
+        <div key={`${segIdx}-h-${i}`} className="font-semibold text-[var(--fg)] pt-0.5">
+          {renderInline(hMatch[2])}
+        </div>,
+      );
+      i += 1;
+      continue;
+    }
+
+    const listMatch = line.match(/^\s*([-*•]|\d+\.)\s+(.*)$/);
+    if (listMatch) {
+      blocks.push(
+        <div key={`${segIdx}-li-${i}`} className="flex gap-1.5 pl-1">
+          <span className="text-[var(--muted)] shrink-0">{listMatch[1]}</span>
+          <span className="min-w-0 break-words">{renderInline(listMatch[2])}</span>
+        </div>,
+      );
+      i += 1;
+      continue;
+    }
+
+    blocks.push(
+      <p key={`${segIdx}-p-${i}`} className="break-words whitespace-pre-wrap">
+        {renderInline(line)}
+      </p>,
+    );
+    i += 1;
+  }
+
+  return (
+    <div key={segIdx} className="space-y-1">
+      {blocks}
+    </div>
+  );
+}
+
+/** Fast Markdown renderer (fenced code blocks, Mermaid diagrams, GFM tables, headings, lists, inline bold/code). */
 export function MarkdownBody({ text }: { text: string }) {
   const segments = text.split(/(```[\s\S]*?```)/g);
   return (
@@ -124,39 +311,13 @@ export function MarkdownBody({ text }: { text: string }) {
           const inner = seg.slice(3, -3);
           const firstNl = inner.indexOf("\n");
           const lang = firstNl >= 0 ? inner.slice(0, firstNl).trim() : "";
-          const code = firstNl >= 0 ? inner.slice(firstNl + 1) : inner;
-          return <CodeBlock key={idx} lang={lang} code={code.replace(/\n$/, "")} />;
+          const code = (firstNl >= 0 ? inner.slice(firstNl + 1) : inner).replace(/\n$/, "");
+          if (lang.toLowerCase() === "mermaid") {
+            return <MermaidBlock key={idx} code={code} />;
+          }
+          return <CodeBlock key={idx} lang={lang} code={code} />;
         }
-        const lines = seg.split("\n");
-        return (
-          <div key={idx} className="space-y-1">
-            {lines.map((line, li) => {
-              if (!line.trim()) return <div key={li} className="h-1" />;
-              const hMatch = line.match(/^(#{1,3})\s+(.*)$/);
-              if (hMatch) {
-                return (
-                  <div key={li} className="font-semibold text-[var(--fg)] pt-0.5">
-                    {renderInline(hMatch[2])}
-                  </div>
-                );
-              }
-              const listMatch = line.match(/^\s*([-*•]|\d+\.)\s+(.*)$/);
-              if (listMatch) {
-                return (
-                  <div key={li} className="flex gap-1.5 pl-1">
-                    <span className="text-[var(--muted)] shrink-0">{listMatch[1]}</span>
-                    <span className="min-w-0 break-words">{renderInline(listMatch[2])}</span>
-                  </div>
-                );
-              }
-              return (
-                <p key={li} className="break-words whitespace-pre-wrap">
-                  {renderInline(line)}
-                </p>
-              );
-            })}
-          </div>
-        );
+        return renderTextSegment(seg, idx);
       })}
     </div>
   );
@@ -171,6 +332,7 @@ interface MessageItemProps {
   onCopyWakeup: (handle?: string) => void;
   onQuote: (message: Message) => void;
   onJumpToMessage: (msgId: string) => void;
+  onSaveArtifact?: (message: Message) => void;
 }
 
 export const MessageItem = React.memo(function MessageItem({
@@ -182,7 +344,9 @@ export const MessageItem = React.memo(function MessageItem({
   onCopyWakeup,
   onQuote,
   onJumpToMessage,
+  onSaveArtifact,
 }: MessageItemProps) {
+  const { tr } = useI18n();
   // Local expanded state so clicking "执行日志" re-renders ONLY this single card (< 0.5ms)
   const [traceOpen, setTraceOpen] = useState(false);
   const [msgCopied, setMsgCopied] = useState(false);
@@ -206,24 +370,24 @@ export const MessageItem = React.memo(function MessageItem({
           </span>
           <button
             onClick={() => onQuote(m)}
-            title="引用此消息"
+            title={tr("引用此消息", "Quote message")}
             className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] text-[10px] text-[var(--muted)] hover:text-[var(--fg)] hover:border-[var(--primary)]"
           >
-            <CornerUpLeft className="w-3 h-3" /> 引用
+            <CornerUpLeft className="w-3 h-3" /> {tr("引用", "Quote")}
           </button>
         </div>
         <div className="max-w-[82%] space-y-1">
           {m.reply_to_id && (
             <button
               onClick={() => onJumpToMessage(m.reply_to_id!)}
-              title="点击跳回原消息"
+              title={tr("点击跳回原消息", "Jump to original message")}
               className="w-full text-left px-2.5 py-1 rounded-lg border border-[var(--border)] bg-[var(--card)] text-[11px] text-[var(--muted)] hover:border-[var(--primary)] truncate flex items-center gap-1.5"
             >
               <CornerUpLeft className="w-3 h-3 text-[var(--primary)] shrink-0" />
               <span className="truncate">
                 {quotedMessage
                   ? `@${quotedMessage.sender_handle}: ${quotedMessage.summary_text.replace(/\s+/g, " ").slice(0, 72)}`
-                  : "引用历史消息（点击定位）"}
+                  : tr("引用历史消息（点击定位）", "Quoted message (click to jump)")}
               </span>
             </button>
           )}
@@ -247,9 +411,11 @@ export const MessageItem = React.memo(function MessageItem({
         </div>
         <div className="flex-1 min-w-0 rounded-xl border border-[var(--primary)]/40 bg-[var(--card)] p-3 text-xs space-y-2.5">
           <div className="flex items-center justify-between">
-            <span className="font-semibold">@{m.sender_handle} · 派活计划</span>
+            <span className="font-semibold">
+              @{m.sender_handle} · {tr("派活计划", "Dispatch Plan")}
+            </span>
             <span className="px-1.5 py-0.5 rounded bg-[var(--primary)]/15 text-[var(--primary)] font-medium">
-              {m.is_resolved ? "已批准" : "待批准"}
+              {m.is_resolved ? tr("已批准", "Approved") : tr("待批准", "Pending")}
             </span>
           </div>
           <MarkdownBody text={m.summary_text} />
@@ -265,7 +431,7 @@ export const MessageItem = React.memo(function MessageItem({
                   <span>{t.task}</span>
                 </div>
                 <span className="text-[var(--muted)] shrink-0">
-                  {t.worktree ? "Worktree" : "只读"}
+                  {t.worktree ? "Worktree" : tr("只读", "Read-only")}
                 </span>
               </div>
             ))}
@@ -285,7 +451,7 @@ export const MessageItem = React.memo(function MessageItem({
                 }}
                 className="px-3 py-1.5 rounded-md bg-[var(--primary)] text-white font-medium hover:opacity-90 disabled:opacity-50 transition"
               >
-                {submitting ? "提交中..." : "批准并并发执行"}
+                {submitting ? tr("提交中...", "Submitting...") : tr("批准并并发执行", "Approve & Run")}
               </button>
             </div>
           )}
@@ -305,7 +471,7 @@ export const MessageItem = React.memo(function MessageItem({
           <div className="flex items-center justify-between">
             <span className="font-semibold">@{m.sender_handle}</span>
             <span className="px-1.5 py-0.5 rounded bg-[#eab308]/15 text-[#eab308] font-medium">
-              {m.is_resolved ? "已决策" : "需人工决策"}
+              {m.is_resolved ? tr("已决策", "Resolved") : tr("需人工决策", "Needs Decision")}
             </span>
           </div>
           <MarkdownBody text={m.summary_text} />
@@ -354,11 +520,11 @@ export const MessageItem = React.memo(function MessageItem({
                 title={
                   typeof m.detail?.interrupt_reason === "string"
                     ? m.detail.interrupt_reason
-                    : "任务已中断，已保留中断前产出的内容"
+                    : tr("任务已中断，已保留中断前产出的内容", "Task interrupted; partial output preserved")
                 }
                 className="px-1.5 py-0 rounded border border-[#eab308]/45 bg-[#eab308]/12 text-[#eab308] text-[10px] font-medium leading-[16px] shrink-0"
               >
-                已中断
+                {tr("已中断", "Interrupted")}
               </span>
             )}
             <span className="text-[10px] text-[var(--muted)]/75 tabular-nums">
@@ -378,7 +544,7 @@ export const MessageItem = React.memo(function MessageItem({
                       })
                       .catch(() => {});
                   }}
-                  title="复制整条消息"
+                  title={tr("复制整条消息", "Copy message")}
                   className="hidden group-hover:inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[10px] text-[var(--muted)] hover:text-[var(--fg)] hover:border-[var(--primary)]"
                 >
                   {msgCopied ? (
@@ -386,15 +552,27 @@ export const MessageItem = React.memo(function MessageItem({
                   ) : (
                     <Copy className="w-3 h-3" />
                   )}
-                  <span>{msgCopied ? "已复制" : "复制"}</span>
+                  <span>{msgCopied ? tr("已复制", "Copied") : tr("复制", "Copy")}</span>
                 </button>
                 <button
                   onClick={() => onQuote(m)}
-                  title="引用此消息并附带上下文交给其他成员"
+                  title={tr(
+                    "引用此消息并附带上下文交给其他成员",
+                    "Quote message with context for another agent",
+                  )}
                   className="hidden group-hover:inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[10px] text-[var(--muted)] hover:text-[var(--fg)] hover:border-[var(--primary)]"
                 >
-                  <CornerUpLeft className="w-3 h-3" /> 引用
+                  <CornerUpLeft className="w-3 h-3" /> {tr("引用", "Quote")}
                 </button>
+                {onSaveArtifact && m.sender_handle !== "system" && (
+                  <button
+                    onClick={() => onSaveArtifact(m)}
+                    title={tr("将此回复独立归档到房间产物库", "Archive reply as a room Artifact")}
+                    className="hidden group-hover:inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[10px] text-[var(--muted)] hover:text-[var(--primary)] hover:border-[var(--primary)]"
+                  >
+                    <BookMarked className="w-3 h-3" /> {tr("收为产物", "Artifact")}
+                  </button>
+                )}
               </>
             )}
             {trace.length > 0 && (
@@ -402,7 +580,9 @@ export const MessageItem = React.memo(function MessageItem({
                 onClick={() => setTraceOpen((v) => !v)}
                 className="px-1.5 py-0.5 rounded text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--bg)] inline-flex items-center gap-1"
               >
-                <span>执行日志 ({trace.length})</span>
+                <span>
+                  {tr(`执行日志 (${trace.length})`, `Tool Trace (${trace.length})`)}
+                </span>
                 <ChevronDown
                   className={`w-3 h-3 transition-transform ${traceOpen ? "rotate-180" : ""}`}
                 />
@@ -419,11 +599,28 @@ export const MessageItem = React.memo(function MessageItem({
             <span className="truncate">
               {quotedMessage
                 ? `@${quotedMessage.sender_handle}: ${quotedMessage.summary_text.replace(/\s+/g, " ").slice(0, 72)}`
-                : "引用历史消息"}
+                : tr("引用历史消息", "Quoted message")}
             </span>
           </button>
         )}
         <MarkdownBody text={m.summary_text} />
+        {onSaveArtifact &&
+          m.sender_handle !== "system" &&
+          m.msg_type === "chat" &&
+          (/```mermaid\b/i.test(m.summary_text) ||
+            /^\s*\|.+\|\s*\n\s*\|[\s:|-]+\|/m.test(m.summary_text) ||
+            (m.summary_text.length >= 650 && /^(#{1,3}\s|```)/m.test(m.summary_text))) && (
+            <div className="pt-0.5 flex justify-end">
+              <button
+                type="button"
+                onClick={() => onSaveArtifact(m)}
+                className="inline-flex items-center gap-1 text-[10px] text-[var(--muted)] hover:text-[var(--primary)] transition"
+              >
+                <BookMarked className="w-3 h-3" />
+                <span>{tr("收进房间产物库", "Save to Artifacts")}</span>
+              </button>
+            </div>
+          )}
         {m.sender_handle === "system" && m.summary_text.includes("未连接 MCP") && (
           <div className="pt-1">
             <button
@@ -433,7 +630,7 @@ export const MessageItem = React.memo(function MessageItem({
               }}
               className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--primary)] text-[11px] font-medium"
             >
-              <Copy className="w-3 h-3" /> 复制指令
+              <Copy className="w-3 h-3" /> {tr("复制指令", "Copy Prompt")}
             </button>
           </div>
         )}

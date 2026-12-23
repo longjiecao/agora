@@ -3,6 +3,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { logUiError, markErrorLogged, recordLog, sanitizeSecrets } from "./logStore";
 import type {
   Agent,
+  Artifact,
+  ArtifactRevision,
   BootstrapPayload,
   CheckpointInfo,
   CollabMode,
@@ -26,6 +28,7 @@ import type {
   SkillDiffItem,
   SkillRecord,
   StatelessMcpTemplate,
+  VerifyResult,
   WorktreeDiff,
 } from "./types";
 
@@ -909,6 +912,93 @@ export const api = {
   clearLogs: () => invoke<void>("cmd_clear_logs"),
   openLogDir: () => invoke<string>("cmd_open_log_dir"),
   exportDiagnosticBundle: () => invoke<string>("cmd_export_diagnostic_bundle"),
+  detectVerifyCommand: (roomId: string) =>
+    invokeLogged<string | null>(
+      "cmd_detect_verify_command",
+      { roomId },
+      { label: "探测验证命令", source: "Git", roomId, silent: true },
+    ),
+  updateRoomVerifyCommand: (roomId: string, command: string) =>
+    invokeLogged<void>(
+      "cmd_update_room_verify_command",
+      { roomId, command },
+      { label: "保存房间验证命令", source: "Git", roomId, detail: command },
+    ),
+  runVerifyCommand: (
+    roomId: string,
+    command: string,
+    worktreeId: string | null = null,
+    timeoutSecs = 180,
+  ) =>
+    invokeLogged<VerifyResult>(
+      "cmd_run_verify_command",
+      { roomId, worktreeId, command, timeoutSecs },
+      { label: `运行验证 (${command})`, source: "Git", roomId },
+    ),
+  cancelVerifyCommand: (roomId: string) =>
+    invokeLogged<boolean>(
+      "cmd_cancel_verify_command",
+      { roomId },
+      { label: "中止本地验证", source: "Git", roomId },
+    ),
+  listArtifacts: (roomId: string) =>
+    invokeLogged<Artifact[]>(
+      "cmd_list_artifacts",
+      { roomId },
+      { label: "加载房间产物", source: "UI", roomId, silent: true },
+    ),
+  listArtifactRevisions: (artifactId: string) =>
+    invokeLogged<ArtifactRevision[]>(
+      "cmd_list_artifact_revisions",
+      { artifactId },
+      { label: "加载产物版本历史", source: "UI", silent: true },
+    ),
+  createArtifact: (
+    roomId: string,
+    title: string,
+    kind: string,
+    content: string,
+    authorHandle: string,
+    sourceMsgId: string | null = null,
+    note = "",
+  ) =>
+    invokeLogged<Artifact>(
+      "cmd_create_artifact",
+      { roomId, title, kind, content, authorHandle, sourceMsgId, note },
+      { label: `收编产物 (${title})`, source: "UI", roomId },
+    ),
+  appendArtifactRevision: (
+    artifactId: string,
+    content: string,
+    authorHandle: string,
+    sourceMsgId: string | null = null,
+    note = "",
+  ) =>
+    invokeLogged<Artifact>(
+      "cmd_append_artifact_revision",
+      { artifactId, content, authorHandle, sourceMsgId, note },
+      { label: "追加产物新版本", source: "UI" },
+    ),
+  updateArtifactMeta: (
+    artifactId: string,
+    opts: { title?: string; pinned?: boolean; activeVersion?: number },
+  ) =>
+    invokeLogged<void>(
+      "cmd_update_artifact_meta",
+      {
+        artifactId,
+        title: opts.title ?? null,
+        pinned: opts.pinned ?? null,
+        activeVersion: opts.activeVersion ?? null,
+      },
+      { label: "更新产物属性", source: "UI" },
+    ),
+  deleteArtifact: (artifactId: string) =>
+    invokeLogged<void>(
+      "cmd_delete_artifact",
+      { artifactId },
+      { label: "删除产物", source: "UI" },
+    ),
   subscribeEvents: (cb: (ev: HubEvent) => void): Promise<UnlistenFn> =>
     listen<HubEvent>("agora://event", (e) => cb(e.payload)),
 };

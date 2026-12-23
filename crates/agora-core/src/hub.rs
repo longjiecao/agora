@@ -324,6 +324,7 @@ impl AgoraHub {
             pinned_context: String::new(),
             cold_start_context_limit: 8,
             run_budget_secs: DEFAULT_RUN_BUDGET_SECS,
+            verify_command: String::new(),
             worktree_env_files: vec![".env".to_string(), ".env.local".to_string()],
             local_only: false,
             status: RoomStatus::Idle,
