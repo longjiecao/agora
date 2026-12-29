@@ -19,7 +19,7 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
-import { logUiError, logUiSuccess } from "../logStore";
+import { logUiSuccess } from "../logStore";
 import type { Artifact, ArtifactRevision, Room } from "../types";
 import { MarkdownBody } from "./MessageItem";
 
@@ -108,12 +108,15 @@ export function ArtifactsPanel({
     setReaderOpen(false);
     setRevisions([]);
     setViewVersion(null);
+    setCreateOpen(false);
+    setNewTitle("");
+    setNewContent("");
   }, [room?.id]);
 
   useEffect(() => {
+    setRevisions([]);
+    setViewVersion(null);
     if (!selected) {
-      setRevisions([]);
-      setViewVersion(null);
       return;
     }
     let cancelled = false;
@@ -146,7 +149,9 @@ export function ArtifactsPanel({
   const activeContent = useMemo(() => {
     if (!selected) return "";
     if (viewVersion !== null) {
-      const hit = revisions.find((r) => r.version === viewVersion);
+      const hit = revisions.find(
+        (r) => r.artifact_id === selected.id && r.version === viewVersion,
+      );
       if (hit) return hit.content;
     }
     return selected.latest_content;
@@ -199,8 +204,8 @@ export function ArtifactsPanel({
       setCreateOpen(false);
       setSelectedId(created.id);
       onRefreshArtifacts();
-    } catch (e) {
-      logUiError(tr("创建产物失败", "Failed to create artifact"), e, { source: "UI" });
+    } catch {
+      // Already logged & toasted by api.createArtifact
     } finally {
       setBusy(false);
     }

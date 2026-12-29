@@ -206,6 +206,7 @@ struct UpdateRoomSettingsArgs {
     lead_agent_id: Option<String>,
     max_auto_hops: i64,
     anti_sycophancy: bool,
+    roundtable_all: Option<bool>,
     worktree_env_files: Vec<String>,
 }
 
@@ -226,6 +227,13 @@ fn cmd_update_room_settings(
             &args.worktree_env_files,
         )
         .map_err(|e| e.to_string())?;
+    if let Some(rt_all) = args.roundtable_all {
+        state
+            .hub
+            .db
+            .set_room_roundtable_all(&args.room_id, rt_all)
+            .map_err(|e| e.to_string())?;
+    }
     state.hub.emit(agora_core::hub::HubEvent::RoomUpdated {
         room_id: args.room_id.clone(),
     });
@@ -285,10 +293,16 @@ fn cmd_add_agent(state: State<'_, AppState>, mut agent: Agent) -> Result<Agent, 
         .db
         .upsert_agent(&agent)
         .map_err(|e| e.to_string())?;
+    let persisted = state
+        .hub
+        .db
+        .get_agent_by_handle(&agent.room_id, &agent.handle)
+        .map_err(|e| e.to_string())?
+        .unwrap_or(agent);
     state.hub.emit(agora_core::hub::HubEvent::RoomUpdated {
-        room_id: agent.room_id.clone(),
+        room_id: persisted.room_id.clone(),
     });
-    Ok(agent)
+    Ok(persisted)
 }
 
 #[tauri::command]
@@ -299,11 +313,8 @@ fn cmd_remove_agent(
 ) -> Result<(), String> {
     state
         .hub
-        .db
-        .delete_agent(&agent_id)
-        .map_err(|e| e.to_string())?;
-    state.hub.emit(HubEvent::RoomUpdated { room_id });
-    Ok(())
+        .remove_agent(&room_id, &agent_id)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -445,8 +456,15 @@ fn cmd_close_guard_counts(state: State<'_, AppState>) -> CloseGuardCounts {
 }
 
 #[tauri::command]
-fn cmd_delete_room(state: State<'_, AppState>, room_id: String) -> Result<(), String> {
-    state.hub.delete_room(&room_id).map_err(|e| e.to_string())
+async fn cmd_delete_room(state: State<'_, AppState>, room_id: String) -> Result<(), String> {
+    if let Some((_, tx)) = state.verify_cancels.lock().await.remove(&room_id) {
+        let _ = tx.send(true);
+    }
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || hub.delete_room(&room_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -463,11 +481,27 @@ async fn cmd_post_message(
     room_id: String,
     text: String,
     image_path: Option<String>,
+    image_paths: Option<Vec<String>>,
     reply_to_id: Option<String>,
 ) -> Result<Message, String> {
     let hub = Arc::clone(&state.hub);
+    let mut merged_images: Vec<String> = Vec::new();
+    if let Some(paths) = image_paths {
+        for p in paths {
+            let t = p.trim().to_string();
+            if !t.is_empty() && !merged_images.contains(&t) {
+                merged_images.push(t);
+            }
+        }
+    }
+    if let Some(p) = image_path {
+        let t = p.trim().to_string();
+        if !t.is_empty() && !merged_images.contains(&t) {
+            merged_images.insert(0, t);
+        }
+    }
     tokio::task::spawn_blocking(move || {
-        hub.post_human_message_with_reply(&room_id, &text, image_path, reply_to_id)
+        hub.post_human_message_with_images(&room_id, &text, merged_images, reply_to_id)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -535,8 +569,57 @@ async fn cmd_steer_agent(
 }
 
 #[tauri::command]
-fn cmd_stop_room(state: State<'_, AppState>, room_id: String) -> Result<usize, String> {
-    state.hub.stop_room(&room_id).map_err(|e| e.to_string())
+async fn cmd_stop_room(state: State<'_, AppState>, room_id: String) -> Result<usize, String> {
+    if let Some((_, tx)) = state.verify_cancels.lock().await.remove(&room_id) {
+        let _ = tx.send(true);
+    }
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || hub.stop_room(&room_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_recall_message(
+    state: State<'_, AppState>,
+    room_id: String,
+    msg_id: String,
+) -> Result<Message, String> {
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || hub.recall_message(&room_id, &msg_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_delete_message(
+    state: State<'_, AppState>,
+    room_id: String,
+    msg_id: String,
+) -> Result<bool, String> {
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || hub.delete_message(&room_id, &msg_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_diff_between_checkpoints(
+    state: State<'_, AppState>,
+    room_id: String,
+    before_ref: String,
+    after_ref: String,
+) -> Result<WorktreeDiff, String> {
+    let hub = Arc::clone(&state.hub);
+    tokio::task::spawn_blocking(move || {
+        hub.diff_between_checkpoints(&room_id, &before_ref, &after_ref)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2233,6 +2316,9 @@ pub fn run() {
             cmd_delete_room,
             cmd_clear_room_messages,
             cmd_post_message,
+            cmd_recall_message,
+            cmd_delete_message,
+            cmd_diff_between_checkpoints,
             cmd_approve_plan,
             cmd_resolve_decision,
             cmd_steer_agent,

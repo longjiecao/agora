@@ -212,12 +212,13 @@ impl McpGateway {
         out
     }
 
-    /// Build secret-free stateless MCP templates from local stdio servers (only env key names).
+    /// Build secret-free stateless MCP templates from **exposed** local stdio servers (only env key names).
     pub fn build_stateless_templates(&self) -> Vec<StatelessMcpTemplate> {
         let servers = self.servers.lock().unwrap();
+        let exposed = self.exposed_servers.lock().unwrap();
         let mut out = Vec::new();
         for s in servers.values() {
-            if !s.enabled {
+            if !s.enabled || !exposed.contains(&s.id) {
                 continue;
             }
             if let Some(tpl) = extract_stateless_template(s) {
@@ -374,16 +375,47 @@ pub fn extract_stateless_template(record: &McpServerRecord) -> Option<StatelessM
         .get("command")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    let args = record
+    let raw_args: Vec<String> = record
         .config
         .get("args")
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|v| v.as_str().map(redact_secret_arg))
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
                 .collect()
         })
         .unwrap_or_default();
+    let mut args = Vec::with_capacity(raw_args.len());
+    let mut redact_next = false;
+    for arg in &raw_args {
+        if redact_next {
+            args.push("<LOCAL_SECRET>".to_string());
+            redact_next = false;
+            continue;
+        }
+        let low = arg.to_ascii_lowercase();
+        let is_secret_flag = (low.starts_with("--") || low.starts_with('-'))
+            && !low.contains('=')
+            && (low.contains("key")
+                || low.contains("token")
+                || low.contains("secret")
+                || low.contains("password")
+                || low.contains("passwd")
+                || low == "-h"
+                || low == "--header"
+                || low == "--auth");
+        if is_secret_flag {
+            args.push(arg.clone());
+            redact_next = true;
+            continue;
+        }
+        let redacted = redact_secret_arg(arg);
+        if redacted != *arg {
+            args.push(redacted);
+        } else {
+            args.push(crate::log_bus::redact_sensitive(&redacted));
+        }
+    }
     let mut env_keys: Vec<String> = record
         .config
         .get("env")
@@ -460,7 +492,25 @@ async fn run_stdio_mcp_request(
         })
         .unwrap_or_default();
 
-    let mut cmd = hidden_tokio_command(command);
+    let mut cmd = {
+        #[cfg(windows)]
+        {
+            let resolved = crate::runners::generic_cli::find_on_path(command);
+            let target = resolved.as_deref().unwrap_or(command);
+            let low = target.to_ascii_lowercase();
+            if low.ends_with(".cmd") || low.ends_with(".bat") {
+                let mut c = hidden_tokio_command("cmd");
+                c.arg("/C").arg(target);
+                c
+            } else {
+                hidden_tokio_command(target)
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            hidden_tokio_command(command)
+        }
+    };
     cmd.args(&args)
         .kill_on_drop(true)
         .stdin(Stdio::piped())

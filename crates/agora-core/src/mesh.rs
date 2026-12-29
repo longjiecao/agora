@@ -315,12 +315,16 @@ pub fn build_http_connect_request(
     target_port: u16,
     userinfo: Option<&str>,
 ) -> String {
+    let clean_host: String = target_host
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .collect();
     let auth_hdr = match userinfo.filter(|s| !s.is_empty()) {
         Some(u) => format!("Proxy-Authorization: Basic {}\r\n", base64_encode(u.as_bytes())),
         None => String::new(),
     };
     format!(
-        "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n{auth_hdr}Proxy-Connection: Keep-Alive\r\n\r\n"
+        "CONNECT {clean_host}:{target_port} HTTP/1.1\r\nHost: {clean_host}:{target_port}\r\n{auth_hdr}Proxy-Connection: Keep-Alive\r\n\r\n"
     )
 }
 
@@ -408,45 +412,86 @@ where
         80
     };
     let (target_host, target_port) = parse_host_port(ws_url, default_target_port)?;
+    if target_host.is_empty()
+        || target_host
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        bail!("invalid target host in ws URL");
+    }
 
     let stream = if proxy.starts_with("socks5://") || proxy.starts_with("socks5h://") {
         let (ph, pp) = parse_host_port(&proxy, 1080)?;
-        let mut s = TcpStream::connect((ph.as_str(), pp))
-            .await
-            .with_context(|| format!("connect SOCKS5 proxy {ph}:{pp}"))?;
-        // Greeting: version 5, 1 method, no-auth (0x00)
-        s.write_all(&[0x05, 0x01, 0x00]).await?;
-        let mut resp = [0u8; 2];
-        s.read_exact(&mut resp).await?;
-        if resp[0] != 0x05 || resp[1] != 0x00 {
-            bail!("SOCKS5 proxy rejected no-auth handshake: {:?}", resp);
-        }
-        let pkt = build_socks5_connect_packet(&target_host, target_port)?;
-        s.write_all(&pkt).await?;
-        let mut hdr = [0u8; 4];
-        s.read_exact(&mut hdr).await?;
-        if hdr[0] != 0x05 || hdr[1] != 0x00 {
-            bail!("SOCKS5 CONNECT failed with code {}", hdr[1]);
-        }
-        // Drain bound address bytes based on ATYP
-        match hdr[3] {
-            0x01 => {
-                let mut skip = [0u8; 6];
-                s.read_exact(&mut skip).await?;
+        let userinfo = extract_proxy_userinfo(&proxy);
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let mut s = TcpStream::connect((ph.as_str(), pp))
+                .await
+                .with_context(|| format!("connect SOCKS5 proxy {ph}:{pp}"))?;
+            if let Some(ref ui) = userinfo {
+                let (user, pass) = ui.split_once(':').unwrap_or((ui.as_str(), ""));
+                s.write_all(&[0x05, 0x02, 0x00, 0x02]).await?;
+                let mut resp = [0u8; 2];
+                s.read_exact(&mut resp).await?;
+                if resp[0] != 0x05 {
+                    bail!("SOCKS5 invalid version: {:?}", resp);
+                }
+                if resp[1] == 0x02 {
+                    let ub = user.as_bytes();
+                    let pb = pass.as_bytes();
+                    if ub.len() > 255 || pb.len() > 255 {
+                        bail!("SOCKS5 credentials exceed 255 bytes");
+                    }
+                    let mut auth = Vec::with_capacity(3 + ub.len() + pb.len());
+                    auth.push(0x01);
+                    auth.push(ub.len() as u8);
+                    auth.extend_from_slice(ub);
+                    auth.push(pb.len() as u8);
+                    auth.extend_from_slice(pb);
+                    s.write_all(&auth).await?;
+                    let mut aresp = [0u8; 2];
+                    s.read_exact(&mut aresp).await?;
+                    if aresp[1] != 0x00 {
+                        bail!("SOCKS5 username/password authentication rejected");
+                    }
+                } else if resp[1] != 0x00 {
+                    bail!("SOCKS5 proxy rejected auth methods: {:?}", resp);
+                }
+            } else {
+                s.write_all(&[0x05, 0x01, 0x00]).await?;
+                let mut resp = [0u8; 2];
+                s.read_exact(&mut resp).await?;
+                if resp[0] != 0x05 || resp[1] != 0x00 {
+                    bail!("SOCKS5 proxy rejected no-auth handshake: {:?}", resp);
+                }
             }
-            0x03 => {
-                let mut len = [0u8; 1];
-                s.read_exact(&mut len).await?;
-                let mut skip = vec![0u8; len[0] as usize + 2];
-                s.read_exact(&mut skip).await?;
+            let pkt = build_socks5_connect_packet(&target_host, target_port)?;
+            s.write_all(&pkt).await?;
+            let mut hdr = [0u8; 4];
+            s.read_exact(&mut hdr).await?;
+            if hdr[0] != 0x05 || hdr[1] != 0x00 {
+                bail!("SOCKS5 CONNECT failed with code {}", hdr[1]);
             }
-            0x04 => {
-                let mut skip = [0u8; 18];
-                s.read_exact(&mut skip).await?;
+            match hdr[3] {
+                0x01 => {
+                    let mut skip = [0u8; 6];
+                    s.read_exact(&mut skip).await?;
+                }
+                0x03 => {
+                    let mut len = [0u8; 1];
+                    s.read_exact(&mut len).await?;
+                    let mut skip = vec![0u8; len[0] as usize + 2];
+                    s.read_exact(&mut skip).await?;
+                }
+                0x04 => {
+                    let mut skip = [0u8; 18];
+                    s.read_exact(&mut skip).await?;
+                }
+                _ => {}
             }
-            _ => {}
-        }
-        s
+            Ok::<TcpStream, anyhow::Error>(s)
+        })
+        .await
+        .map_err(|_| anyhow!("SOCKS5 proxy handshake timed out"))??
     } else {
         let (ph, pp) = parse_host_port(&proxy, 8080)?;
         let mut s = TcpStream::connect((ph.as_str(), pp))
@@ -1016,10 +1061,31 @@ impl MeshRegistry {
                     warn!("rejected pushed skill '{skill_name}': missing or mismatched content_hash");
                     return true;
                 }
-                if let Ok(existing) = assets::read_local_skill_content(&skill_name, None) {
+                // Normalize `skill_name` identically to `save_distilled_skill` and check both
+                // exact & case-insensitive matches so uppercase names cannot bypass `node_scope`.
+                let normalized_name: String = skill_name
+                    .trim()
+                    .to_ascii_lowercase()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+                    .collect();
+                for candidate in [skill_name.as_str(), normalized_name.as_str()] {
+                    if let Ok(existing) = assets::read_local_skill_content(candidate, None) {
+                        if assets::parse_skill_node_scope(&existing).is_some() {
+                            warn!(
+                                "rejected pushed skill '{skill_name}': local skill '{candidate}' is marked node_scope exclusive"
+                            );
+                            return true;
+                        }
+                    }
+                }
+                let shared_skill_file = assets::default_shared_skills_dir()
+                    .join(&normalized_name)
+                    .join("SKILL.md");
+                if let Ok(existing) = std::fs::read_to_string(&shared_skill_file) {
                     if assets::parse_skill_node_scope(&existing).is_some() {
                         warn!(
-                            "rejected pushed skill '{skill_name}': local skill is marked node_scope exclusive"
+                            "rejected pushed skill '{skill_name}': shared skill is marked node_scope exclusive"
                         );
                         return true;
                     }
@@ -1157,20 +1223,42 @@ impl MeshRegistry {
         PairingCodeInfo { code, expires_at }
     }
 
-    pub(crate) fn is_valid_auth_token(&self, token: &str) -> bool {
+    /// Verify an inbound auth token and return the authenticated identity.
+    /// Per-peer tokens return `Some(Some(bound_node_id))` so callers MUST enforce that the
+    /// peer cannot impersonate another node or evade revocation by sending a forged `node_id`.
+    /// The master hub token returns `Some(None)`.
+    pub(crate) fn authenticate_token(&self, token: &str) -> Option<Option<String>> {
         if ct_eq(token, &self.token) {
-            return true;
+            return Some(None);
         }
-        if self.issued_tokens.lock().unwrap().keys().any(|k| ct_eq(token, k)) {
-            return true;
+        {
+            let issued = self.issued_tokens.lock().unwrap();
+            for (k, bound_id) in issued.iter() {
+                if ct_eq(token, k) {
+                    return Some(Some(bound_id.clone()));
+                }
+            }
         }
         if let Some(db) = self.db.lock().unwrap().clone() {
             let hash = sha256_hex(token);
-            if let Ok(Some(_)) = db.verify_and_touch_peer_token_hash(&hash) {
-                return true;
+            if let Ok(Some(peer)) = db.verify_and_touch_peer_token_hash(&hash) {
+                return Some(Some(peer.peer_node_id));
             }
         }
-        false
+        None
+    }
+
+    pub(crate) fn is_valid_auth_token_for_node(&self, token: &str, claimed_node_id: &str) -> bool {
+        match self.authenticate_token(token) {
+            Some(None) => true,
+            Some(Some(bound_id)) => bound_id == claimed_node_id,
+            None => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_valid_auth_token(&self, token: &str) -> bool {
+        self.authenticate_token(token).is_some()
     }
 
     #[cfg(test)]
@@ -1229,6 +1317,23 @@ impl MeshRegistry {
             self.pairing_codes.lock().unwrap().clear();
             warn!("配对码连续失败 5 次，已自动作废当前所有配对码防止爆破");
         }
+    }
+
+    /// Increment the global consecutive pairing failure counter across all transports
+    /// (WS / Relay / Iroh). After 5 consecutive failures, all active 6-digit pairing codes
+    /// are immediately invalidated to prevent key-rotation brute-force on Iroh/Relay.
+    pub(crate) fn record_global_pair_failure(&self) {
+        let mut g = self.pairing_guard.lock().unwrap();
+        g.0 = g.0.saturating_add(1);
+        if g.0 >= 5 {
+            g.0 = 0;
+            self.pairing_codes.lock().unwrap().clear();
+            warn!("配对码连续失败 5 次，已自动作废当前所有配对码防止爆破");
+        }
+    }
+
+    pub(crate) fn record_pair_success_global(&self) {
+        self.pairing_guard.lock().unwrap().0 = 0;
     }
 
     pub(crate) fn record_pair_success(&self, ip: std::net::IpAddr) {
@@ -1420,11 +1525,11 @@ impl MeshRegistry {
                                 let _ = ws_write.send(WsMessage::Text(ack.into())).await;
                                 return;
                             }
-                            if !reg.is_valid_auth_token(&token) {
+                            if !reg.is_valid_auth_token_for_node(&token, &node_id) {
                                 reg.record_source_failure(&src_key);
                                 let ack = serde_json::to_string(&MeshFrame::AuthAck {
                                     ok: false,
-                                    message: "invalid pairing token".into(),
+                                    message: "invalid pairing token or node identity mismatch".into(),
                                     peer_info: None,
                                 })
                                 .unwrap_or_default();
@@ -1701,6 +1806,9 @@ mod tests {
 
         let peer_tok = reg.issue_peer_token("node-x");
         assert!(reg.is_valid_auth_token(&peer_tok));
+        assert!(reg.is_valid_auth_token_for_node(&peer_tok, "node-x"));
+        assert!(!reg.is_valid_auth_token_for_node(&peer_tok, "node-victim"));
+        assert!(reg.is_valid_auth_token_for_node(&reg.token, "any-node"));
         assert!(reg.is_valid_auth_token(&reg.token));
         assert!(!reg.is_valid_auth_token("wrong-token"));
         assert!(!ct_eq("abc", "abcd"));

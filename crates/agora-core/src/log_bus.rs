@@ -165,6 +165,24 @@ fn redact_url_query_and_invites(input: &str) -> String {
             cursor = start + len;
         }
     }
+    // Redact embedded URL credentials (`scheme://user:pass@host`)
+    let mut u_cur = 0;
+    while let Some(rel) = s[u_cur..].find("://") {
+        let cred_start = u_cur + rel + 3;
+        let rest = &s[cred_start..];
+        let seg_end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | ']'))
+            .unwrap_or(rest.len());
+        let authority = &rest[..seg_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            if authority[..at_pos].contains(':') {
+                s.replace_range(cred_start..cred_start + at_pos, "***:***");
+                u_cur = cred_start + 7;
+                continue;
+            }
+        }
+        u_cur = cred_start;
+    }
     // Redact sensitive URL query params (?key=..., &token=..., &psk=..., etc.)
     const QKEYS: &[&str] = &["key=", "token=", "pair_code=", "psk=", "secret=", "auth_key="];
     let mut out = String::with_capacity(s.len());
@@ -205,6 +223,8 @@ fn redact_url_query_and_invites(input: &str) -> String {
 
 fn redact_prefixed_tokens(input: &str) -> String {
     const PREFIXES: &[&str] = &[
+        "agora_peer_",
+        "agora_",
         "sk-proj-",
         "sk-ant-",
         "github_pat_",
@@ -374,6 +394,8 @@ fn is_sensitive_key(key_raw_lower: &str) -> bool {
             | "pair_code"
             | "pairing_code"
             | "relay_auth_key"
+            | "x_agora_relay_key"
+            | "x_agora_channel_token"
             | "auth_key"
             | "relay_psk"
             | "relay_secret"

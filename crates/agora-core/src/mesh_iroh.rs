@@ -315,11 +315,11 @@ impl MeshRegistry {
                                 transport.flush_and_abort(Duration::from_millis(200)).await;
                                 return;
                             }
-                            if !reg_c.is_valid_auth_token(&token) {
+                            if !reg_c.is_valid_auth_token_for_node(&token, &node_id) {
                                 reg_c.record_source_failure(&src_key);
                                 let ack = MeshFrame::AuthAck {
                                     ok: false,
-                                    message: "授权已失效或被吊销".into(),
+                                    message: "授权已失效、被吊销或节点身份不匹配".into(),
                                     peer_info: None,
                                 };
                                 let _ = transport
@@ -364,6 +364,7 @@ impl MeshRegistry {
                             }
                             if !reg_c.consume_pairing_code(&code) {
                                 reg_c.record_source_failure(&src_key);
+                                reg_c.record_global_pair_failure();
                                 let ack = MeshFrame::PairAck {
                                     ok: false,
                                     issued_token: None,
@@ -377,6 +378,7 @@ impl MeshRegistry {
                                 return;
                             }
                             reg_c.record_source_success(&src_key);
+                            reg_c.record_pair_success_global();
                             let peer_tok = reg_c.issue_peer_token_named(&node_id, &node_name);
                             let ack = MeshFrame::PairAck {
                                 ok: true,
@@ -443,6 +445,7 @@ impl MeshRegistry {
     }
 
     pub async fn stop_iroh_endpoint(&self) {
+        let _init_guard = self.iroh_init_lock.lock().await;
         if let Some(ah) = self.iroh_accept_abort.lock().unwrap().take() {
             ah.abort();
         }

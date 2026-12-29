@@ -65,7 +65,7 @@ pub struct QueuedTurnRecord {
 
 // Column lists keep SELECT statements in sync with the row mappers below.
 const ROOM_COLS: &str = "id, name, repo_path, base_branch, collab_mode, lead_agent_id, \
-     max_auto_hops, anti_sycophancy, rolling_summary, pinned_context, cold_start_context_limit, \
+     max_auto_hops, anti_sycophancy, roundtable_all, rolling_summary, pinned_context, cold_start_context_limit, \
      run_budget_secs, verify_command, worktree_env_files, local_only, status, created_at";
 const AGENT_COLS: &str = "id, room_id, handle, display_name, adapter_type, model, reasoning, \
      write_mode, system_prompt, external_session_id, adapter_config_json, capabilities_json, status, \
@@ -108,6 +108,7 @@ fn room_from_row(row: &rusqlite::Row) -> rusqlite::Result<Room> {
         lead_agent_id: row.get("lead_agent_id")?,
         max_auto_hops: row.get("max_auto_hops")?,
         anti_sycophancy: row.get("anti_sycophancy")?,
+        roundtable_all: row.get::<_, bool>("roundtable_all").unwrap_or(true),
         rolling_summary: row.get("rolling_summary")?,
         pinned_context: row.get::<_, String>("pinned_context").unwrap_or_default(),
         cold_start_context_limit: row.get::<_, i64>("cold_start_context_limit").unwrap_or(8),
@@ -488,6 +489,12 @@ impl Db {
             "verify_command",
             "ALTER TABLE rooms ADD COLUMN verify_command TEXT NOT NULL DEFAULT ''",
         )?;
+        Self::ensure_column(
+            &conn,
+            "rooms",
+            "roundtable_all",
+            "ALTER TABLE rooms ADD COLUMN roundtable_all INTEGER NOT NULL DEFAULT 1",
+        )?;
 
         // R-14 A+B: remote_nodes extensions + mesh_settings + hashed mesh_peer_tokens
         Self::ensure_column(
@@ -641,10 +648,10 @@ impl Db {
         } as i64;
         conn.execute(
             "INSERT INTO rooms (id, name, repo_path, base_branch, collab_mode, lead_agent_id,
-                                max_auto_hops, anti_sycophancy, rolling_summary, pinned_context,
+                                max_auto_hops, anti_sycophancy, roundtable_all, rolling_summary, pinned_context,
                                 cold_start_context_limit, run_budget_secs, verify_command,
                                 worktree_env_files, local_only, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 room.id,
                 room.name,
@@ -654,6 +661,7 @@ impl Db {
                 room.lead_agent_id.as_deref(),
                 room.max_auto_hops,
                 room.anti_sycophancy,
+                room.roundtable_all,
                 room.rolling_summary,
                 room.pinned_context,
                 cold_limit,
@@ -723,6 +731,15 @@ impl Db {
         conn.execute(
             "UPDATE rooms SET local_only = ?2 WHERE id = ?1",
             params![room_id, local_only],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_room_roundtable_all(&self, room_id: &str, roundtable_all: bool) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE rooms SET roundtable_all = ?2 WHERE id = ?1",
+            params![room_id, roundtable_all],
         )?;
         Ok(())
     }
@@ -1275,7 +1292,7 @@ impl Db {
                 let mut stmt = conn.prepare(&format!(
                     "SELECT {MESSAGE_COLS} FROM messages
                      WHERE room_id = ?1 AND created_at > ?2
-                     ORDER BY created_at DESC, id DESC LIMIT ?3"
+                     ORDER BY rowid DESC LIMIT ?3"
                 ))?;
                 rows = stmt
                     .query_map(params![room_id, ts, limit], message_from_row)?
@@ -1285,7 +1302,7 @@ impl Db {
                 let mut stmt = conn.prepare(&format!(
                     "SELECT {MESSAGE_COLS} FROM messages
                      WHERE room_id = ?1
-                     ORDER BY created_at DESC, id DESC LIMIT ?2"
+                     ORDER BY rowid DESC LIMIT ?2"
                 ))?;
                 rows = stmt
                     .query_map(params![room_id, limit], message_from_row)?
@@ -1495,6 +1512,35 @@ impl Db {
             params![msg_id, summary_text, detail.map(to_json).transpose()?],
         )?;
         Ok(())
+    }
+
+    /// R-24: Mark a message as recalled (converting it to a resolved `status_capsule`
+    /// while preserving original payload inside `detail` so the user can click "Re-edit").
+    pub fn recall_message(
+        &self,
+        room_id: &str,
+        msg_id: &str,
+        summary_text: &str,
+        detail: &serde_json::Value,
+    ) -> Result<bool> {
+        let conn = self.conn()?;
+        let affected = conn.execute(
+            "UPDATE messages
+             SET msg_type = 'status_capsule', summary_text = ?3, detail_json = ?4, is_resolved = 1
+             WHERE id = ?1 AND room_id = ?2",
+            params![msg_id, room_id, summary_text, to_json(detail)?],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// R-24: Permanently remove a single message from a room (`reply_to_id` references cascade to NULL).
+    pub fn delete_message(&self, room_id: &str, msg_id: &str) -> Result<bool> {
+        let conn = self.conn()?;
+        let affected = conn.execute(
+            "DELETE FROM messages WHERE id = ?1 AND room_id = ?2",
+            params![msg_id, room_id],
+        )?;
+        Ok(affected > 0)
     }
 }
 
@@ -2280,6 +2326,7 @@ mod tests {
             lead_agent_id: None,
             max_auto_hops: 2,
             anti_sycophancy: true,
+            roundtable_all: true,
             rolling_summary: String::new(),
             pinned_context: String::new(),
             cold_start_context_limit: 8,

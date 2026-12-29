@@ -1,9 +1,20 @@
-import React, { useEffect, useId, useState } from "react";
-import { BookMarked, Check, ChevronDown, Copy, CornerUpLeft, Image as ImageIcon } from "lucide-react";
+import React, { useEffect, useId, useMemo, useState } from "react";
+import {
+  BookMarked,
+  Check,
+  ChevronDown,
+  Copy,
+  CornerUpLeft,
+  GitCompare,
+  Image as ImageIcon,
+  RotateCcw,
+  Trash2,
+  Undo2,
+} from "lucide-react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { api } from "../api";
 import { useI18n } from "../i18n";
-import type { DecisionOption, DispatchPlan, Message } from "../types";
+import type { DecisionOption, DispatchPlan, Message, WorktreeDiff } from "../types";
 
 function initials(handle: string): string {
   const clean = handle.replace(/^hermes-/, "");
@@ -79,7 +90,7 @@ function renderInline(text: string): React.ReactNode {
     if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
       return (
         <strong key={i} className="font-semibold text-[var(--fg)]">
-          {part.slice(2, -2)}
+          {renderInline(part.slice(2, -2))}
         </strong>
       );
     }
@@ -333,6 +344,15 @@ interface MessageItemProps {
   onQuote: (message: Message) => void;
   onJumpToMessage: (msgId: string) => void;
   onSaveArtifact?: (message: Message) => void;
+  onRecallMessage?: (roomId: string, msgId: string) => void | Promise<void>;
+  onReeditRecalled?: (text: string, images: string[], replyToId: string | null) => void;
+  onDeleteMessage?: (roomId: string, msgId: string) => void | Promise<void>;
+  onRollbackTurn?: (
+    roomId: string,
+    checkpointKey: string,
+    beforeRef: string,
+    agentHandle: string,
+  ) => void | Promise<void>;
 }
 
 export const MessageItem = React.memo(function MessageItem({
@@ -345,26 +365,101 @@ export const MessageItem = React.memo(function MessageItem({
   onQuote,
   onJumpToMessage,
   onSaveArtifact,
+  onRecallMessage,
+  onReeditRecalled,
+  onDeleteMessage,
+  onRollbackTurn,
 }: MessageItemProps) {
   const { tr } = useI18n();
   // Local expanded state so clicking "执行日志" re-renders ONLY this single card (< 0.5ms)
   const [traceOpen, setTraceOpen] = useState(false);
   const [msgCopied, setMsgCopied] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [turnDiffOpen, setTurnDiffOpen] = useState(false);
+  const [turnDiffLoading, setTurnDiffLoading] = useState(false);
+  const [turnDiff, setTurnDiff] = useState<WorktreeDiff | null>(null);
+  const [turnDiffErr, setTurnDiffErr] = useState<string | null>(null);
 
   useEffect(() => {
     setSubmitting(false);
   }, [m.id, m.is_resolved]);
 
-  const imagePath =
-    typeof m.detail?.image_path === "string" && m.detail.image_path.trim()
-      ? m.detail.image_path
-      : null;
+  useEffect(() => {
+    setTurnDiffOpen(false);
+    setTurnDiff(null);
+    setTurnDiffErr(null);
+  }, [m.id]);
+
+  const turnCheckpoint = useMemo(() => {
+    const raw = m.detail?.checkpoint as
+      | { key?: string; before_ref?: string; after_ref?: string; changed_files?: number }
+      | undefined;
+    if (!raw || typeof raw.before_ref !== "string" || typeof raw.after_ref !== "string") {
+      return null;
+    }
+    return {
+      key: typeof raw.key === "string" && raw.key ? raw.key : "main",
+      beforeRef: raw.before_ref,
+      afterRef: raw.after_ref,
+      changedFiles: typeof raw.changed_files === "number" ? raw.changed_files : 0,
+    };
+  }, [m.detail]);
+
+  const imagePaths = useMemo(() => {
+    const out: string[] = [];
+    if (Array.isArray(m.detail?.image_paths)) {
+      for (const p of m.detail.image_paths) {
+        if (typeof p === "string" && p.trim() && !out.includes(p.trim())) {
+          out.push(p.trim());
+        }
+      }
+    }
+    if (typeof m.detail?.image_path === "string" && m.detail.image_path.trim()) {
+      const p = m.detail.image_path.trim();
+      if (!out.includes(p)) out.push(p);
+    }
+    return out;
+  }, [m.detail]);
+
+  // R-24: WeChat-style recalled human message capsule with 1-click "Re-edit"
+  if (m.detail?.recalled === true) {
+    const recalledText =
+      typeof m.detail?.recalled_text === "string" ? m.detail.recalled_text : "";
+    const recalledImages = Array.isArray(m.detail?.recalled_images)
+      ? m.detail.recalled_images.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+      : [];
+    const recalledReplyId =
+      typeof m.detail?.recalled_reply_to_id === "string" ? m.detail.recalled_reply_to_id : null;
+    return (
+      <div className="group flex items-center justify-center gap-2 py-1 text-[11px] text-[var(--muted)]">
+        <span>{tr("你撤回了一条消息", "You recalled a message")}</span>
+        {onReeditRecalled && (recalledText || recalledImages.length > 0) && (
+          <button
+            type="button"
+            onClick={() => onReeditRecalled(recalledText, recalledImages, recalledReplyId)}
+            className="text-[var(--primary)] hover:underline font-medium"
+          >
+            {tr("重新编辑", "Re-edit")}
+          </button>
+        )}
+        {onDeleteMessage && (
+          <button
+            type="button"
+            onClick={() => onDeleteMessage(roomId, m.id)}
+            title={tr("删除此撤回记录", "Delete recalled notice")}
+            className="opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto transition-opacity p-0.5 rounded hover:text-[#ef4444]"
+          >
+            <Trash2 className="w-3 h-3" />
+          </button>
+        )}
+      </div>
+    );
+  }
 
   if (m.sender_handle === "human") {
     return (
       <div className="group flex justify-end items-start gap-1.5">
-        <div className="hidden group-hover:flex items-center gap-1 mt-1.5 shrink-0">
+        <div className="flex items-center gap-1 mt-1.5 shrink-0 opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto transition-opacity duration-100">
           <span className="text-[10px] text-[var(--muted)] tabular-nums">
             {formatMsgTime(m.created_at)}
           </span>
@@ -375,6 +470,24 @@ export const MessageItem = React.memo(function MessageItem({
           >
             <CornerUpLeft className="w-3 h-3" /> {tr("引用", "Quote")}
           </button>
+          {onRecallMessage && (
+            <button
+              onClick={() => onRecallMessage(roomId, m.id)}
+              title={tr("撤回此消息（撤回后可重新编辑）", "Recall message (can re-edit afterwards)")}
+              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] text-[10px] text-[var(--muted)] hover:text-[var(--fg)] hover:border-[var(--primary)]"
+            >
+              <Undo2 className="w-3 h-3" /> {tr("撤回", "Recall")}
+            </button>
+          )}
+          {onDeleteMessage && (
+            <button
+              onClick={() => onDeleteMessage(roomId, m.id)}
+              title={tr("永久删除此消息", "Delete message")}
+              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] text-[10px] text-[var(--muted)] hover:text-[#ef4444] hover:border-[#ef4444]/60"
+            >
+              <Trash2 className="w-3 h-3" /> {tr("删除", "Delete")}
+            </button>
+          )}
         </div>
         <div className="max-w-[82%] space-y-1">
           {m.reply_to_id && (
@@ -393,7 +506,13 @@ export const MessageItem = React.memo(function MessageItem({
           )}
           <div className="rounded-xl rounded-tr-sm px-3.5 py-2 bg-[var(--primary)] text-white text-xs leading-relaxed whitespace-pre-wrap break-words">
             {m.summary_text}
-            {imagePath && <AttachedImagePreview path={imagePath} />}
+            {imagePaths.length > 0 && (
+              <div className={imagePaths.length > 1 ? "grid grid-cols-2 gap-1.5 mt-1" : ""}>
+                {imagePaths.map((p) => (
+                  <AttachedImagePreview key={p} path={p} />
+                ))}
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -512,7 +631,7 @@ export const MessageItem = React.memo(function MessageItem({
         {initials(m.sender_handle)}
       </div>
       <div className="flex-1 min-w-0 rounded-xl border border-[var(--border)] bg-[var(--card)] p-3 text-xs space-y-2">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center justify-between gap-2 min-h-[22px]">
           <div className="inline-flex items-center gap-2 min-w-0">
             <span className="font-semibold">@{m.sender_handle}</span>
             {m.detail?.interrupted === true && (
@@ -533,7 +652,7 @@ export const MessageItem = React.memo(function MessageItem({
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
             {m.msg_type !== "status_capsule" && (
-              <>
+              <div className="inline-flex items-center gap-1.5 opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto transition-opacity duration-100">
                 <button
                   onClick={() => {
                     navigator.clipboard
@@ -545,7 +664,7 @@ export const MessageItem = React.memo(function MessageItem({
                       .catch(() => {});
                   }}
                   title={tr("复制整条消息", "Copy message")}
-                  className="hidden group-hover:inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[10px] text-[var(--muted)] hover:text-[var(--fg)] hover:border-[var(--primary)]"
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[10px] text-[var(--muted)] hover:text-[var(--fg)] hover:border-[var(--primary)]"
                 >
                   {msgCopied ? (
                     <Check className="w-3 h-3 text-[#22c55e]" />
@@ -560,7 +679,7 @@ export const MessageItem = React.memo(function MessageItem({
                     "引用此消息并附带上下文交给其他成员",
                     "Quote message with context for another agent",
                   )}
-                  className="hidden group-hover:inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[10px] text-[var(--muted)] hover:text-[var(--fg)] hover:border-[var(--primary)]"
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[10px] text-[var(--muted)] hover:text-[var(--fg)] hover:border-[var(--primary)]"
                 >
                   <CornerUpLeft className="w-3 h-3" /> {tr("引用", "Quote")}
                 </button>
@@ -568,12 +687,21 @@ export const MessageItem = React.memo(function MessageItem({
                   <button
                     onClick={() => onSaveArtifact(m)}
                     title={tr("将此回复独立归档到房间产物库", "Archive reply as a room Artifact")}
-                    className="hidden group-hover:inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[10px] text-[var(--muted)] hover:text-[var(--primary)] hover:border-[var(--primary)]"
+                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[10px] text-[var(--muted)] hover:text-[var(--primary)] hover:border-[var(--primary)]"
                   >
                     <BookMarked className="w-3 h-3" /> {tr("收为产物", "Artifact")}
                   </button>
                 )}
-              </>
+                {onDeleteMessage && (
+                  <button
+                    onClick={() => onDeleteMessage(roomId, m.id)}
+                    title={tr("删除此消息", "Delete message")}
+                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[10px] text-[var(--muted)] hover:text-[#ef4444] hover:border-[#ef4444]/60"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
             )}
             {trace.length > 0 && (
               <button
@@ -621,17 +749,135 @@ export const MessageItem = React.memo(function MessageItem({
               </button>
             </div>
           )}
-        {m.sender_handle === "system" && m.summary_text.includes("未连接 MCP") && (
+        {m.sender_handle === "system" &&
+          (m.detail?.mcp_wakeup === true || m.summary_text.includes("未连接 MCP")) && (
           <div className="pt-1">
             <button
               onClick={() => {
-                const targetHandle = m.summary_text.match(/@([a-zA-Z0-9_-]+)/)?.[1];
+                const targetHandle =
+                  typeof m.detail?.target_handle === "string" && m.detail.target_handle
+                    ? m.detail.target_handle
+                    : m.summary_text.match(/@([a-zA-Z0-9_-]+)/)?.[1];
                 onCopyWakeup(targetHandle);
               }}
               className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--primary)] text-[11px] font-medium"
             >
-              <Copy className="w-3 h-3" /> {tr("复制指令", "Copy Prompt")}
+              <Copy className="w-3 h-3" /> {tr("复制值班指令", "Copy Standby Prompt")}
             </button>
+          </div>
+        )}
+        {turnCheckpoint && turnCheckpoint.changedFiles > 0 && (
+          <div className="pt-1.5 border-t border-[var(--border)]/60 space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <button
+                type="button"
+                onClick={async () => {
+                  const next = !turnDiffOpen;
+                  setTurnDiffOpen(next);
+                  if (next && !turnDiff && !turnDiffLoading) {
+                    setTurnDiffLoading(true);
+                    setTurnDiffErr(null);
+                    try {
+                      const d = await api.diffBetweenCheckpoints(
+                        roomId,
+                        turnCheckpoint.beforeRef,
+                        turnCheckpoint.afterRef,
+                      );
+                      setTurnDiff(d);
+                    } catch (e) {
+                      setTurnDiffErr(e instanceof Error ? e.message : String(e));
+                    } finally {
+                      setTurnDiffLoading(false);
+                    }
+                  }
+                }}
+                className="inline-flex items-center gap-1 text-[var(--muted)] hover:text-[var(--fg)] transition"
+              >
+                <GitCompare className="w-3.5 h-3.5 text-[var(--primary)]" />
+                <span>
+                  {tr(
+                    `本轮改动 (${turnCheckpoint.changedFiles} 个文件)`,
+                    `Turn changes (${turnCheckpoint.changedFiles} file${turnCheckpoint.changedFiles > 1 ? "s" : ""})`,
+                  )}
+                </span>
+                <ChevronDown
+                  className={`w-3 h-3 transition-transform ${turnDiffOpen ? "rotate-180" : ""}`}
+                />
+              </button>
+              {onRollbackTurn && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onRollbackTurn(
+                      roomId,
+                      turnCheckpoint.key,
+                      turnCheckpoint.beforeRef,
+                      m.sender_handle,
+                    )
+                  }
+                  title={tr(
+                    "安全回滚到本轮执行前的 Git 快照（保留未追踪的环境文件）",
+                    "Safely revert to the Git checkpoint before this turn",
+                  )}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[10px] text-[var(--muted)] hover:text-[#ef4444] hover:border-[#ef4444]/60 transition"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>{tr("撤回本轮改动", "Revert Turn")}</span>
+                </button>
+              )}
+            </div>
+            {turnDiffOpen && (
+              <div className="rounded-lg border border-[var(--border)] bg-[var(--bg)] overflow-hidden text-[11px]">
+                {turnDiffLoading && (
+                  <div className="p-2 text-[var(--muted)]">{tr("正在加载本轮 Diff...", "Loading turn diff...")}</div>
+                )}
+                {turnDiffErr && (
+                  <div className="p-2 text-[#ef4444]">{turnDiffErr}</div>
+                )}
+                {turnDiff && (
+                  <div className="divide-y divide-[var(--border)]/60">
+                    {turnDiff.files.length > 0 && (
+                      <div className="px-2.5 py-1.5 flex flex-wrap gap-1.5">
+                        {turnDiff.files.map((f) => (
+                          <span
+                            key={f.path}
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--border)] font-mono text-[10px]"
+                          >
+                            <span className="text-[var(--fg)]/90">{f.path}</span>
+                            {f.additions > 0 && (
+                              <span className="text-[#22c55e]">+{f.additions}</span>
+                            )}
+                            {f.deletions > 0 && (
+                              <span className="text-[#ef4444]">-{f.deletions}</span>
+                            )}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {turnDiff.unified_diff.trim().length > 0 && (
+                      <pre className="p-2 max-h-60 overflow-auto scroll-thin font-mono text-[10px] leading-relaxed">
+                        {turnDiff.unified_diff.split("\n").slice(0, 220).map((line, idx) => (
+                          <div
+                            key={idx}
+                            className={
+                              line.startsWith("+") && !line.startsWith("+++")
+                                ? "text-[#22c55e] bg-[#22c55e]/8 px-1"
+                                : line.startsWith("-") && !line.startsWith("---")
+                                  ? "text-[#ef4444] bg-[#ef4444]/8 px-1"
+                                  : line.startsWith("@@") || line.startsWith("diff --git")
+                                    ? "text-[var(--primary)] font-semibold px-1"
+                                    : "text-[var(--fg)]/80 px-1"
+                            }
+                          >
+                            {line || " "}
+                          </div>
+                        ))}
+                      </pre>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
         {traceOpen && trace.length > 0 && (

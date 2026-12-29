@@ -767,11 +767,11 @@ impl MeshRegistry {
                                 transport.flush_and_abort(Duration::from_millis(200)).await;
                                 continue;
                             }
-                            if !self.is_valid_auth_token(&token) {
+                            if !self.is_valid_auth_token_for_node(&token, &node_id) {
                                 self.record_source_failure(&src_key);
                                 let ack = MeshFrame::AuthAck {
                                     ok: false,
-                                    message: "授权已失效或被吊销".into(),
+                                    message: "授权已失效、被吊销或节点身份不匹配".into(),
                                     peer_info: None,
                                 };
                                 let _ = transport.tx.send(serde_json::to_string(&ack).unwrap_or_default());
@@ -810,6 +810,7 @@ impl MeshRegistry {
                             }
                             if !self.consume_pairing_code(&code) {
                                 self.record_source_failure(&src_key);
+                                self.record_global_pair_failure();
                                 let ack = MeshFrame::PairAck {
                                     ok: false,
                                     issued_token: None,
@@ -821,6 +822,7 @@ impl MeshRegistry {
                                 continue;
                             }
                             self.record_source_success(&src_key);
+                            self.record_pair_success_global();
                             let peer_tok = self.issue_peer_token_named(&node_id, &node_name);
                             let ack = MeshFrame::PairAck {
                                 ok: true,
@@ -990,21 +992,24 @@ impl MeshRegistry {
                                 unified_diff,
                                 patch_bundle,
                             } => {
-                                self.remote_diffs
-                                    .lock()
-                                    .unwrap()
-                                    .entry(room_id.clone())
-                                    .or_default()
-                                    .push(RemoteDiffRecord {
-                                        task_id,
-                                        room_id,
-                                        node_id: remote_id.clone(),
-                                        agent_handle,
-                                        branch_name,
-                                        unified_diff,
-                                        patch_bundle,
-                                        received_at: now_ms(),
-                                    });
+                                const MAX_DIFF_BYTES: usize = 256 * 1024;
+                                const MAX_DIFFS_PER_ROOM: usize = 30;
+                                let mut diffs = self.remote_diffs.lock().unwrap();
+                                let list = diffs.entry(room_id.clone()).or_default();
+                                if list.len() >= MAX_DIFFS_PER_ROOM {
+                                    let excess = list.len() + 1 - MAX_DIFFS_PER_ROOM;
+                                    list.drain(0..excess);
+                                }
+                                list.push(RemoteDiffRecord {
+                                    task_id,
+                                    room_id,
+                                    node_id: remote_id.clone(),
+                                    agent_handle,
+                                    branch_name,
+                                    unified_diff: unified_diff.chars().take(MAX_DIFF_BYTES).collect(),
+                                    patch_bundle: patch_bundle.chars().take(MAX_DIFF_BYTES).collect(),
+                                    received_at: now_ms(),
+                                });
                                 notify();
                             }
                             MeshFrame::McpForward { req_id, payload } => {

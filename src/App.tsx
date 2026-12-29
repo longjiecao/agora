@@ -104,6 +104,7 @@ export default function App() {
   const [guiIdes, setGuiIdes] = useState<DetectedGuiIde[]>([]);
   const [draggingAgentId, setDraggingAgentId] = useState<string | null>(null);
   const [dragOverAgentId, setDragOverAgentId] = useState<string | null>(null);
+  const suppressAgentClickRef = useRef(false);
   const [scanHelpOpen, setScanHelpOpen] = useState(false);
   const [guideModalOpen, setGuideModalOpen] = useState(false);
   const [guideCollapsed, setGuideCollapsed] = useState<boolean>(
@@ -116,8 +117,8 @@ export default function App() {
   const [anchorWindow, setAnchorWindow] = useState<{ targetId: string; messages: Message[] } | null>(
     null,
   );
-  const [pastedImage, setPastedImage] = useState<string | null>(null);
-  const [pastedPreview, setPastedPreview] = useState<string | null>(null);
+  const [pastedImages, setPastedImages] = useState<string[]>([]);
+  const [pastedPreviews, setPastedPreviews] = useState<Record<string, string>>({});
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [liveTraces, setLiveTraces] = useState<Record<string, { tool: string; summary: string }[]>>({});
@@ -128,7 +129,6 @@ export default function App() {
     return saved && ["dark", "light", "warm", "dopamine"].includes(saved) ? saved : "dark";
   });
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [leadMenuOpen, setLeadMenuOpen] = useState(false);
   const [reviewMenuOpen, setReviewMenuOpen] = useState(false);
   const [contextMenuOpen, setContextMenuOpen] = useState(false);
   const [stopMenuOpen, setStopMenuOpen] = useState(false);
@@ -218,31 +218,60 @@ export default function App() {
             return;
           }
           const parts: string[] = [];
-          if (active_runs > 0) parts.push(`${active_runs} 个正在执行的任务`);
-          if (queued_messages > 0) parts.push(`${queued_messages} 条待发送消息`);
+          if (active_runs > 0) {
+            parts.push(
+              tr(`${active_runs} 个正在执行的任务`, `${active_runs} active running task(s)`),
+            );
+          }
+          if (queued_messages > 0) {
+            parts.push(
+              tr(`${queued_messages} 条待发送消息`, `${queued_messages} queued message(s)`),
+            );
+          }
           const note =
             active_runs > 0 && queued_messages > 0
-              ? "关闭后正在执行的任务将被中止，待发送消息已持久化，下次启动可继续发送。"
+              ? tr(
+                  "关闭后正在执行的任务将被中止，待发送消息已持久化，下次启动可继续发送。",
+                  "Running tasks will be terminated on exit. Queued messages are persisted and can be sent after restart.",
+                )
               : active_runs > 0
-                ? "关闭后正在执行的任务将被中止。"
-                : "待发送消息已持久化，下次启动后可手动立即发送或取消。";
-          const ok = await confirm(`当前还有 ${parts.join("、")}。\n\n${note}\n\n确认退出 Agora 吗？`, {
-            title: "确认退出 Agora",
-            kind: "warning",
-            okLabel: "确认退出",
-            cancelLabel: "留在此处",
-          });
+                ? tr(
+                    "关闭后正在执行的任务将被中止。",
+                    "Running tasks will be terminated on exit.",
+                  )
+                : tr(
+                    "待发送消息已持久化，下次启动后可手动立即发送或取消。",
+                    "Queued messages are persisted and can be sent or cancelled after restart.",
+                  );
+          const ok = await confirm(
+            tr(
+              `当前还有 ${parts.join("、")}。\n\n${note}\n\n确认退出 Agora 吗？`,
+              `There are still ${parts.join(" and ")}.\n\n${note}\n\nExit Agora anyway?`,
+            ),
+            {
+              title: tr("确认退出 Agora", "Confirm Exit Agora"),
+              kind: "warning",
+              okLabel: tr("确认退出", "Exit"),
+              cancelLabel: tr("留在此处", "Stay"),
+            },
+          );
           if (ok) {
             await win.destroy();
           }
         } catch {
           try {
-            const ok = await confirm("无法获取当前运行中任务状态，确认退出 Agora 吗？", {
-              title: "确认退出 Agora",
-              kind: "warning",
-              okLabel: "确认退出",
-              cancelLabel: "留在此处",
-            });
+            const ok = await confirm(
+              tr(
+                "无法获取当前运行中任务状态，确认退出 Agora 吗？",
+                "Could not check active tasks. Exit Agora anyway?",
+              ),
+              {
+                title: tr("确认退出 Agora", "Confirm Exit Agora"),
+                kind: "warning",
+                okLabel: tr("确认退出", "Exit"),
+                cancelLabel: tr("留在此处", "Stay"),
+              },
+            );
             if (ok) await win.destroy();
           } catch {
             // Leave window open if confirm itself fails
@@ -281,20 +310,19 @@ export default function App() {
   useEffect(() => {
     const anyOpen =
       mentionPickerOpen ||
-      leadMenuOpen ||
       reviewMenuOpen ||
       contextMenuOpen ||
       stopMenuOpen ||
       scanHelpOpen ||
       guideModalOpen ||
       newRoomOpen ||
-      addAgentOpen;
+      addAgentOpen ||
+      replyTarget !== null;
     if (!anyOpen) return;
     const onMouseDown = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
       if (target?.closest("[data-popover]")) return;
       setMentionPickerOpen(false);
-      setLeadMenuOpen(false);
       setReviewMenuOpen(false);
       setContextMenuOpen(false);
       setStopMenuOpen(false);
@@ -302,8 +330,16 @@ export default function App() {
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        const hadOverlay =
+          mentionPickerOpen ||
+          reviewMenuOpen ||
+          contextMenuOpen ||
+          stopMenuOpen ||
+          scanHelpOpen ||
+          guideModalOpen ||
+          newRoomOpen ||
+          addAgentOpen;
         setMentionPickerOpen(false);
-        setLeadMenuOpen(false);
         setReviewMenuOpen(false);
         setContextMenuOpen(false);
         setStopMenuOpen(false);
@@ -311,6 +347,9 @@ export default function App() {
         setGuideModalOpen(false);
         setNewRoomOpen(false);
         setAddAgentOpen(false);
+        if (!hadOverlay && replyTarget !== null) {
+          setReplyTarget(null);
+        }
       }
     };
     window.addEventListener("mousedown", onMouseDown);
@@ -319,7 +358,7 @@ export default function App() {
       window.removeEventListener("mousedown", onMouseDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [mentionPickerOpen, leadMenuOpen, reviewMenuOpen, contextMenuOpen, stopMenuOpen, scanHelpOpen, guideModalOpen, newRoomOpen, addAgentOpen]);
+  }, [mentionPickerOpen, reviewMenuOpen, contextMenuOpen, stopMenuOpen, scanHelpOpen, guideModalOpen, newRoomOpen, addAgentOpen, replyTarget]);
 
   useEffect(() => {
     if (!confirmKey) return;
@@ -328,19 +367,26 @@ export default function App() {
   }, [confirmKey]);
 
   useEffect(() => {
-    if (!pastedImage) {
-      setPastedPreview(null);
+    if (pastedImages.length === 0) {
+      setPastedPreviews({});
       return;
     }
     let cancelled = false;
-    api
-      .readImageDataUrl(pastedImage)
-      .then((url) => !cancelled && setPastedPreview(url))
-      .catch(() => !cancelled && setPastedPreview(null));
+    for (const p of pastedImages) {
+      if (pastedPreviews[p]) continue;
+      api
+        .readImageDataUrl(p)
+        .then((url) => {
+          if (!cancelled) {
+            setPastedPreviews((prev) => ({ ...prev, [p]: url }));
+          }
+        })
+        .catch(() => {});
+    }
     return () => {
       cancelled = true;
     };
-  }, [pastedImage]);
+  }, [pastedImages]);
 
   const activeDragCleanupRef = useRef<(() => void) | null>(null);
   useEffect(() => {
@@ -661,7 +707,7 @@ export default function App() {
     setLiveStreams({});
     setReplyTarget(null);
     setAnchorWindow(null);
-    setPastedImage(null);
+    setPastedImages([]);
     setConfirmKey(null);
     setStopMenuOpen(false);
     isNearBottomRef.current = true;
@@ -798,6 +844,97 @@ export default function App() {
     setReplyTarget(m);
     requestAnimationFrame(() => textareaRef.current?.focus());
   }, []);
+  const handleRecallMessage = useCallback(
+    async (roomId: string, msgId: string) => {
+      try {
+        await api.recallMessage(roomId, msgId);
+        if (activeRoomIdRef.current === roomId) {
+          await loadSnapshot(roomId);
+        }
+        logUiSuccess(
+          tr("已撤回消息（点击「重新编辑」可快速改写重发）", "Message recalled (click Re-edit to restore)"),
+          { source: "Hub" },
+        );
+      } catch {
+        // Logged by api.recallMessage
+      }
+    },
+    [loadSnapshot, tr],
+  );
+  const handleReeditRecalled = useCallback(
+    (text: string, images: string[], replyToId: string | null) => {
+      setInput(text);
+      if (images.length > 0) {
+        const capped = images.slice(0, 6);
+        setPastedImages(capped);
+        for (const p of capped) {
+          api
+            .readImageDataUrl(p)
+            .then((url) => setPastedPreviews((prev) => ({ ...prev, [p]: url })))
+            .catch(() => {});
+        }
+      }
+      if (replyToId) {
+        const found = messageById.get(replyToId) ?? null;
+        if (found) setReplyTarget(found);
+      }
+      requestAnimationFrame(() => textareaRef.current?.focus());
+    },
+    [messageById],
+  );
+  const handleDeleteMessage = useCallback(
+    async (roomId: string, msgId: string) => {
+      try {
+        const deleted = await api.deleteMessage(roomId, msgId);
+        if (deleted) {
+          setReplyTarget((prev) => (prev?.id === msgId ? null : prev));
+          setAnchorWindow((prev) =>
+            prev ? { ...prev, messages: prev.messages.filter((x) => x.id !== msgId) } : null,
+          );
+          if (activeRoomIdRef.current === roomId) {
+            await loadSnapshot(roomId);
+          }
+        }
+      } catch {
+        // Logged by api.deleteMessage
+      }
+    },
+    [loadSnapshot],
+  );
+  const handleRollbackTurn = useCallback(
+    async (roomId: string, checkpointKey: string, beforeRef: string, agentHandle: string) => {
+      const ok = await confirm(
+        tr(
+          `确定要安全撤回 @${agentHandle} 这一轮的文件改动吗？（会恢复到本轮执行前的 Git 快照，未追踪的环境文件将保留）`,
+          `Revert file changes made by @${agentHandle} in this turn? (Restores pre-turn Git checkpoint while preserving env files.)`,
+        ),
+        {
+          title: tr("撤回本轮改动", "Revert Turn Changes"),
+          kind: "warning",
+          okLabel: tr("确认撤回", "Revert"),
+          cancelLabel: tr("取消", "Cancel"),
+        },
+      );
+      if (!ok) return;
+      try {
+        if (checkpointKey === "main") {
+          await api.rollbackMainCheckpoint(roomId, beforeRef);
+        } else {
+          await api.rollbackCheckpoint(roomId, checkpointKey, beforeRef);
+        }
+        if (activeRoomIdRef.current === roomId) {
+          await loadSnapshot(roomId);
+        }
+        logUiSuccess(
+          tr(`已安全撤回 @${agentHandle} 的本轮改动`, `Reverted @${agentHandle}'s turn changes`),
+          { source: "Git" },
+        );
+      } catch {
+        // Logged by api
+      }
+    },
+    [loadSnapshot, tr],
+  );
   const scrollFlashTarget = useCallback((msgId: string, domPrefix: "msg" | "decision" = "msg") => {
     const el =
       document.getElementById(`${domPrefix}-${msgId}`) ??
@@ -999,6 +1136,17 @@ export default function App() {
       a.adapter_type !== "mcp_client" ||
       mcpStates[a.handle] === "listening" ||
       mcpStates[a.handle] === "working";
+    if (room.roundtable_all !== false) {
+      const runnable = agents.filter(isRunnable);
+      if (runnable.length > 1) {
+        return {
+          label: tr(`圆桌全员 (${runnable.length})`, `Roundtable (${runnable.length})`),
+          mode: "auto" as const,
+        };
+      }
+      const single = runnable[0] ?? agents[0];
+      return single ? { label: `@${single.handle}`, mode: "auto" as const } : null;
+    }
     for (let i = messages.length - 1; i >= 0; i--) {
       const sender = messages[i].sender_handle;
       if (sender === "human" || sender === "system") continue;
@@ -1009,7 +1157,7 @@ export default function App() {
     }
     const fallback = agents.find(isRunnable) ?? agents[0];
     return fallback ? { label: `@${fallback.handle}`, mode: "auto" as const } : null;
-  }, [room, agents, input, busyCliAgents, leadAgent, messages, mcpStates]);
+  }, [room, agents, input, busyCliAgents, leadAgent, messages, mcpStates, tr]);
 
   const activeStreamsFingerprint = useMemo(
     () => workingAgents.map((a) => `${a.handle}:${(liveStreams[a.handle] ?? "").length}`).join("|"),
@@ -1121,25 +1269,27 @@ export default function App() {
         const iterId = iteratingArtifactIdRef.current;
         if (iterId) {
           iteratingArtifactIdRef.current = null;
-          try {
-            const updated = await api.appendArtifactRevision(
-              iterId,
-              msg.summary_text,
-              msg.sender_handle,
-              msg.id,
-              "chat revision",
-            );
-            await loadArtifacts(activeRoomId);
-            logUiSuccess(
-              tr(
-                `已更新产物「${updated.title}」至 v${updated.active_version}`,
-                `Updated artifact "${updated.title}" to v${updated.active_version}`,
-              ),
-              { source: "UI" },
-            );
-            return;
-          } catch {
-            // Artifact was deleted while iterating; gracefully fall through to create a fresh one.
+          if (artifacts.some((a) => a.id === iterId)) {
+            try {
+              const updated = await api.appendArtifactRevision(
+                iterId,
+                msg.summary_text,
+                msg.sender_handle,
+                msg.id,
+                "chat revision",
+              );
+              await loadArtifacts(activeRoomId);
+              logUiSuccess(
+                tr(
+                  `已更新产物「${updated.title}」至 v${updated.active_version}`,
+                  `Updated artifact "${updated.title}" to v${updated.active_version}`,
+                ),
+                { source: "UI" },
+              );
+              return;
+            } catch {
+              // Artifact was deleted while iterating; fall through to create a fresh one.
+            }
           }
         }
         const title = inferArtifactTitle(
@@ -1161,11 +1311,11 @@ export default function App() {
           tr(`已收编至产物库：${created.title}`, `Saved to Artifacts: ${created.title}`),
           { source: "UI" },
         );
-      } catch (e) {
-        logUiError(tr("收编产物失败", "Failed to save artifact"), e, { source: "UI" });
+      } catch {
+        // Already logged & toasted by api.createArtifact / appendArtifactRevision
       }
     },
-    [activeRoomId, loadArtifacts, tr],
+    [activeRoomId, artifacts, loadArtifacts, tr],
   );
 
   const handleQuoteArtifactToChat = useCallback(
@@ -1339,7 +1489,10 @@ export default function App() {
 
   async function updateSettings(
     patch: Partial<
-      Pick<NonNullable<typeof room>, "collab_mode" | "lead_agent_id" | "max_auto_hops" | "anti_sycophancy">
+      Pick<
+        NonNullable<typeof room>,
+        "collab_mode" | "lead_agent_id" | "max_auto_hops" | "anti_sycophancy" | "roundtable_all"
+      >
     >,
   ) {
     if (!room) return;
@@ -1351,6 +1504,10 @@ export default function App() {
           patch.lead_agent_id !== undefined ? patch.lead_agent_id : room.lead_agent_id,
         max_auto_hops: patch.max_auto_hops ?? room.max_auto_hops,
         anti_sycophancy: patch.anti_sycophancy ?? room.anti_sycophancy,
+        roundtable_all:
+          patch.roundtable_all !== undefined
+            ? patch.roundtable_all
+            : (room.roundtable_all ?? true),
         worktree_env_files: room.worktree_env_files,
       });
       await loadSnapshot(room.id);
@@ -1360,20 +1517,26 @@ export default function App() {
   }
 
   async function handleSend() {
-    if (!room || (!input.trim() && !pastedImage)) return;
+    if (!room || (!input.trim() && pastedImages.length === 0)) return;
     const rawInput = input;
-    const text = input.trim() || "请看附带截图";
-    const img = pastedImage;
+    const text = input.trim() || tr("请看附带截图", "Please see attached image(s)");
+    const imgs = [...pastedImages];
     const reply = replyTarget;
     const replyId = reply?.id ?? null;
     setInput("");
-    setPastedImage(null);
+    setPastedImages([]);
     setReplyTarget(null);
     setAnchorWindow(null);
     isNearBottomRef.current = true;
     setShowScrollBottom(false);
     try {
-      const posted = await api.postMessage(room.id, text, img, replyId);
+      const posted = await api.postMessage(
+        room.id,
+        text,
+        imgs[0] ?? null,
+        replyId,
+        imgs.length > 0 ? imgs : null,
+      );
       if (posted.detail?.queued === true) {
         const targets = Array.isArray(posted.detail?.targets)
           ? (posted.detail.targets as string[]).join(" ")
@@ -1386,9 +1549,10 @@ export default function App() {
         );
       }
     } catch {
-      // Restore unsent draft & attachment on failure so user never loses typed content.
+      // Restore unsent draft & attachment on failure only if still in the same room.
+      if (activeRoomIdRef.current !== room.id) return;
       setInput(rawInput);
-      setPastedImage(img);
+      setPastedImages(imgs);
       setReplyTarget(reply);
     }
   }
@@ -1396,20 +1560,32 @@ export default function App() {
   async function handlePaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
     const items = e.clipboardData?.items;
     if (!items) return;
+    const imageFiles: File[] = [];
     for (const item of items) {
       if (item.type.startsWith("image/")) {
         const file = item.getAsFile();
-        if (!file) continue;
-        // Must call preventDefault synchronously before awaiting, otherwise text/HTML pastes too.
-        e.preventDefault();
-        try {
-          const buf = new Uint8Array(await file.arrayBuffer());
-          const saved = await api.savePastedImage(Array.from(buf));
-          setPastedImage(saved);
-        } catch {
-          // Already logged & toasted by api.savePastedImage
-        }
-        break;
+        if (file) imageFiles.push(file);
+      }
+    }
+    if (imageFiles.length === 0) return;
+    // Must call preventDefault synchronously before awaiting, otherwise text/HTML pastes too.
+    e.preventDefault();
+    for (const file of imageFiles) {
+      try {
+        const buf = new Uint8Array(await file.arrayBuffer());
+        const saved = await api.savePastedImage(Array.from(buf));
+        setPastedImages((prev) => {
+          if (prev.includes(saved)) return prev;
+          if (prev.length >= 6) {
+            logUiWarn(tr("单条消息最多附带 6 张图片", "Up to 6 images per message"), {
+              source: "UI",
+            });
+            return prev;
+          }
+          return [...prev, saved];
+        });
+      } catch {
+        // Already logged & toasted by api.savePastedImage
       }
     }
   }
@@ -1466,74 +1642,53 @@ export default function App() {
         <div className="flex items-center gap-2 text-xs">
           {room && (
             <>
-              {/* Lead / Peer Mode Selector */}
-              <div className="relative" data-popover>
-                <button
-                  onClick={() => {
-                    setLeadMenuOpen((v) => !v);
-                    setReviewMenuOpen(false);
-                  }}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--primary)] font-medium transition"
-                >
-                  <Star className="w-3.5 h-3.5 text-[var(--primary)]" />
-                  <span>
-                    {room.collab_mode === "lead"
-                      ? tr(
-                          `主导 · @${leadAgent?.handle ?? agents[0]?.handle ?? "未指定"}`,
-                          `Lead · @${leadAgent?.handle ?? agents[0]?.handle ?? "Unset"}`,
-                        )
-                      : tr("平等协作", "Peer Mode")}
-                  </span>
-                </button>
-                {leadMenuOpen && (
-                  <div className="absolute right-0 top-9 z-40 w-44 p-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] shadow-xl space-y-0.5">
-                    <button
-                      onClick={() => {
-                        updateSettings({ collab_mode: "peer" });
-                        setLeadMenuOpen(false);
-                      }}
-                      className={`w-full px-2 py-1 rounded text-left flex items-center justify-between hover:bg-[var(--bg)] ${
-                        room.collab_mode === "peer"
-                          ? "text-[var(--primary)] font-semibold"
-                          : "text-[var(--fg)]"
-                      }`}
-                    >
-                      <span>{tr("平等协作", "Peer Mode")}</span>
-                      {room.collab_mode === "peer" && (
-                        <span className="text-[10px]">{tr("当前", "Active")}</span>
-                      )}
-                    </button>
-                    {agents.length > 0 && (
-                      <div className="pt-1 mt-1 border-t border-[var(--border)]/70 space-y-0.5">
-                        <div className="px-2 py-0.5 text-[10px] text-[var(--muted)]">
-                          {tr("指定主导成员（先出派活计划）", "Assign Lead (proposes plan first)")}
-                        </div>
-                        {agents.map((a) => {
-                          const active =
-                            room.collab_mode === "lead" && room.lead_agent_id === a.id;
-                          return (
-                            <button
-                              key={a.id}
-                              onClick={() => {
-                                updateSettings({ collab_mode: "lead", lead_agent_id: a.id });
-                                setLeadMenuOpen(false);
-                              }}
-                              className={`w-full px-2 py-1 rounded text-left flex items-center justify-between hover:bg-[var(--bg)] ${
-                                active
-                                  ? "text-[var(--primary)] font-semibold"
-                                  : "text-[var(--fg)]"
-                              }`}
-                            >
-                              <span className="truncate">@{a.handle}</span>
-                              {active && <span className="text-[10px]">{tr("主导", "Lead")}</span>}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
+              {/* 1-Click Room Mode Toggle: Roundtable (All Online) <-> Lead Mode (no duplicate dropdown) */}
+              <button
+                onClick={() => {
+                  setReviewMenuOpen(false);
+                  if (room.collab_mode === "lead") {
+                    updateSettings({ collab_mode: "peer", roundtable_all: true });
+                  } else {
+                    updateSettings({
+                      collab_mode: "lead",
+                      lead_agent_id: leadAgent?.id ?? agents[0]?.id ?? null,
+                      roundtable_all: true,
+                    });
+                  }
+                }}
+                title={
+                  room.collab_mode === "lead"
+                    ? tr(
+                        "主导规划模式（由主管先出派活计划，在左侧成员卡片点星标可换主管）；点击切换为圆桌讨论",
+                        "Lead mode (Lead plans first; click star on sidebar member card to switch Lead). Click to switch to Roundtable.",
+                      )
+                    : tr(
+                        "圆桌讨论模式（默认全员在线并发独立作答，底栏可临时单点某人）；点击切换为主导规划",
+                        "Roundtable mode (all online agents reply concurrently; override per message below). Click to switch to Lead mode.",
+                      )
+                }
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border font-medium transition ${
+                  room.collab_mode === "lead"
+                    ? "border-[var(--primary)]/50 bg-[var(--primary)]/12 text-[var(--primary)]"
+                    : "border-[var(--border)] bg-[var(--bg)] text-[var(--fg)] hover:border-[var(--primary)]"
+                }`}
+              >
+                <Star
+                  className={`w-3.5 h-3.5 ${
+                    room.collab_mode === "lead"
+                      ? "text-[var(--primary)] fill-current"
+                      : "text-[var(--primary)]"
+                  }`}
+                />
+                <span>
+                  {room.collab_mode === "lead"
+                    ? tr(
+                        `主导 · @${leadAgent?.handle ?? agents[0]?.handle ?? "未指定"}`,
+                        `Lead · @${leadAgent?.handle ?? agents[0]?.handle ?? "Unset"}`,
+                      )
+                    : tr("圆桌讨论", "Roundtable")}
+                </span>
+              </button>
 
               {/* Cross-Machine Lock: ONLY shown when the room actually contains remote agents */}
               {agents.some(
@@ -1579,7 +1734,6 @@ export default function App() {
                     <button
                       onClick={() => {
                         setReviewMenuOpen((v) => !v);
-                        setLeadMenuOpen(false);
                       }}
                       className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border font-medium transition ${
                         strictActive
@@ -1902,47 +2056,84 @@ export default function App() {
                       return (
                         <div
                           key={a.id}
-                          draggable
-                          onDragStart={() => setDraggingAgentId(a.id)}
-                          onDragOver={(e) => {
-                            e.preventDefault();
-                            if (draggingAgentId && draggingAgentId !== a.id) {
-                              setDragOverAgentId(a.id);
-                            }
+                          data-agent-card-id={a.id}
+                          onPointerDown={(e) => {
+                            if (e.button !== 0 || agents.length < 2) return;
+                            // Ignore pointerdown on inner action buttons (write-mode toggle, inject, remove)
+                            if ((e.target as HTMLElement | null)?.closest("button")) return;
+                            const startY = e.clientY;
+                            const sourceId = a.id;
+                            let started = false;
+                            let overId: string | null = null;
+
+                            const onMove = (ev: PointerEvent) => {
+                              if (!started) {
+                                if (Math.abs(ev.clientY - startY) < 6) return;
+                                started = true;
+                                setDraggingAgentId(sourceId);
+                                document.body.style.cursor = "grabbing";
+                              }
+                              const els = document.elementsFromPoint(ev.clientX, ev.clientY);
+                              let hit: string | null = null;
+                              for (const el of els) {
+                                const card = (el as HTMLElement).closest?.("[data-agent-card-id]") as HTMLElement | null;
+                                if (card?.dataset.agentCardId) {
+                                  hit = card.dataset.agentCardId;
+                                  break;
+                                }
+                              }
+                              const nextOver = hit && hit !== sourceId ? hit : null;
+                              if (nextOver !== overId) {
+                                overId = nextOver;
+                                setDragOverAgentId(nextOver);
+                              }
+                            };
+
+                            const onUp = () => {
+                              window.removeEventListener("pointermove", onMove);
+                              window.removeEventListener("pointerup", onUp);
+                              window.removeEventListener("pointercancel", onUp);
+                              document.body.style.cursor = "";
+                              setDraggingAgentId(null);
+                              setDragOverAgentId(null);
+                              if (!started) return;
+                              suppressAgentClickRef.current = true;
+                              window.setTimeout(() => {
+                                suppressAgentClickRef.current = false;
+                              }, 80);
+                              if (!overId || overId === sourceId) return;
+                              const ids = agents.map((x) => x.id);
+                              const from = ids.indexOf(sourceId);
+                              const to = ids.indexOf(overId);
+                              if (from === -1 || to === -1) return;
+                              ids.splice(from, 1);
+                              ids.splice(to, 0, sourceId);
+                              void api
+                                .reorderAgents(room.id, ids)
+                                .then(() => loadSnapshot(room.id));
+                            };
+
+                            window.addEventListener("pointermove", onMove);
+                            window.addEventListener("pointerup", onUp);
+                            window.addEventListener("pointercancel", onUp);
                           }}
-                          onDragLeave={() => {
-                            if (dragOverAgentId === a.id) setDragOverAgentId(null);
+                          onClick={() => {
+                            if (suppressAgentClickRef.current) return;
+                            toggleMention(a.handle);
                           }}
-                          onDrop={async (e) => {
-                            e.preventDefault();
-                            setDragOverAgentId(null);
-                            if (!draggingAgentId || draggingAgentId === a.id) return;
-                            const ids = agents.map((x) => x.id);
-                            const from = ids.indexOf(draggingAgentId);
-                            const to = ids.indexOf(a.id);
-                            if (from === -1 || to === -1) return;
-                            ids.splice(from, 1);
-                            ids.splice(to, 0, draggingAgentId);
-                            setDraggingAgentId(null);
-                            await api.reorderAgents(room.id, ids);
-                            await loadSnapshot(room.id);
-                          }}
-                          onDragEnd={() => {
-                            setDraggingAgentId(null);
-                            setDragOverAgentId(null);
-                          }}
-                          onClick={() => toggleMention(a.handle)}
                           title={
                             hasMention(input, a.handle)
-                              ? "点击取消 @ · 拖动可调整回复顺位"
-                              : "点击 @ 提及 · 拖动可调整回复顺位（第 1 位为平等模式默认回复）"
+                              ? tr("点击取消 @ · 按住上下拖动可调整回复顺位", "Click to unmention · Drag up/down to reorder")
+                              : tr("点击 @ 提及 · 按住上下拖动可调整回复顺位（第 1 位为平等模式默认回复）", "Click to @mention · Drag up/down to reorder (1st is default responder)")
                           }
-                          className={`group p-2 rounded-lg border cursor-pointer flex items-center gap-2 ${
-                            dragOverAgentId === a.id
-                              ? "border-[var(--primary)] border-dashed bg-[var(--primary)]/15"
-                              : hasMention(input, a.handle)
-                                ? "border-[var(--primary)] bg-[var(--primary)]/10"
-                                : "border-[var(--border)] bg-[var(--card)] hover:border-[var(--fg)]/25"
+                          className={`group p-2 rounded-lg border cursor-grab active:cursor-grabbing flex items-center gap-2 select-none ${
+                            draggingAgentId === a.id
+                              ? "opacity-60 border-[var(--primary)] bg-[var(--card)]"
+                              : dragOverAgentId === a.id
+                                ? "border-[var(--primary)] border-dashed bg-[var(--primary)]/15"
+                                : hasMention(input, a.handle)
+                                  ? "border-[var(--primary)] bg-[var(--primary)]/10"
+                                  : "border-[var(--border)] bg-[var(--card)] hover:border-[var(--fg)]/25"
                           }`}
                         >
                           <div className="w-6 h-6 rounded-md bg-[var(--bg)] border border-[var(--border)] flex items-center justify-center text-[11px] font-semibold tracking-tight shrink-0">
@@ -1956,6 +2147,16 @@ export default function App() {
                               >
                                 {agentKindBadge(a).label}
                               </span>
+                              {room.collab_mode === "lead" &&
+                                (room.lead_agent_id === a.id ||
+                                  (!room.lead_agent_id && leadAgent?.id === a.id)) && (
+                                  <span
+                                    title={tr("当前主导成员（先出派活计划）", "Active Lead (plans first)")}
+                                    className="shrink-0"
+                                  >
+                                    <Star className="w-3 h-3 text-[var(--primary)] fill-current" />
+                                  </span>
+                                )}
                               {(room.anti_sycophancy || a.adapter_config?.strict_review === true) && (
                                 <span title="已开启严格审查" className="shrink-0">
                                   <Shield className="w-3 h-3 text-[var(--primary)]" />
@@ -2041,6 +2242,27 @@ export default function App() {
                               </button>
                             )}
                             <div className="hidden group-hover:flex items-center gap-0.5">
+                              {room.collab_mode === "lead" &&
+                                room.lead_agent_id !== a.id &&
+                                !(leadAgent?.id === a.id && !room.lead_agent_id) && (
+                                  <button
+                                    onPointerDown={(e) => e.stopPropagation()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void updateSettings({
+                                        collab_mode: "lead",
+                                        lead_agent_id: a.id,
+                                      });
+                                    }}
+                                    title={tr(
+                                      `将 @${a.handle} 设为主导成员`,
+                                      `Set @${a.handle} as Lead`,
+                                    )}
+                                    className="p-0.5 rounded hover:bg-[var(--bg)] text-[var(--muted)] hover:text-[var(--primary)]"
+                                  >
+                                    <Star className="w-3 h-3" />
+                                  </button>
+                                )}
                               {isGui && !needsMcpInject && (
                                 <button
                                   onClick={async (e) => {
@@ -2879,8 +3101,19 @@ export default function App() {
                                 </span>
                                 <span className="text-[11px] text-[var(--muted)]">
                                   {room.collab_mode === "lead"
-                                    ? `主导模式 · 由 @${leadAgent?.handle ?? nonGuiAgents[0].handle} 先出计划`
-                                    : `平等协作 · 默认发给 @${nonGuiAgents[0].handle}（顶栏可切主导）`}
+                                    ? tr(
+                                        `主导模式 · 由 @${leadAgent?.handle ?? nonGuiAgents[0].handle} 先出计划`,
+                                        `Lead Mode · @${leadAgent?.handle ?? nonGuiAgents[0].handle} plans first`,
+                                      )
+                                    : room.roundtable_all !== false
+                                      ? tr(
+                                          "圆桌讨论 · 默认全员在线并发独立作答（顶栏可切单人/主导）",
+                                          "Roundtable · All online agents reply concurrently (switch in top bar)",
+                                        )
+                                      : tr(
+                                          `圆桌单人 · 默认发给 @${nonGuiAgents[0].handle}（顶栏可切全员/主导）`,
+                                          `Roundtable Single · Default @${nonGuiAgents[0].handle} (switch in top bar)`,
+                                        )}
                                 </span>
                               </div>
                             )}
@@ -3178,6 +3411,10 @@ export default function App() {
                         onQuote={handleQuote}
                         onJumpToMessage={handleJumpToMessage}
                         onSaveArtifact={handleSaveMessageAsArtifact}
+                        onRecallMessage={handleRecallMessage}
+                        onReeditRecalled={handleReeditRecalled}
+                        onDeleteMessage={handleDeleteMessage}
+                        onRollbackTurn={handleRollbackTurn}
                       />
                     </div>
                   ))}
@@ -3225,6 +3462,36 @@ export default function App() {
                               <span className="text-[11px] text-[var(--muted)]/60 tabular-nums shrink-0">
                                 {elapsedSec}s
                               </span>
+                              {agent.adapter_type === "mcp_client" &&
+                                elapsedSec >= 180 &&
+                                !hasStream &&
+                                room && (
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      try {
+                                        await api.stopAgent(room.id, agent.handle);
+                                        await loadSnapshot(room.id);
+                                        logUiSuccess(
+                                          tr(
+                                            `已重置 @${agent.handle} 为空闲并清空积压排队`,
+                                            `Reset @${agent.handle} to idle and cleared queued inbox`,
+                                          ),
+                                          { source: "Hub" },
+                                        );
+                                      } catch {
+                                        // Logged by api.stopAgent
+                                      }
+                                    }}
+                                    title={tr(
+                                      "若 IDE 对话已卡死或中止，点击立即重置状态",
+                                      "If IDE chat stalled or stopped, click to reset status immediately",
+                                    )}
+                                    className="px-1.5 py-0.5 rounded border border-[#eab308]/50 bg-[#eab308]/12 text-[#b45309] dark:text-[#facc15] hover:bg-[#eab308]/20 text-[10px] font-medium transition shrink-0"
+                                  >
+                                    {tr("超 3 分钟无响应 · 点此重置", "No reply >3m · Reset")}
+                                  </button>
+                                )}
                             </div>
                           </div>
                         );
@@ -3334,58 +3601,90 @@ export default function App() {
 
           {/* Composer */}
           <div className="relative shrink-0 p-3 border-t border-[var(--border)] bg-[var(--card)]">
-            {mentionPickerOpen && room && (
-              <div
-                data-popover
-                className="absolute bottom-full left-3 mb-1.5 z-40 min-w-[216px] p-1.5 rounded-xl border border-[var(--border)] bg-[var(--card)] shadow-xl space-y-0.5 text-xs"
-              >
-                <button
-                  onClick={() => {
-                    toggleMention("all");
-                    setMentionPickerOpen(false);
-                  }}
-                  className={`w-full px-2.5 py-1.5 rounded-md text-left flex items-center justify-between hover:bg-[var(--bg)] ${
-                    hasMention(input, "all") ? "text-[var(--primary)] font-medium" : "text-[var(--fg)]"
-                  }`}
+            {mentionPickerOpen && room && (() => {
+              const isRoundtableAll =
+                room.collab_mode === "peer" && room.roundtable_all !== false;
+              const explicitMentions = parseMentions(input);
+              const showAllOption = !isRoundtableAll || hasMention(input, "all");
+              return (
+                <div
+                  data-popover
+                  className="absolute bottom-full left-3 mb-1.5 z-40 min-w-[228px] p-1.5 rounded-xl border border-[var(--border)] bg-[var(--card)] shadow-xl space-y-0.5 text-xs"
                 >
-                  <span>@all（全体成员）</span>
-                  {hasMention(input, "all") && <span className="text-[10px]">已选</span>}
-                </button>
-                {agents.map((a) => {
-                  const selected = hasMention(input, a.handle);
-                  return (
+                  <div className="px-2.5 py-1 text-[10px] text-[var(--muted)]">
+                    {tr("本条消息临时指定（不改房间模式）", "Override for this message only")}
+                  </div>
+                  {showAllOption && (
                     <button
-                      key={a.id}
                       onClick={() => {
-                        toggleMention(a.handle);
+                        toggleMention("all");
                         setMentionPickerOpen(false);
                       }}
                       className={`w-full px-2.5 py-1.5 rounded-md text-left flex items-center justify-between hover:bg-[var(--bg)] ${
-                        selected ? "text-[var(--primary)] font-medium" : "text-[var(--fg)]"
+                        hasMention(input, "all") ? "text-[var(--primary)] font-medium" : "text-[var(--fg)]"
                       }`}
                     >
-                      <span className="truncate">@{a.handle}</span>
-                      <span className="inline-flex items-center gap-1.5 shrink-0">
-                        <span
-                          className={`px-1 rounded border text-[9px] font-medium ${agentKindBadge(a).cls}`}
-                        >
-                          {agentKindBadge(a).label}
-                        </span>
-                        {selected && <span className="text-[10px]">已选</span>}
-                      </span>
+                      <span>{tr("@all（全体成员）", "@all (All members)")}</span>
+                      {hasMention(input, "all") && (
+                        <span className="text-[10px]">{tr("已选", "Selected")}</span>
+                      )}
                     </button>
-                  );
-                })}
-              </div>
-            )}
+                  )}
+                  {agents.map((a) => {
+                    const selected = hasMention(input, a.handle);
+                    return (
+                      <button
+                        key={a.id}
+                        onClick={() => {
+                          toggleMention(a.handle);
+                          setMentionPickerOpen(false);
+                        }}
+                        className={`w-full px-2.5 py-1.5 rounded-md text-left flex items-center justify-between hover:bg-[var(--bg)] ${
+                          selected ? "text-[var(--primary)] font-medium" : "text-[var(--fg)]"
+                        }`}
+                      >
+                        <span className="truncate">@{a.handle}</span>
+                        <span className="inline-flex items-center gap-1.5 shrink-0">
+                          <span
+                            className={`px-1 rounded border text-[9px] font-medium ${agentKindBadge(a).cls}`}
+                          >
+                            {agentKindBadge(a).label}
+                          </span>
+                          {selected && <span className="text-[10px]">{tr("已选", "Selected")}</span>}
+                        </span>
+                      </button>
+                    );
+                  })}
+                  {explicitMentions.length > 0 && (
+                    <button
+                      onClick={() => {
+                        setInput((prev) =>
+                          prev
+                            .replace(/(^|[\s\u3000])@[a-zA-Z0-9_-]+/g, "$1")
+                            .replace(/^\s+/, ""),
+                        );
+                        setMentionPickerOpen(false);
+                      }}
+                      className="w-full mt-1 pt-1.5 border-t border-[var(--border)]/60 px-2.5 py-1 rounded-md text-left text-[11px] text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--bg)]"
+                    >
+                      {tr("恢复房间默认去向", "Reset to room default")}
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
             {queuedMessages.length > 0 && room && (
               <div className="mb-2 rounded-lg border border-[var(--border)] bg-[var(--bg)]/85 overflow-hidden text-xs">
                 <div className="px-2.5 py-1 border-b border-[var(--border)]/60 flex items-center justify-between text-[11px] text-[var(--muted)]">
                   <span className="inline-flex items-center gap-1.5 font-medium">
                     <Clock className="w-3 h-3 text-[var(--primary)] shrink-0" />
-                    <span>待发送 ({queuedMessages.length}/3)</span>
+                    <span>
+                      {tr(`待发送 (${queuedMessages.length})`, `Queued (${queuedMessages.length})`)}
+                    </span>
                   </span>
-                  <span className="text-[10px] opacity-75">当前轮完成后按序自动发出</span>
+                  <span className="text-[10px] opacity-75">
+                    {tr("当前轮完成后按序自动发出", "Sent automatically in order after current turn")}
+                  </span>
                 </div>
                 <div className="divide-y divide-[var(--border)]/45">
                   {queuedMessages.map((q) => {
@@ -3393,7 +3692,9 @@ export default function App() {
                       const targetAgent = agents.find(
                         (a) => a.handle.toLowerCase() === h.toLowerCase(),
                       );
-                      return targetAgent ? !isAgentBusy(targetAgent, mcpStates) : false;
+                      return targetAgent && targetAgent.adapter_type !== "mcp_client"
+                        ? !isAgentBusy(targetAgent, mcpStates)
+                        : false;
                     });
                     return (
                       <div
@@ -3426,10 +3727,13 @@ export default function App() {
                                   // Logged by api.flushQueuedMessage
                                 }
                               }}
-                              title="目标成员当前已空闲，点击立即发出此消息"
+                              title={tr(
+                                "目标成员当前已空闲，点击立即发出此消息",
+                                "Target is idle; click to send now",
+                              )}
                               className="px-1.5 py-0.5 rounded bg-[var(--primary)]/12 text-[var(--primary)] hover:bg-[var(--primary)]/20 text-[10px] font-medium transition"
                             >
-                              立即发送
+                              {tr("立即发送", "Send now")}
                             </button>
                           )}
                           <button
@@ -3481,27 +3785,42 @@ export default function App() {
                 </button>
               </div>
             )}
-            {pastedImage && (
-              <div className="mb-2 px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] text-xs flex items-center justify-between gap-2 text-[var(--muted)]">
-                <div className="flex items-center gap-2 min-w-0">
-                  {pastedPreview && (
-                    <img
-                      src={pastedPreview}
-                      alt="附带截图预览"
-                      className="w-10 h-10 rounded object-cover border border-[var(--border)] shrink-0"
-                    />
-                  )}
-                  <span className="truncate font-mono text-[11px]">
-                    {pastedImage.split(/[\\/]/).pop()}
-                  </span>
-                </div>
-                <button
-                  onClick={() => setPastedImage(null)}
-                  title="移除图片"
-                  className="p-0.5 rounded hover:bg-[var(--card)] hover:text-[var(--fg)] shrink-0"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
+            {pastedImages.length > 0 && (
+              <div className="mb-2 px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] text-xs flex flex-wrap items-center gap-2 text-[var(--muted)]">
+                {pastedImages.map((imgPath) => (
+                  <div
+                    key={imgPath}
+                    className="relative group/img flex items-center gap-1.5 pr-1 rounded-md border border-[var(--border)] bg-[var(--card)] overflow-hidden"
+                  >
+                    {pastedPreviews[imgPath] ? (
+                      <img
+                        src={pastedPreviews[imgPath]}
+                        alt={imgPath.split(/[\\/]/).pop() ?? "image"}
+                        className="w-10 h-10 object-cover shrink-0"
+                      />
+                    ) : (
+                      <div className="w-10 h-10 flex items-center justify-center text-[10px] shrink-0">
+                        IMG
+                      </div>
+                    )}
+                    <span className="max-w-[96px] truncate font-mono text-[10px]">
+                      {imgPath.split(/[\\/]/).pop()}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPastedImages((prev) => prev.filter((p) => p !== imgPath))
+                      }
+                      title={tr("移除图片", "Remove image")}
+                      className="p-0.5 rounded hover:bg-[var(--bg)] hover:text-[var(--fg)] shrink-0"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                ))}
+                <span className="text-[10px] ml-auto opacity-75">
+                  {pastedImages.length}/6
+                </span>
               </div>
             )}
             {unreadyMentionedGuis.length > 0 && (
@@ -3588,7 +3907,11 @@ export default function App() {
                     }`}
                   >
                     <span>
-                      {effectiveTarget ? `→ ${effectiveTarget.label}` : tr("@ 成员", "@ Agent")}
+                      {effectiveTarget
+                        ? effectiveTarget.mode === "auto" || effectiveTarget.mode === "lead"
+                          ? tr(`默认：${effectiveTarget.label}`, `Default: ${effectiveTarget.label}`)
+                          : `→ ${effectiveTarget.label}`
+                        : tr("@ 临时点名", "@ Mention")}
                     </span>
                     {effectiveTarget?.mode === "queue" && (
                       <span className="text-[10px] opacity-85">{tr("排队", "Queued")}</span>
@@ -3596,34 +3919,33 @@ export default function App() {
                     <ChevronDown className="w-3 h-3 opacity-70" />
                   </button>
                   <button
-                    disabled={!room || agents.length === 0}
-                    onClick={() => {
-                      setInput((p) => {
-                        if (p.includes("独立盲审") || p.includes("blind review")) return p;
-                        const reviewers = agents
-                          .slice(0, 2)
-                          .map((a) => `@${a.handle}`)
-                          .join(" ");
-                        const prefix = tr(
-                          `${reviewers} 请进行独立盲审：`,
-                          `${reviewers} Please conduct an independent blind review: `,
-                        );
-                        return p.trim() ? `${prefix}${p.trim()}` : prefix;
-                      });
-                    }}
-                    className="px-2 py-0.5 rounded hover:bg-[var(--card)] hover:text-[var(--fg)] disabled:opacity-40"
-                  >
-                    /blind
-                  </button>
-                  <button
                     disabled={!room}
                     onClick={async () => {
                       const picked = await open({
-                        multiple: false,
+                        multiple: true,
                         filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp"] }],
                       });
-                      if (typeof picked === "string") {
-                        setPastedImage(picked);
+                      const list = Array.isArray(picked)
+                        ? picked.filter((x): x is string => typeof x === "string")
+                        : typeof picked === "string"
+                          ? [picked]
+                          : [];
+                      if (list.length > 0) {
+                        setPastedImages((prev) => {
+                          const next = [...prev];
+                          for (const p of list) {
+                            if (!next.includes(p) && next.length < 6) {
+                              next.push(p);
+                            }
+                          }
+                          if (prev.length + list.length > 6) {
+                            logUiWarn(
+                              tr("单条消息最多附带 6 张图片", "Up to 6 images per message"),
+                              { source: "UI" },
+                            );
+                          }
+                          return next;
+                        });
                       }
                     }}
                     title={tr("选择本地图片或直接 Ctrl+V 粘贴截图", "Attach image or press Ctrl+V to paste")}
@@ -3677,8 +3999,11 @@ export default function App() {
                         }}
                         title={
                           workingAgents.length > 1
-                            ? "选择要单独中止的成员，或一键全部中止"
-                            : `立即中止 @${workingAgents[0].handle} 并保留已产出内容`
+                            ? tr("选择要单独中止的成员，或一键全部中止", "Stop a specific agent or all running agents")
+                            : tr(
+                                `立即中止 @${workingAgents[0].handle} 并保留已产出内容`,
+                                `Stop @${workingAgents[0].handle} and keep generated output`,
+                              )
                         }
                         className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#ef4444]/40 text-[#ef4444] hover:bg-[#ef4444]/10 font-medium"
                       >
@@ -3691,7 +4016,7 @@ export default function App() {
                       {stopMenuOpen && workingAgents.length > 1 && room && (
                         <div className="absolute right-0 bottom-full mb-1.5 z-40 w-44 p-1 rounded-lg border border-[var(--border)] bg-[var(--card)] shadow-xl space-y-0.5 text-xs">
                           <div className="px-2 py-0.5 text-[10px] text-[var(--muted)]">
-                            选择中止对象
+                            {tr("选择中止对象", "Choose target to stop")}
                           </div>
                           {workingAgents.map((a) => (
                             <button
@@ -3768,7 +4093,7 @@ export default function App() {
                     </div>
                   )}
                   <button
-                    disabled={!room || (!input.trim() && !pastedImage)}
+                    disabled={!room || (!input.trim() && pastedImages.length === 0)}
                     onClick={handleSend}
                     className="inline-flex items-center gap-1 px-3 py-1 rounded-md bg-[var(--primary)] text-white font-medium hover:opacity-90 disabled:opacity-40"
                   >
@@ -3833,25 +4158,35 @@ export default function App() {
             onClick={(e) => e.stopPropagation()}
             className="w-[430px] rounded-xl border border-[var(--border)] bg-[var(--card)] p-4 space-y-3 text-xs shadow-2xl"
           >
-            <div className="font-semibold text-sm">添加协作成员（全 Harness / 跨机节点）</div>
+            <div className="font-semibold text-sm">
+              {tr("添加协作成员（全 Harness / 跨机节点）", "Add Collaborator (Any Harness / Remote Node)")}
+            </div>
             <div className="space-y-1">
-              <label className="text-[var(--muted)]">成员 Handle（无需 @）</label>
+              <label className="text-[var(--muted)]">
+                {tr("成员 Handle（无需 @）", "Agent Handle (without @)")}
+              </label>
               <input
                 value={agentHandle}
                 onChange={(e) => setAgentHandle(e.target.value)}
-                placeholder="例如 mac-claude / workbuddy / deepseek-review"
+                placeholder={tr(
+                  "例如 mac-claude / workbuddy / deepseek-review",
+                  "e.g. mac-claude / workbuddy / deepseek-review",
+                )}
                 className="w-full px-2.5 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] focus:outline-none focus:border-[var(--primary)]"
               />
             </div>
             <div className="grid grid-cols-2 gap-2">
               <div className="space-y-1">
-                <label className="text-[var(--muted)]">引擎 / Harness</label>
+                <label className="text-[var(--muted)]">
+                  {tr("引擎 / Harness", "Engine / Harness")}
+                </label>
                 <select
                   value={agentPreset}
                   onChange={(e) => setAgentPreset(e.target.value)}
                   className="w-full px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)]"
                 >
                   <option value="hermes">Hermes CLI</option>
+                  <option value="agy-cli">Antigravity CLI (agy)</option>
                   <option value="claude">Claude Code</option>
                   <option value="codex">Codex CLI</option>
                   <option value="gemini">Gemini CLI</option>

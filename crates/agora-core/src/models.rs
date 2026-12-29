@@ -92,6 +92,10 @@ fn default_run_budget_secs() -> u64 {
     DEFAULT_RUN_BUDGET_SECS
 }
 
+fn default_roundtable_all() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Room {
     pub id: String,
@@ -103,6 +107,10 @@ pub struct Room {
     /// 0 = every AI-to-AI hop needs human approval; N = auto hops allowed.
     pub max_auto_hops: i64,
     pub anti_sycophancy: bool,
+    /// R-21 Roundtable mode: when true (default), human messages without explicit `@mention`
+    /// broadcast to all runnable online agents simultaneously (never triggers agent-to-agent N^2 loops).
+    #[serde(default = "default_roundtable_all")]
+    pub roundtable_all: bool,
     pub rolling_summary: String,
     /// User-pinned room background briefing (never overwritten by auto rolling_summary).
     #[serde(default)]

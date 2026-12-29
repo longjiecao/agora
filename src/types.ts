@@ -26,6 +26,7 @@ export interface Room {
   lead_agent_id: string | null;
   max_auto_hops: number;
   anti_sycophancy: boolean;
+  roundtable_all?: boolean;
   rolling_summary: string;
   pinned_context?: string;
   cold_start_context_limit?: number;

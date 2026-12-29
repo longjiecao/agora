@@ -96,23 +96,18 @@ impl SideState {
         self.bump_version();
     }
 
-    fn requeue_front(&mut self, items: Vec<String>) {
-        for item in items.into_iter().rev() {
-            let len = item.len();
-            if self.queue.len() >= MAX_QUEUE_LEN || self.queue_bytes + len > MAX_SIDE_QUEUE_BYTES {
-                break;
-            }
-            self.queue_bytes = self.queue_bytes.saturating_add(len);
-            self.queue.push_front(item);
-        }
-        self.bump_version();
-    }
-
     fn deliver(&mut self, payload: String) {
         if let Some((_, ref tx)) = self.ws_tx {
             if tx.try_send(payload.clone()).is_ok() {
                 return;
             }
+            // Active WS consumer is saturated: abort the slow socket instead of silently
+            // spilling into `self.queue` (which would reorder frames and break E2EE seq).
+            if let Some(ref abort) = self.ws_abort {
+                let _ = abort.send(true);
+            }
+            self.ws_tx = None;
+            self.ws_abort = None;
         }
         self.push_queue(payload);
     }
@@ -289,19 +284,23 @@ impl RelayState {
         entry.last_active = Instant::now();
         let side = entry.side_mut(role);
         side.ws_tx = Some((conn_id, tx));
-        Ok(side.drain())
+        // Discard stale ciphertext queued for a previous E2EE session (keep only fresh
+        // E2EE handshake hellos) so a reconnecting peer never fails `CONFIRM` on old frames.
+        let backlog: Vec<String> = side
+            .drain()
+            .into_iter()
+            .filter(|f| f.starts_with("AGORA_E2EE_V2:"))
+            .collect();
+        Ok(backlog)
     }
 
-    fn unregister_ws(&self, ch: &str, role: Role, conn_id: u64, requeue: Vec<String>) {
+    fn unregister_ws(&self, ch: &str, role: Role, conn_id: u64, _requeue: Vec<String>) {
         let mut map = self.lock_channels();
         if let Some(entry) = map.get_mut(ch) {
             let side = entry.side_mut(role);
             if side.ws_tx.as_ref().map(|(id, _)| *id) == Some(conn_id) {
                 side.ws_tx = None;
                 side.ws_abort = None;
-                if !requeue.is_empty() {
-                    side.requeue_front(requeue);
-                }
             }
             entry.last_active = Instant::now();
         }

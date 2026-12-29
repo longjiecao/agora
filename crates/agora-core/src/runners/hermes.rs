@@ -30,14 +30,8 @@ impl Default for HermesCliRunner {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| {
-                let candidates = [
-                    r"G:\Hermes\hermes-agent\.hermes\bin\hermes.exe",
-                    r"G:\Hermes\hermes-agent\.hermes\bin\hermes",
-                ];
-                for c in candidates {
-                    if std::path::Path::new(c).exists() {
-                        return c.to_string();
-                    }
+                if let Some(found) = crate::runners::generic_cli::default_hermes_home_bin() {
+                    return found;
                 }
                 "hermes".to_string()
             });
@@ -76,44 +70,213 @@ pub enum StreamLine {
     Ignored,
 }
 
-pub fn parse_stream_json_line(line: &str) -> StreamLine {
+/// Parse a single JSONL line emitted by Hermes CLI, Claude Code (`--output-format stream-json`),
+/// Codex CLI (`exec --json`), or Gemini CLI (`--output-format stream-json`).
+/// Returns 0..N events because a single vendor JSON envelope (e.g., Claude `assistant` / `result`)
+/// may contain session_id, usage, tool calls, and text together.
+pub fn parse_stream_json_events(line: &str) -> Vec<StreamLine> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
-        return StreamLine::Ignored;
+        return Vec::new();
     }
     if let Some(rest) = trimmed
         .strip_prefix("session_id:")
         .or_else(|| trimmed.strip_prefix("Session:"))
     {
-        return StreamLine::SessionId(rest.trim().to_string());
+        return vec![StreamLine::SessionId(rest.trim().to_string())];
     }
     let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
         // Non-JSON plain text fallback line
-        return StreamLine::TextDelta(trimmed.to_string());
+        return vec![StreamLine::TextDelta(trimmed.to_string())];
     };
 
-    if let Some(sid) = val.get("session_id").and_then(|v| v.as_str()) {
-        if val.get("type").is_none() && val.get("event").is_none() {
-            return StreamLine::SessionId(sid.to_string());
-        }
-    }
-
+    let mut events = Vec::new();
     let kind = val
         .get("type")
         .or_else(|| val.get("event"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
+    // Standalone session/thread ID line with no `type`/`event`
+    if kind.is_empty() {
+        if let Some(sid) = val
+            .get("session_id")
+            .or_else(|| val.get("thread_id"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            return vec![StreamLine::SessionId(sid.to_string())];
+        }
+        return Vec::new();
+    }
+
     match kind {
-        "session" | "session_start" => {
-            if let Some(sid) = val.get("session_id").and_then(|v| v.as_str()) {
-                return StreamLine::SessionId(sid.to_string());
+        // Hermes / Claude `{"type":"system","subtype":"init","session_id":...}` / Gemini `init` / Codex `thread.started` / Antigravity CLI `{"event":"init","conversation_id":...}`
+        "session" | "session_start" | "init" | "system" | "thread.started" => {
+            if let Some(sid) = val
+                .get("session_id")
+                .or_else(|| val.get("conversation_id"))
+                .or_else(|| val.get("thread_id"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                events.push(StreamLine::SessionId(sid.to_string()));
             }
-            StreamLine::Ignored
+        }
+        // Antigravity CLI (`agy -p ... --output-format stream-json`): `{"event":"step_update","step_update":{...}}`
+        "step_update" => {
+            if let Some(su) = val.get("step_update") {
+                if let Some(cid) = su
+                    .get("conversation_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    events.push(StreamLine::SessionId(cid.to_string()));
+                }
+                let step_type = su.get("step_type").and_then(|v| v.as_str()).unwrap_or("");
+                let state = su.get("state").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(delta) = su
+                    .get("text_delta")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    events.push(StreamLine::TextDelta(delta.to_string()));
+                } else if !step_type.is_empty()
+                    && !matches!(step_type, "user_input" | "agent_response" | "thinking")
+                    && matches!(state, "ACTIVE" | "RUNNING" | "PENDING")
+                {
+                    let tool = su
+                        .get("tool_name")
+                        .or_else(|| su.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(step_type)
+                        .to_string();
+                    let summary = su
+                        .get("summary")
+                        .or_else(|| su.get("command"))
+                        .or_else(|| su.get("path"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(step_type)
+                        .chars()
+                        .take(120)
+                        .collect();
+                    events.push(StreamLine::ToolUse { tool, summary });
+                }
+            }
+        }
+        // Claude Code assistant message envelope: `message.content[]` may have tool_use and/or text blocks
+        "assistant" => {
+            if let Some(sid) = val.get("session_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                events.push(StreamLine::SessionId(sid.to_string()));
+            }
+            if let Some(blocks) = val.pointer("/message/content").and_then(|v| v.as_array()) {
+                for b in blocks {
+                    let btype = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if btype == "tool_use" {
+                        let tool = b.get("name").and_then(|v| v.as_str()).unwrap_or("tool").to_string();
+                        let summary = b
+                            .get("input")
+                            .map(|a| a.to_string().chars().take(120).collect::<String>())
+                            .unwrap_or_default();
+                        events.push(StreamLine::ToolUse { tool, summary });
+                    } else if btype == "text" {
+                        if let Some(t) = b.get("text").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                            events.push(StreamLine::TextDelta(t.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        // Gemini CLI `{"type":"message","role":"assistant","content":"...","delta":true}`
+        "message" => {
+            let role = val.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            if role == "assistant" || role == "model" {
+                if let Some(t) = val.get("content").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    events.push(StreamLine::TextDelta(t.to_string()));
+                }
+            }
+        }
+        // OpenAI Codex CLI `item.started` / `item.completed`
+        "item.started" | "item.completed" => {
+            if let Some(item) = val.get("item") {
+                let itype = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                match itype {
+                    "command_execution" => {
+                        if kind == "item.started" {
+                            let cmd_str = item
+                                .get("command")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .chars()
+                                .take(120)
+                                .collect::<String>();
+                            events.push(StreamLine::ToolUse {
+                                tool: "shell".to_string(),
+                                summary: cmd_str,
+                            });
+                        } else if let Some(code) = item.get("exit_code").and_then(|v| v.as_i64()) {
+                            if code != 0 {
+                                let cmd_str = item.get("command").and_then(|v| v.as_str()).unwrap_or("shell");
+                                let msg = format!("exit {code}: {cmd_str}");
+                                events.push(StreamLine::ToolError {
+                                    key: format!("shell:{code}"),
+                                    message: msg,
+                                });
+                            }
+                        }
+                    }
+                    "file_change" if kind == "item.completed" => {
+                        let summary = item
+                            .get("changes")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|c| c.get("path").and_then(|p| p.as_str()))
+                                    .take(4)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .unwrap_or_else(|| "files updated".to_string());
+                        events.push(StreamLine::ToolUse {
+                            tool: "file_change".to_string(),
+                            summary,
+                        });
+                    }
+                    "mcp_tool_call" if kind == "item.started" => {
+                        let tool = item.get("tool").and_then(|v| v.as_str()).unwrap_or("mcp").to_string();
+                        let server = item.get("server").and_then(|v| v.as_str()).unwrap_or("");
+                        events.push(StreamLine::ToolUse {
+                            tool,
+                            summary: server.to_string(),
+                        });
+                    }
+                    "agent_message" if kind == "item.completed" => {
+                        if let Some(t) = item.get("text").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                            events.push(StreamLine::FinalText(t.to_string()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // OpenAI Codex CLI `turn.completed` usage envelope
+        "turn.completed" => {
+            if let Some(u) = val.get("usage") {
+                let input = u.get("input_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+                let output = u.get("output_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+                if input > 0 || output > 0 {
+                    events.push(StreamLine::Usage {
+                        input,
+                        output,
+                        cost_usd: None,
+                    });
+                }
+            }
         }
         "tool_call" | "tool_use" | "tool_start" => {
             let tool = val
                 .get("tool")
+                .or_else(|| val.get("tool_name"))
                 .or_else(|| val.get("name"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("tool")
@@ -125,6 +288,7 @@ pub fn parse_stream_json_line(line: &str) -> StreamLine {
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| {
                     val.get("arguments")
+                        .or_else(|| val.get("parameters"))
                         .or_else(|| val.get("input"))
                         .map(|a| {
                             let s = a.to_string();
@@ -132,15 +296,17 @@ pub fn parse_stream_json_line(line: &str) -> StreamLine {
                         })
                         .unwrap_or_default()
                 });
-            StreamLine::ToolUse { tool, summary }
+            events.push(StreamLine::ToolUse { tool, summary });
         }
         "tool_result" | "tool_error" => {
             let is_err = kind == "tool_error"
                 || val.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false)
+                || val.get("status").and_then(|v| v.as_str()) == Some("error")
                 || val.get("error").is_some();
             if is_err {
                 let tool = val
                     .get("tool")
+                    .or_else(|| val.get("tool_name"))
                     .or_else(|| val.get("name"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("tool");
@@ -155,9 +321,8 @@ pub fn parse_stream_json_line(line: &str) -> StreamLine {
                     tool,
                     msg.lines().next().unwrap_or("").chars().take(60).collect::<String>()
                 );
-                return StreamLine::ToolError { key, message: msg };
+                events.push(StreamLine::ToolError { key, message: msg });
             }
-            StreamLine::Ignored
         }
         "delta" | "text_delta" | "content_block_delta" | "text" => {
             let text = val
@@ -166,10 +331,8 @@ pub fn parse_stream_json_line(line: &str) -> StreamLine {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            if text.is_empty() {
-                StreamLine::Ignored
-            } else {
-                StreamLine::TextDelta(text)
+            if !text.is_empty() {
+                events.push(StreamLine::TextDelta(text));
             }
         }
         "usage" => {
@@ -183,29 +346,90 @@ pub fn parse_stream_json_line(line: &str) -> StreamLine {
                 .or_else(|| val.get("completion_tokens"))
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0);
-            let cost = val.get("cost_usd").and_then(|v| v.as_f64());
-            StreamLine::Usage {
+            let cost = val
+                .get("cost_usd")
+                .or_else(|| val.get("total_cost_usd"))
+                .and_then(|v| v.as_f64());
+            events.push(StreamLine::Usage {
                 input,
                 output,
                 cost_usd: cost,
-            }
+            });
         }
         "final" | "result" | "assistant_message" | "done" => {
-            let text = val
-                .get("content")
-                .or_else(|| val.get("response"))
-                .or_else(|| val.get("text"))
+            // Antigravity CLI nests payload inside `val["result"]` object (`conversation_id`, `response`, `usage`)
+            let nested_res = val.get("result").filter(|v| v.is_object());
+            if let Some(sid) = val
+                .get("session_id")
+                .or_else(|| val.get("conversation_id"))
+                .or_else(|| nested_res.and_then(|r| r.get("conversation_id")))
+                .or_else(|| nested_res.and_then(|r| r.get("session_id")))
                 .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                events.push(StreamLine::SessionId(sid.to_string()));
+            }
+            if let Some(u) = val
+                .get("usage")
+                .or_else(|| val.get("stats"))
+                .or_else(|| nested_res.and_then(|r| r.get("usage")))
+            {
+                let input = u
+                    .get("input_tokens")
+                    .or_else(|| u.get("prompt_tokens"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let output = u
+                    .get("output_tokens")
+                    .or_else(|| u.get("completion_tokens"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let cost = val
+                    .get("total_cost_usd")
+                    .or_else(|| val.get("cost_usd"))
+                    .or_else(|| nested_res.and_then(|r| r.get("cost_usd")))
+                    .or_else(|| u.get("cost_usd"))
+                    .and_then(|v| v.as_f64());
+                if input > 0 || output > 0 || cost.is_some() {
+                    events.push(StreamLine::Usage {
+                        input,
+                        output,
+                        cost_usd: cost,
+                    });
+                }
+            }
+            let text = val
+                .get("result")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    nested_res
+                        .and_then(|r| r.get("response").or_else(|| r.get("content")).or_else(|| r.get("text")))
+                        .and_then(|v| v.as_str())
+                })
+                .or_else(|| val.get("content").and_then(|v| v.as_str()))
+                .or_else(|| val.get("response").and_then(|v| v.as_str()))
+                .or_else(|| val.get("text").and_then(|v| v.as_str()))
                 .unwrap_or("")
                 .to_string();
-            if text.is_empty() {
-                StreamLine::Ignored
-            } else {
-                StreamLine::FinalText(text)
+            if !text.is_empty() {
+                events.push(StreamLine::FinalText(text));
             }
         }
-        _ => StreamLine::Ignored,
+        _ => {}
     }
+    events
+}
+
+pub fn parse_stream_json_line(line: &str) -> StreamLine {
+    let mut events = parse_stream_json_events(line);
+    if events.is_empty() {
+        return StreamLine::Ignored;
+    }
+    // Prefer FinalText > Usage > ToolUse/Error > TextDelta > SessionId when single-event caller asks
+    if let Some(pos) = events.iter().position(|e| matches!(e, StreamLine::FinalText(_))) {
+        return events.swap_remove(pos);
+    }
+    events.remove(0)
 }
 
 /// Detect whether an agent's final reply contains an explicit `@human` escalation
@@ -346,9 +570,8 @@ impl AgentRunner for HermesCliRunner {
                 if let Some(r) = req.agent.reasoning.as_deref().filter(|s| !s.is_empty()) {
                     cmd.arg("--reasoning").arg(r);
                 }
-                if let Some(img) = req.image_path.as_deref().filter(|s| !s.is_empty()) {
-                    cmd.arg("--image").arg(img);
-                }
+                // Note: newer Hermes CLI rejects `--image` with exit code 2 ("Unsupported gateway CLI options").
+                // Image paths are already embedded into the prompt file so Hermes inspects them via its file/vision tools.
                 if let Some(ref sid) = resume_sid {
                     cmd.arg("--resume").arg(sid);
                 }

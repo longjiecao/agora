@@ -241,20 +241,46 @@ async fn dial_relay_ws_e2ee_inner(
         })?
         .map_err(|e| (true, e))?
     } else {
+        // Host waits idly on the relay WSS for an incoming client hello.
+        // Send periodic WebSocket Pings every 25s and fail if silent > 65s so half-open TCP
+        // connections dropped by NAT/Nginx/Cloudflare recover automatically instead of hanging.
         let h = async {
-            while let Some(msg) = ws_read.next().await {
-                match msg {
-                    Ok(WsMessage::Text(txt)) => {
-                        if txt.starts_with(HANDSHAKE_PREFIX) {
-                            return Ok(txt.to_string());
+            let mut ping_iv = tokio::time::interval(Duration::from_secs(25));
+            ping_iv.tick().await;
+            let mut last_activity = tokio::time::Instant::now();
+            loop {
+                tokio::select! {
+                    _ = ping_iv.tick() => {
+                        if last_activity.elapsed() > Duration::from_secs(65) {
+                            bail!("relay idle host WSS timed out waiting for pong/client");
+                        }
+                        if ws_write.send(WsMessage::Ping(Vec::new().into())).await.is_err() {
+                            bail!("relay idle host WSS ping send failed");
                         }
                     }
-                    Ok(WsMessage::Close(_)) => bail!("relay closed while waiting for client"),
-                    Err(e) => bail!("relay read error while waiting for client: {e}"),
-                    _ => {}
+                    maybe_msg = ws_read.next() => {
+                        match maybe_msg {
+                            Some(Ok(WsMessage::Text(txt))) => {
+                                last_activity = tokio::time::Instant::now();
+                                if txt.starts_with(HANDSHAKE_PREFIX) {
+                                    return Ok(txt.to_string());
+                                }
+                            }
+                            Some(Ok(WsMessage::Pong(_))) => {
+                                last_activity = tokio::time::Instant::now();
+                            }
+                            Some(Ok(WsMessage::Ping(data))) => {
+                                last_activity = tokio::time::Instant::now();
+                                let _ = ws_write.send(WsMessage::Pong(data)).await;
+                            }
+                            Some(Ok(WsMessage::Close(_))) => bail!("relay closed while waiting for client"),
+                            Some(Err(e)) => bail!("relay read error while waiting for client: {e}"),
+                            None => bail!("relay ended while waiting for client"),
+                            _ => {}
+                        }
+                    }
                 }
             }
-            bail!("relay ended while waiting for client")
         }
         .await
         .map_err(|e| (true, e))?;

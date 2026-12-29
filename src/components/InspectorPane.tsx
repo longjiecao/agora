@@ -1,6 +1,8 @@
 import { memo, useEffect, useMemo, useState } from "react";
 import {
   Check,
+  ChevronDown,
+  ChevronRight,
   ExternalLink,
   FolderOpen,
   GitBranch,
@@ -74,6 +76,7 @@ interface ParsedDiffLine {
 function parseUnifiedDiff(raw: string): { file: string; lines: ParsedDiffLine[] }[] {
   const sections: { file: string; lines: ParsedDiffLine[] }[] = [];
   let current: { file: string; lines: ParsedDiffLine[] } | null = null;
+  let inHunk = false;
   let oldLine = 0;
   let newLine = 0;
 
@@ -82,37 +85,43 @@ function parseUnifiedDiff(raw: string): { file: string; lines: ParsedDiffLine[] 
       // Fallback extraction; `+++ b/...` or `--- a/...` below provides the exact unambiguous path.
       const m = line.match(/^diff --git "?a\/.+?"? "?b\/(.+?)"?$/);
       current = { file: m ? m[1] : line, lines: [] };
+      inHunk = false;
       sections.push(current);
       continue;
     }
     if (!current) continue;
-    if (line.startsWith("+++ ")) {
-      const target = line.slice(4).trim().replace(/^"|"$/g, "");
-      if (target !== "/dev/null") {
-        current.file = target.startsWith("b/") ? target.slice(2) : target;
+    if (!inHunk) {
+      if (line.startsWith("+++ ")) {
+        const target = line.slice(4).trim().replace(/^"|"$/g, "");
+        if (target !== "/dev/null") {
+          current.file = target.startsWith("b/") ? target.slice(2) : target;
+        }
+        continue;
       }
-      continue;
-    }
-    if (line.startsWith("--- ")) {
-      const src = line.slice(4).trim().replace(/^"|"$/g, "");
-      if (src !== "/dev/null" && current.file.includes(" a/")) {
-        current.file = src.startsWith("a/") ? src.slice(2) : src;
+      if (line.startsWith("--- ")) {
+        const src = line.slice(4).trim().replace(/^"|"$/g, "");
+        if (src !== "/dev/null" && current.file.includes(" a/")) {
+          current.file = src.startsWith("a/") ? src.slice(2) : src;
+        }
+        continue;
       }
-      continue;
+      if (
+        line.startsWith("index ") ||
+        line.startsWith("new file mode") ||
+        line.startsWith("deleted file mode") ||
+        line.startsWith("similarity index") ||
+        line.startsWith("rename from ") ||
+        line.startsWith("rename to ") ||
+        line.startsWith("Binary files ")
+      ) {
+        continue;
+      }
     }
-    if (
-      line.startsWith("index ") ||
-      line.startsWith("new file mode") ||
-      line.startsWith("deleted file mode") ||
-      line.startsWith("similarity index") ||
-      line.startsWith("rename from ") ||
-      line.startsWith("rename to ") ||
-      line.startsWith("Binary files ") ||
-      line.startsWith("\\ No newline")
-    ) {
+    if (line.startsWith("\\ No newline")) {
       continue;
     }
     if (line.startsWith("@@")) {
+      inHunk = true;
       const mOld = line.match(/-(\d+)/);
       const mNew = line.match(/\+(\d+)/);
       oldLine = mOld ? parseInt(mOld[1], 10) : 1;
@@ -171,6 +180,7 @@ export const InspectorPane = memo(function InspectorPane({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [commentTarget, setCommentTarget] = useState<{ file: string; line: number } | null>(null);
   const [commentText, setCommentText] = useState("");
+  const [expandedDiffFiles, setExpandedDiffFiles] = useState<Record<string, boolean>>({});
   const [skillModal, setSkillModal] = useState(false);
   const [skillName, setSkillName] = useState("");
   const [skillBody, setSkillBody] = useState("");
@@ -221,6 +231,43 @@ export const InspectorPane = memo(function InspectorPane({
       setTab("assets");
     }
   }, [room?.id]);
+
+  // Reset view-scoped diff state when switching between main repo and worktrees
+  useEffect(() => {
+    setCommentTarget(null);
+    setCommentText("");
+    setMainDirtyMerge(false);
+    setStatusMsg(null);
+    setShowCheckpoints(false);
+    setShowMainCheckpoints(false);
+    setExpandedDiffFiles({});
+  }, [selectedWtId, room?.id]);
+
+  function isDiffFileOpen(file: string, index: number): boolean {
+    if (file in expandedDiffFiles) return expandedDiffFiles[file];
+    return index < 2;
+  }
+
+  function toggleDiffFile(file: string, index: number) {
+    setExpandedDiffFiles((prev) => {
+      const cur = file in prev ? prev[file] : index < 2;
+      return { ...prev, [file]: !cur };
+    });
+  }
+
+  function setAllDiffFilesOpen(files: string[], open: boolean) {
+    const next: Record<string, boolean> = {};
+    for (const f of files) next[f] = open;
+    setExpandedDiffFiles(next);
+  }
+
+  function jumpToDiffFile(file: string) {
+    setExpandedDiffFiles((prev) => ({ ...prev, [file]: true }));
+    requestAnimationFrame(() => {
+      const el = document.getElementById(`diff-file-${encodeURIComponent(file)}`);
+      el?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+  }
 
   useEffect(() => {
     if (room && !room.repo_path) {
@@ -777,11 +824,40 @@ export const InspectorPane = memo(function InspectorPane({
                     </div>
 
                     <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] overflow-hidden">
-                      <div className="px-3 py-2 border-b border-[var(--border)] flex items-center justify-between text-[var(--muted)]">
+                      <div className="px-3 py-2 border-b border-[var(--border)] flex items-center justify-between gap-2 text-[var(--muted)]">
                         <span className="font-medium text-[var(--fg)]">
                           {tr(`主目录变更 (${mainDiff?.files.length ?? 0})`, `Main changes (${mainDiff?.files.length ?? 0})`)}
                         </span>
-                        <span className="text-[11px]">{tr("含未提交修改", "incl. uncommitted changes")}</span>
+                        <div className="flex items-center gap-1.5 text-[11px]">
+                          {parsedMainSections.length > 0 && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setAllDiffFilesOpen(
+                                    parsedMainSections.map((s) => s.file),
+                                    true,
+                                  )
+                                }
+                                className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--primary)] hover:text-[var(--fg)] text-[10px]"
+                              >
+                                {tr("全部展开", "Expand all")}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setAllDiffFilesOpen(
+                                    parsedMainSections.map((s) => s.file),
+                                    false,
+                                  )
+                                }
+                                className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--primary)] hover:text-[var(--fg)] text-[10px]"
+                              >
+                                {tr("全部折叠", "Collapse all")}
+                              </button>
+                            </>
+                          )}
+                        </div>
                       </div>
                       {!mainDiff || mainDiff.files.length === 0 ? (
                         <div className="p-4 text-center text-[var(--muted)]">
@@ -789,53 +865,80 @@ export const InspectorPane = memo(function InspectorPane({
                         </div>
                       ) : (
                         <div className="p-2 space-y-2">
-                          <div className="space-y-1">
+                          <div className="space-y-1 max-h-40 overflow-y-auto scroll-thin">
                             {mainDiff.files.map((f) => (
-                              <div
+                              <button
                                 key={f.path}
-                                className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-[var(--bg)] font-mono text-[11px]"
+                                type="button"
+                                onClick={() => jumpToDiffFile(f.path)}
+                                title={tr("点击展开并定位到此文件改动", "Click to expand and jump to file diff")}
+                                className="w-full text-left flex items-center justify-between gap-2 px-2 py-1 rounded bg-[var(--bg)] hover:bg-[var(--primary)]/10 font-mono text-[11px] transition-colors"
                               >
                                 <span className="truncate">{f.path}</span>
                                 <span className="shrink-0 tabular-nums">
                                   <span className="text-[#22c55e]">+{f.additions}</span>{" "}
                                   <span className="text-[#ef4444]">-{f.deletions}</span>
                                 </span>
-                              </div>
+                              </button>
                             ))}
                           </div>
-                          {parsedMainSections.slice(0, 6).map((sec) => (
-                            <div
-                              key={sec.file}
-                              className="rounded-lg border border-[var(--border)] bg-[var(--bg)] overflow-hidden"
-                            >
-                              <div className="px-2 py-1 border-b border-[var(--border)] font-mono text-[11px] text-[var(--muted)] truncate">
-                                {sec.file}
-                              </div>
-                              <div className="font-mono text-[11px] max-h-48 overflow-auto scroll-thin">
-                                {sec.lines.slice(0, 120).map((ln, idx) => (
-                                  <div
-                                    key={idx}
-                                    onClick={() => {
-                                      if (ln.lineNo !== null && (ln.kind === "add" || ln.kind === "del")) {
-                                        setCommentTarget({ file: sec.file, line: ln.lineNo });
-                                      }
-                                    }}
-                                    className={`px-2 py-0.5 whitespace-pre ${
-                                      ln.kind === "add"
-                                        ? "bg-[#22c55e]/12 text-[#22c55e] cursor-pointer hover:bg-[#22c55e]/20"
-                                        : ln.kind === "del"
-                                          ? "bg-[#ef4444]/12 text-[#f87171] cursor-pointer hover:bg-[#ef4444]/20"
-                                          : ln.kind === "meta"
-                                            ? "text-[var(--primary)]/80 bg-[var(--card)]/50"
-                                            : "text-[var(--muted)]"
-                                    }`}
-                                  >
-                                    {ln.text}
+                          {parsedMainSections.map((sec, secIdx) => {
+                            const isOpen = isDiffFileOpen(sec.file, secIdx);
+                            const fileStat = mainDiff.files.find((f) => f.path === sec.file);
+                            return (
+                              <div
+                                key={sec.file}
+                                id={`diff-file-${encodeURIComponent(sec.file)}`}
+                                className="rounded-lg border border-[var(--border)] bg-[var(--bg)] overflow-hidden"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => toggleDiffFile(sec.file, secIdx)}
+                                  className="w-full px-2 py-1.5 flex items-center justify-between gap-2 font-mono text-[11px] text-[var(--fg)] hover:bg-[var(--card)]/70 transition-colors"
+                                >
+                                  <span className="inline-flex items-center gap-1 min-w-0">
+                                    {isOpen ? (
+                                      <ChevronDown className="w-3 h-3 text-[var(--muted)] shrink-0" />
+                                    ) : (
+                                      <ChevronRight className="w-3 h-3 text-[var(--muted)] shrink-0" />
+                                    )}
+                                    <span className="truncate">{sec.file}</span>
+                                  </span>
+                                  {fileStat && (
+                                    <span className="shrink-0 tabular-nums text-[10px]">
+                                      <span className="text-[#22c55e]">+{fileStat.additions}</span>{" "}
+                                      <span className="text-[#ef4444]">-{fileStat.deletions}</span>
+                                    </span>
+                                  )}
+                                </button>
+                                {isOpen && (
+                                  <div className="border-t border-[var(--border)] font-mono text-[11px] max-h-60 overflow-auto scroll-thin">
+                                    {sec.lines.slice(0, 200).map((ln, idx) => (
+                                      <div
+                                        key={idx}
+                                        onClick={() => {
+                                          if (ln.lineNo !== null && (ln.kind === "add" || ln.kind === "del")) {
+                                            setCommentTarget({ file: sec.file, line: ln.lineNo });
+                                          }
+                                        }}
+                                        className={`px-2 py-0.5 whitespace-pre ${
+                                          ln.kind === "add"
+                                            ? "bg-[#22c55e]/12 text-[#22c55e] cursor-pointer hover:bg-[#22c55e]/20"
+                                            : ln.kind === "del"
+                                              ? "bg-[#ef4444]/12 text-[#f87171] cursor-pointer hover:bg-[#ef4444]/20"
+                                              : ln.kind === "meta"
+                                                ? "text-[var(--primary)]/80 bg-[var(--card)]/50"
+                                                : "text-[var(--muted)]"
+                                        }`}
+                                      >
+                                        {ln.text}
+                                      </div>
+                                    ))}
                                   </div>
-                                ))}
+                                )}
                               </div>
-                            </div>
-                          ))}
+                            );
+                          })}
                           {commentTarget && (
                             <div className="p-2.5 rounded-lg border border-[var(--primary)] bg-[var(--bg)] font-sans space-y-1.5">
                               <div className="font-medium text-[11px]">
@@ -1077,11 +1180,40 @@ export const InspectorPane = memo(function InspectorPane({
 
               {/* Line-numbered Unified Diff */}
               <div className="flex-1 min-h-0 rounded-xl border border-[var(--border)] bg-[var(--card)] flex flex-col overflow-hidden">
-                <div className="px-2.5 py-2 border-b border-[var(--border)] bg-[var(--bg)] flex items-center justify-between">
+                <div className="px-2.5 py-2 border-b border-[var(--border)] bg-[var(--bg)] flex items-center justify-between gap-2">
                   <span className="font-medium">
                     {tr(`文件变更 (${diff?.files.length ?? 0})`, `File changes (${diff?.files.length ?? 0})`)}
                   </span>
-                  <span className="text-[var(--muted)]">{tr("点击代码行批注", "Click a code line to comment")}</span>
+                  <div className="flex items-center gap-1.5">
+                    {parsedSections.length > 0 && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setAllDiffFilesOpen(
+                              parsedSections.map((s) => s.file),
+                              true,
+                            )
+                          }
+                          className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] text-[10px] text-[var(--muted)] hover:text-[var(--fg)]"
+                        >
+                          {tr("全部展开", "Expand all")}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setAllDiffFilesOpen(
+                              parsedSections.map((s) => s.file),
+                              false,
+                            )
+                          }
+                          className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] text-[10px] text-[var(--muted)] hover:text-[var(--fg)]"
+                        >
+                          {tr("全部折叠", "Collapse all")}
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
                 <div className="flex-1 p-2 font-mono text-xs space-y-2 overflow-y-auto scroll-thin">
                   {parsedSections.length === 0 ? (
@@ -1089,10 +1221,23 @@ export const InspectorPane = memo(function InspectorPane({
                       {tr("暂无未合并的代码改动", "No unmerged code changes")}
                     </div>
                   ) : (
-                    parsedSections.map((sec) => (
+                    parsedSections.map((sec, secIdx) => {
+                      const isOpen = isDiffFileOpen(sec.file, secIdx);
+                      return (
                       <div key={sec.file} className="space-y-0.5">
                         <div className="text-[var(--fg)] font-semibold py-1 border-b border-[var(--border)]/60 flex items-center justify-between gap-2">
-                          <span className="truncate">{sec.file}</span>
+                          <button
+                            type="button"
+                            onClick={() => toggleDiffFile(sec.file, secIdx)}
+                            className="inline-flex items-center gap-1 min-w-0 text-left hover:text-[var(--primary)] transition-colors"
+                          >
+                            {isOpen ? (
+                              <ChevronDown className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />
+                            )}
+                            <span className="truncate">{sec.file}</span>
+                          </button>
                           {checkpoints.length > 0 && room && selectedWt && (
                             <button
                               onClick={async () => {
@@ -1115,7 +1260,7 @@ export const InspectorPane = memo(function InspectorPane({
                             </button>
                           )}
                         </div>
-                        {sec.lines.slice(0, 120).map((l, idx) => (
+                        {isOpen && sec.lines.slice(0, 200).map((l, idx) => (
                           <div
                             key={idx}
                             onClick={() => {
@@ -1138,7 +1283,8 @@ export const InspectorPane = memo(function InspectorPane({
                           </div>
                         ))}
                       </div>
-                    ))
+                      );
+                    })
                   )}
 
                   {commentTarget && (

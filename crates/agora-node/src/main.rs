@@ -192,15 +192,14 @@ async fn main() {
             std::env::set_var("HTTP_PROXY", p);
             std::env::set_var("HTTPS_PROXY", p);
             std::env::set_var("ALL_PROXY", p);
-            info!("per-node proxy configured: {p}");
+            info!(
+                "per-node proxy configured: {}",
+                agora_core::log_bus::redact_sensitive(p)
+            );
         }
     }
 
-    let node_id = format!(
-        "{}-{}",
-        args.name.to_ascii_lowercase().replace(' ', "-"),
-        std::env::consts::OS
-    );
+    let node_id = agora_core::mesh::persistent_node_id(&args.name);
     let hermes = Arc::new(HermesCliRunner::default());
     let generic = Arc::new(GenericCliRunner);
     let http_api = Arc::new(HttpOpenAiRunner::default());
@@ -332,8 +331,13 @@ async fn main() {
                 let mut handshake_ok = false;
                 if let Ok(txt) = serde_json::to_string(&first_frame) {
                     if ws_write.send(WsMessage::Text(txt.into())).await.is_ok() {
-                        match ws_read.next().await {
-                            Some(Ok(WsMessage::Text(ack_txt))) => {
+                        match tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            ws_read.next(),
+                        )
+                        .await
+                        {
+                            Ok(Some(Ok(WsMessage::Text(ack_txt)))) => {
                                 match serde_json::from_str::<MeshFrame>(&ack_txt) {
                                     Ok(MeshFrame::AuthAck { ok: true, message, .. }) => {
                                         info!("authenticated: {message}");
@@ -408,7 +412,29 @@ async fn main() {
                     }
                 });
 
-                while let Some(Ok(msg)) = ws_read.next().await {
+                let mut hb_iv = tokio::time::interval(std::time::Duration::from_secs(25));
+                hb_iv.tick().await;
+                let mut last_rx = tokio::time::Instant::now();
+                loop {
+                    let msg = tokio::select! {
+                        _ = hb_iv.tick() => {
+                            if last_rx.elapsed() > std::time::Duration::from_secs(65) {
+                                warn!("hub connection idle > 65s, reconnecting...");
+                                break;
+                            }
+                            let _ = out_tx.send(MeshFrame::Ping {
+                                ts: agora_core::models::now_ms(),
+                            });
+                            continue;
+                        }
+                        m = ws_read.next() => match m {
+                            Some(Ok(msg)) => {
+                                last_rx = tokio::time::Instant::now();
+                                msg
+                            }
+                            _ => break,
+                        }
+                    };
                     if let WsMessage::Text(txt) = msg {
                         let Ok(frame) = serde_json::from_str::<MeshFrame>(&txt) else {
                             continue;
@@ -555,10 +581,27 @@ async fn main() {
                             MeshFrame::Ping { ts } => {
                                 let _ = out_tx.send(MeshFrame::Pong { ts });
                             }
+                            MeshFrame::Pong { .. } => {}
                             MeshFrame::CancelTask { task_id } => {
                                 if let Some(tx) = cancels.lock().unwrap().get(&task_id) {
                                     let _ = tx.send(true);
                                 }
+                            }
+                            MeshFrame::SkillFetchRequest { request_id, skill_name } => {
+                                let _ = out_tx.send(MeshFrame::SkillFetchResponse {
+                                    request_id,
+                                    skill_name,
+                                    content: None,
+                                    content_hash: None,
+                                    error: Some("headless agora-node 暂不支持远程拉取 Skill".into()),
+                                });
+                            }
+                            MeshFrame::McpToolCallRequest { request_id, .. } => {
+                                let _ = out_tx.send(MeshFrame::McpToolCallResponse {
+                                    request_id,
+                                    result: None,
+                                    error: Some("headless agora-node 暂不支持远程代理 MCP 工具".into()),
+                                });
                             }
                             _ => {}
                         }
@@ -566,6 +609,13 @@ async fn main() {
                 }
 
                 *live_hub_tx.lock().unwrap() = None;
+                // Fail all pending cascaded MCP requests immediately instead of waiting 180s
+                for (_, tx) in mcp_pending.lock().unwrap().drain() {
+                    let _ = tx.send(Some(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "error": { "code": -32000, "message": "headless node disconnected from Hub" }
+                    })));
+                }
                 writer.abort();
                 warn!("disconnected from {hub_url}; trying next endpoint in {backoff_secs}s...");
             }

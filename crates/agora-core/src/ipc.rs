@@ -61,19 +61,32 @@ where
 
     let mut server = ServerOptions::new()
         .first_pipe_instance(true)
+        .reject_remote_clients(true)
         .create(&pipe)
         .with_context(|| format!("create first named pipe instance {pipe}"))?;
 
     loop {
-        server
-            .connect()
-            .await
-            .with_context(|| format!("accept named pipe client on {pipe}"))?;
+        if let Err(e) = server.connect().await {
+            tracing::warn!("accept named pipe client on {pipe} failed (retrying): {e}");
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            continue;
+        }
 
         let connected = server;
-        server = ServerOptions::new()
+        server = match ServerOptions::new()
+            .reject_remote_clients(true)
             .create(&pipe)
-            .with_context(|| format!("create next named pipe instance {pipe}"))?;
+        {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("create next named pipe instance {pipe} failed (retrying): {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                ServerOptions::new()
+                    .reject_remote_clients(true)
+                    .create(&pipe)
+                    .with_context(|| format!("create next named pipe instance {pipe}"))?
+            }
+        };
 
         let h = Arc::clone(&handler);
         tokio::spawn(async move {
@@ -107,7 +120,14 @@ where
         UnixListener::bind(&sock_path).with_context(|| format!("bind unix socket {sock_path}"))?;
     let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, _) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::warn!("accept unix socket client on {sock_path} failed (retrying): {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                continue;
+            }
+        };
         let h = Arc::clone(&handler);
         tokio::spawn(async move {
             let (reader, mut writer) = io::split(stream);
@@ -223,6 +243,40 @@ fn inject_default_handle(line: &str, default_handle: &str) -> String {
     line.to_string()
 }
 
+/// Send a lightweight one-shot control RPC (`agora/handshake`, `agora/heartbeat`, `agora/goodbye`)
+/// from the MCP bridge process to the local Hub over Named Pipe / UDS. Silent on failure.
+async fn send_bridge_control(
+    pipe: &str,
+    method: &str,
+    handle: &str,
+    bridge_id: &str,
+    timeout_ms: u64,
+) {
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": format!("agora-ctrl-{bridge_id}"),
+        "method": method,
+        "params": { "handle": handle, "bridge_id": bridge_id }
+    });
+    let mut bytes = match serde_json::to_vec(&payload) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    bytes.push(b'\n');
+    let pipe_owned = pipe.to_string();
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), async move {
+        if let Ok(stream) = connect_named_pipe(&pipe_owned).await {
+            let (r, mut w) = io::split(stream);
+            if w.write_all(&bytes).await.is_ok() {
+                let _ = w.flush().await;
+                let mut lines = BufReader::new(r).lines();
+                let _ = lines.next_line().await;
+            }
+        }
+    })
+    .await;
+}
+
 /// Run the stdio <-> IPC MCP bridge loop (used by `agora-desktop --mcp-bridge`
 /// as well as the standalone `agora-mcp-bridge` binary).
 ///
@@ -231,9 +285,29 @@ fn inject_default_handle(line: &str, default_handle: &str) -> String {
 ///   immediately even if Agora Desktop isn't running yet (never caches empty `tools: []`).
 /// - Forwarded calls (`tools/call`, etc.) run concurrently in spawned tasks so a long-polling
 ///   `board_listen` never head-of-line blocks `ping` or other concurrent tool calls.
+/// - Independent background heartbeat (`agora/heartbeat` every 30s) + EOF `agora/goodbye`
+///   decouples IDE liveness from the LLM chat thread (0 tokens, handles >11m tasks & cold start).
 pub async fn run_mcp_bridge_stdio(default_handle: String) -> Result<()> {
     let pipe = pipe_name();
-    eprintln!("[agora-mcp-bridge] handle=@{default_handle}, pipe={pipe}");
+    let bridge_id = format!(
+        "{}-{}",
+        std::process::id(),
+        &uuid::Uuid::new_v4().to_string()[..8]
+    );
+    eprintln!("[agora-mcp-bridge] handle=@{default_handle}, bridge_id={bridge_id}, pipe={pipe}");
+
+    // Independent process-level heartbeat task (every 30s, silent when Hub isn't running yet).
+    let hb_pipe = pipe.clone();
+    let hb_handle = default_handle.clone();
+    let hb_bridge_id = bridge_id.clone();
+    let hb_task = tokio::spawn(async move {
+        let mut iv = tokio::time::interval(std::time::Duration::from_secs(30));
+        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            iv.tick().await;
+            send_bridge_control(&hb_pipe, "agora/heartbeat", &hb_handle, &hb_bridge_id, 1500).await;
+        }
+    });
 
     let stdin = BufReader::new(io::stdin());
     let mut stdin_lines = stdin.lines();
@@ -257,6 +331,15 @@ pub async fn run_mcp_bridge_stdio(default_handle: String) -> Result<()> {
     );
     let pool: Arc<tokio::sync::Mutex<Vec<PooledConn>>> =
         Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let in_flight: Arc<tokio::sync::Mutex<std::collections::HashMap<String, tokio::task::AbortHandle>>> =
+        Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+
+    let rpc_id_key = |v: &Value| -> String {
+        match v {
+            Value::String(s) => format!("s:{s}"),
+            other => format!("j:{other}"),
+        }
+    };
 
     while let Ok(Some(line)) = stdin_lines.next_line().await {
         let trimmed = line.trim().trim_start_matches('\u{feff}');
@@ -278,6 +361,31 @@ pub async fn run_mcp_bridge_stdio(default_handle: String) -> Result<()> {
             }
         };
         let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        // Handle MCP `notifications/cancelled` BEFORE dropping notifications without `id`:
+        // abort any matching in-flight forwarded call (e.g. `board_listen`) and notify Hub
+        // so Agora immediately updates the IDE member's listening/working state.
+        if method == "notifications/cancelled" {
+            if let Some(req_id) = msg.pointer("/params/requestId") {
+                let key = rpc_id_key(req_id);
+                if let Some(handle) = in_flight.lock().await.remove(&key) {
+                    handle.abort();
+                }
+            }
+            let pipe_cancel = pipe.clone();
+            let handle_cancel = default_handle.clone();
+            let bid_cancel = bridge_id.clone();
+            tokio::spawn(async move {
+                send_bridge_control(
+                    &pipe_cancel,
+                    "agora/cancelled",
+                    &handle_cancel,
+                    &bid_cancel,
+                    800,
+                )
+                .await;
+            });
+            continue;
+        }
         let Some(id) = msg.get("id").cloned() else {
             continue;
         };
@@ -327,29 +435,9 @@ pub async fn run_mcp_bridge_stdio(default_handle: String) -> Result<()> {
             if method == "initialize" || method == "tools/list" {
                 let pipe_hs = pipe.clone();
                 let handle_hs = default_handle.clone();
+                let bid_hs = bridge_id.clone();
                 tokio::spawn(async move {
-                    let payload = json!({
-                        "jsonrpc": "2.0",
-                        "id": "agora-hs",
-                        "method": "agora/handshake",
-                        "params": { "handle": handle_hs }
-                    });
-                    let mut bytes = match serde_json::to_vec(&payload) {
-                        Ok(b) => b,
-                        Err(_) => return,
-                    };
-                    bytes.push(b'\n');
-                    let _ = tokio::time::timeout(std::time::Duration::from_millis(2000), async move {
-                        if let Ok(stream) = connect_named_pipe(&pipe_hs).await {
-                            let (r, mut w) = io::split(stream);
-                            if w.write_all(&bytes).await.is_ok() {
-                                let _ = w.flush().await;
-                                let mut lines = BufReader::new(r).lines();
-                                let _ = lines.next_line().await;
-                            }
-                        }
-                    })
-                    .await;
+                    send_bridge_control(&pipe_hs, "agora/handshake", &handle_hs, &bid_hs, 2000).await;
                 });
             }
             continue;
@@ -365,8 +453,12 @@ pub async fn run_mcp_bridge_stdio(default_handle: String) -> Result<()> {
         let pool_clone = Arc::clone(&pool);
         let out_tx = stdout_tx.clone();
         let method_owned = method.to_string();
+        let req_key = rpc_id_key(&id);
+        let in_flight_clone = Arc::clone(&in_flight);
+        let req_key_cleanup = req_key.clone();
 
-        tokio::spawn(async move {
+        let mut guard = in_flight.lock().await;
+        let join = tokio::spawn(async move {
             let mut forwarded_line: Option<String> = None;
             let mut last_err: Option<String> = None;
 
@@ -455,9 +547,15 @@ pub async fn run_mcp_bridge_stdio(default_handle: String) -> Result<()> {
                     let _ = out_tx.send(s);
                 }
             }
+            in_flight_clone.lock().await.remove(&req_key_cleanup);
         });
+        guard.insert(req_key, join.abort_handle());
+        drop(guard);
     }
 
+    hb_task.abort();
+    // Notify Hub before exiting on stdin EOF so the IDE flips to offline in < 1s.
+    send_bridge_control(&pipe, "agora/goodbye", &default_handle, &bridge_id, 300).await;
     drop(stdout_tx);
     let _ = writer_task.await;
     Ok(())

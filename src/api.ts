@@ -164,6 +164,7 @@ export const api = {
     lead_agent_id: string | null;
     max_auto_hops: number;
     anti_sycophancy: boolean;
+    roundtable_all?: boolean;
     worktree_env_files: string[];
   }) =>
     invokeLogged<Room>(
@@ -311,12 +312,13 @@ export const api = {
     text: string,
     imagePath: string | null = null,
     replyToId: string | null = null,
+    imagePaths: string[] | null = null,
   ) => {
     const previewFull = sanitizeSecrets(text.replace(/\s+/g, " "));
     const preview = `${previewFull.slice(0, 32)}${previewFull.length > 32 ? "…" : ""}`;
     return invokeLogged<Message>(
       "cmd_post_message",
-      { roomId, text, imagePath, replyToId },
+      { roomId, text, imagePath, imagePaths, replyToId },
       {
         label: `发送消息（${preview}）`,
         source: "Hub",
@@ -324,6 +326,37 @@ export const api = {
       },
     );
   },
+  recallMessage: (roomId: string, msgId: string) =>
+    invokeLogged<Message>(
+      "cmd_recall_message",
+      { roomId, msgId },
+      {
+        label: "撤回消息",
+        source: "Hub",
+        roomId,
+      },
+    ),
+  deleteMessage: (roomId: string, msgId: string) =>
+    invokeLogged<boolean>(
+      "cmd_delete_message",
+      { roomId, msgId },
+      {
+        label: "删除消息",
+        source: "Hub",
+        roomId,
+      },
+    ),
+  diffBetweenCheckpoints: (roomId: string, beforeRef: string, afterRef: string) =>
+    invokeLogged<WorktreeDiff>(
+      "cmd_diff_between_checkpoints",
+      { roomId, beforeRef, afterRef },
+      {
+        label: "查看本轮 Checkpoint Diff",
+        source: "Git",
+        roomId,
+        silent: true,
+      },
+    ),
   approvePlan: (roomId: string, msgId: string) =>
     invokeLogged<void>(
       "cmd_approve_plan",

@@ -80,9 +80,15 @@ pub fn default_agy_mcp_config() -> Option<PathBuf> {
 }
 
 pub fn default_hermes_skills_dir() -> PathBuf {
-    std::env::var("HERMES_SKILLS_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(r"G:\Hermes\skills"))
+    if let Ok(v) = std::env::var("HERMES_SKILLS_DIR") {
+        if !v.trim().is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".hermes")
+        .join("skills")
 }
 
 pub fn default_shared_skills_dir() -> PathBuf {
@@ -392,8 +398,15 @@ pub fn save_distilled_skill(name: &str, scope: &str, markdown: &str) -> Result<S
 /// with zero file duplication.
 pub fn ensure_hermes_external_dir() -> Result<bool> {
     let cfg_path = std::env::var("HERMES_CONFIG_YAML")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(r"G:\Hermes\config.yaml"));
+        .unwrap_or_else(|| {
+            home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".hermes")
+                .join("config.yaml")
+        });
     if !cfg_path.is_file() {
         return Ok(false);
     }
@@ -410,13 +423,23 @@ pub fn ensure_hermes_external_dir() -> Result<bool> {
     let mut out = String::with_capacity(raw.len() + shared_str.len() + 64);
     let mut inserted = false;
     for line in raw.lines() {
-        out.push_str(line);
-        out.push('\n');
-        if !inserted && has_external_dirs && line.trim_start().starts_with("external_dirs:") {
-            let indent = &line[..line.len() - line.trim_start().len()];
+        let trimmed_start = line.trim_start();
+        if !inserted && has_external_dirs && trimmed_start.starts_with("external_dirs:") {
+            let indent = &line[..line.len() - trimmed_start.len()];
+            // Convert inline empty list `external_dirs: []` to block list before appending entry
+            if trimmed_start.trim_end() == "external_dirs: []" {
+                out.push_str(&format!("{indent}external_dirs:\n"));
+            } else {
+                out.push_str(line);
+                out.push('\n');
+            }
             out.push_str(&format!("{indent}  - \"{}\"\n", shared_str));
             inserted = true;
-        } else if !inserted && !has_external_dirs && line.trim() == "skills:" {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+        if !inserted && !has_external_dirs && line.trim() == "skills:" {
             out.push_str("  external_dirs:\n");
             out.push_str(&format!("    - \"{}\"\n", shared_str));
             inserted = true;
@@ -645,9 +668,38 @@ pub fn generate_skill_unified_diff(
     let a: Vec<&str> = a_norm.lines().collect();
     let b: Vec<&str> = b_norm.lines().collect();
 
-    // LCS DP table (SKILL.md files are small markdown docs)
+    // Guard against O(m*n) memory blowup on unusually large SKILL.md files (>2,500 lines)
     let m = a.len();
     let n = b.len();
+    if m.saturating_mul(n) > 4_000_000 {
+        let mut out = String::new();
+        out.push_str(&format!("--- {local_label}/{skill_name}/SKILL.md ({m} lines)\n"));
+        out.push_str(&format!("+++ {remote_label}/{skill_name}/SKILL.md ({n} lines)\n"));
+        out.push_str("@@ 文件行数过大，已跳过完整 LCS 逐行比对，仅展示前 80 行差异摘要 @@\n");
+        let cap = m.max(n).min(80);
+        for idx in 0..cap {
+            match (a.get(idx), b.get(idx)) {
+                (Some(la), Some(lb)) if la == lb => {
+                    out.push_str("  ");
+                    out.push_str(la);
+                    out.push('\n');
+                }
+                (la, lb) => {
+                    if let Some(l) = la {
+                        out.push_str("- ");
+                        out.push_str(l);
+                        out.push('\n');
+                    }
+                    if let Some(l) = lb {
+                        out.push_str("+ ");
+                        out.push_str(l);
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+        return out;
+    }
     let mut dp = vec![vec![0usize; n + 1]; m + 1];
     for i in (0..m).rev() {
         for j in (0..n).rev() {

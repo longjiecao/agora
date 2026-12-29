@@ -6,10 +6,10 @@
 //! cancel watch channel, binds a Windows Job Object so Stop/Drop kills the whole
 //! tree, and parses stream-json when the CLI emits it (plain text otherwise).
 
-use crate::models::{adapter, parse_mentions, AgentStatus};
+use crate::models::{adapter, parse_mentions, AgentStatus, WriteMode};
 use crate::proc::hidden_tokio_command;
 use crate::runner::{AgentEvent, AgentRunner, BoxFuture, RunRequest};
-use crate::runners::hermes::{extract_escalation, parse_stream_json_line, StreamLine};
+use crate::runners::hermes::{extract_escalation, parse_stream_json_events, StreamLine};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -39,10 +39,13 @@ const PRESETS: &[PresetDef] = &[
         id: "hermes",
         bin: "hermes",
         display_name: "Hermes CLI",
-        #[cfg(windows)]
-        known_paths: &[r"G:\Hermes\hermes-agent\.hermes\bin\hermes.exe"],
-        #[cfg(not(windows))]
-        known_paths: &[r"G:\Hermes\hermes-agent\.hermes\bin\hermes"],
+        known_paths: &[],
+    },
+    PresetDef {
+        id: "agy-cli",
+        bin: "agy",
+        display_name: "Antigravity CLI",
+        known_paths: &[],
     },
     PresetDef {
         id: "claude",
@@ -168,16 +171,26 @@ fn resolve_windows_spawn(
                 }
             }
             // Fallback for non-npm batch wrappers on presets that accept stdin prompts.
-            if matches!(preset, "claude" | "codex" | "gemini") {
+            if matches!(preset, "agy-cli" | "agy" | "claude" | "codex" | "gemini") {
                 let mut filtered = Vec::with_capacity(args.len());
-                for a in args {
-                    if a == full_prompt {
+                let mut idx = 0;
+                while idx < args.len() {
+                    if args[idx] == "-p"
+                        && idx + 1 < args.len()
+                        && args[idx + 1] == full_prompt
+                        && matches!(preset, "agy-cli" | "agy" | "claude" | "gemini")
+                    {
+                        idx += 2;
+                        continue;
+                    }
+                    if args[idx] == full_prompt {
                         if preset == "codex" {
                             filtered.push("-".to_string());
                         }
                     } else {
-                        filtered.push(a.clone());
+                        filtered.push(args[idx].clone());
                     }
+                    idx += 1;
                 }
                 return (resolved_bin, filtered, Some(full_prompt.to_string()));
             }
@@ -186,19 +199,116 @@ fn resolve_windows_spawn(
     }
 }
 
-/// Search PATH for `name`. Pure `std::env` + `Path::is_file()` — no `where`/`which`
-/// shell spawning, identical behaviour on Windows / macOS / Linux.
-fn find_on_path(name: &str) -> Option<String> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        for cand in candidate_names(name) {
-            let full = dir.join(&cand);
-            if full.is_file() {
-                return Some(full.to_string_lossy().into_owned());
+/// Read live User & Machine `Path` entries from the Windows Registry (zero subprocesses)
+/// so newly installed CLIs (e.g. `agy`, `claude`, `codex`) are discovered on Refresh
+/// even when Agora was launched from an older process environment.
+#[cfg(windows)]
+fn windows_registry_path_dirs() -> Vec<PathBuf> {
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ,
+        RRF_RT_REG_SZ,
+    };
+
+    fn read_reg_path(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
+        let sub_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+        let val_w: Vec<u16> = value_name.encode_utf16().chain(std::iter::once(0)).collect();
+        let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+        let mut size_bytes: u32 = 0;
+        let status = unsafe {
+            RegGetValueW(
+                root,
+                sub_w.as_ptr(),
+                val_w.as_ptr(),
+                flags,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut size_bytes,
+            )
+        };
+        if status != 0 || size_bytes < 2 {
+            return None;
+        }
+        let mut buf: Vec<u16> = vec![0u16; (size_bytes as usize / 2) + 2];
+        let mut actual_bytes = (buf.len() * 2) as u32;
+        let status2 = unsafe {
+            RegGetValueW(
+                root,
+                sub_w.as_ptr(),
+                val_w.as_ptr(),
+                flags,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                &mut actual_bytes,
+            )
+        };
+        if status2 != 0 {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+
+    let mut dirs = Vec::new();
+    for (root, subkey) in [
+        (HKEY_CURRENT_USER, "Environment"),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ),
+    ] {
+        if let Some(raw) = read_reg_path(root, subkey, "Path") {
+            for part in raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                dirs.push(PathBuf::from(part));
+            }
+        }
+    }
+    dirs
+}
+
+/// Search PATH (plus live Windows Registry PATH fallback) for `name`.
+/// Pure OS/FS probing — no shell spawning, identical behaviour on Windows / macOS / Linux.
+pub(crate) fn find_on_path(name: &str) -> Option<String> {
+    let cands = candidate_names(name);
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for cand in &cands {
+                let full = dir.join(cand);
+                if full.is_file() {
+                    return Some(full.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        for dir in windows_registry_path_dirs() {
+            for cand in &cands {
+                let full = dir.join(cand);
+                if full.is_file() {
+                    return Some(full.to_string_lossy().into_owned());
+                }
             }
         }
     }
     None
+}
+
+/// Dynamically locate `~/.hermes/bin/hermes(.exe)` if installed outside PATH (no hardcoded user paths).
+pub(crate) fn default_hermes_home_bin() -> Option<String> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    let base = PathBuf::from(home).join(".hermes").join("bin");
+    for cand in candidate_names("hermes") {
+        let p = base.join(cand);
+        if p.is_file() {
+            return Some(p.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// Whether a `cli_generic` preset natively passes session resume flags (`--resume`/`exec resume`/`--session`).
+pub fn preset_supports_resume(preset: &str) -> bool {
+    matches!(preset, "agy-cli" | "agy" | "claude" | "codex" | "gemini" | "opencode")
 }
 
 /// Probe known paths + PATH for all supported harnesses. Never spawns a shell.
@@ -209,11 +319,25 @@ pub fn detect_installed_harnesses() -> Vec<DetectedHarness> {
             let mut bin_path = p.bin.to_string();
             let mut available = false;
 
-            for kp in p.known_paths {
-                if Path::new(kp).exists() {
-                    bin_path = (*kp).to_string();
+            if p.id == "hermes" {
+                if let Some(env_bin) = std::env::var("HERMES_BIN")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty() && Path::new(s.trim()).is_file())
+                {
+                    bin_path = env_bin.trim().to_string();
                     available = true;
-                    break;
+                } else if let Some(home_bin) = default_hermes_home_bin() {
+                    bin_path = home_bin;
+                    available = true;
+                }
+            }
+            if !available {
+                for kp in p.known_paths {
+                    if Path::new(kp).exists() {
+                        bin_path = (*kp).to_string();
+                        available = true;
+                        break;
+                    }
                 }
             }
             if !available {
@@ -269,8 +393,15 @@ pub fn detect_installed_toolchains() -> Vec<String> {
 }
 
 /// Built-in preset argument templates (`<prompt>` substituted with the prompt).
+/// Backwards-compatible wrapper with default flags (no model/resume/sandbox overrides).
 pub fn build_preset_args(preset: &str, prompt: &str) -> Vec<String> {
     match preset {
+        "agy-cli" | "agy" => vec![
+            "-p".to_string(),
+            prompt.to_string(),
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+        ],
         "claude" => vec![
             "-p".to_string(),
             prompt.to_string(),
@@ -278,14 +409,170 @@ pub fn build_preset_args(preset: &str, prompt: &str) -> Vec<String> {
             "stream-json".to_string(),
             "--verbose".to_string(),
         ],
-        "codex" => vec!["exec".to_string(), prompt.to_string()],
-        "gemini" => vec!["-p".to_string(), prompt.to_string()],
-        "opencode" => vec!["run".to_string(), prompt.to_string()],
+        "codex" => vec!["exec".to_string(), "--json".to_string(), prompt.to_string()],
+        "gemini" => vec![
+            "-p".to_string(),
+            prompt.to_string(),
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+        ],
+        "opencode" => vec![
+            "run".to_string(),
+            prompt.to_string(),
+            "--format".to_string(),
+            "json".to_string(),
+        ],
         "aider" => vec![
             "--yes".to_string(),
             "--message".to_string(),
             prompt.to_string(),
         ],
+        _ => Vec::new(),
+    }
+}
+
+/// R-22A: Rich preset argument builder wiring structured streaming, native session resume,
+/// `--model` / reasoning effort pass-through, and true CLI read-only sandboxing aligned with `write_mode`.
+pub fn build_preset_args_for_req(
+    preset: &str,
+    prompt: &str,
+    model: Option<&str>,
+    reasoning: Option<&str>,
+    write_mode: WriteMode,
+    resume_session_id: Option<&str>,
+) -> Vec<String> {
+    let model = model.map(str::trim).filter(|s| !s.is_empty());
+    let reasoning = reasoning.map(str::trim).filter(|s| !s.is_empty());
+    let resume = resume_session_id.map(str::trim).filter(|s| !s.is_empty());
+
+    match preset {
+        "agy-cli" | "agy" => {
+            let mut args = vec![
+                "-p".to_string(),
+                prompt.to_string(),
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+            ];
+            if let Some(sid) = resume {
+                args.push("--resume".to_string());
+                args.push(sid.to_string());
+            }
+            if let Some(m) = model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            if let Some(r) = reasoning {
+                args.push("--effort".to_string());
+                args.push(r.to_string());
+            }
+            let mode = match write_mode {
+                WriteMode::ReadOnly => "plan",
+                WriteMode::Direct | WriteMode::Worktree => "accept-edits",
+            };
+            args.push("--mode".to_string());
+            args.push(mode.to_string());
+            args
+        }
+        "claude" => {
+            let mut args = vec![
+                "-p".to_string(),
+                prompt.to_string(),
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+                "--verbose".to_string(),
+            ];
+            if let Some(sid) = resume {
+                args.push("--resume".to_string());
+                args.push(sid.to_string());
+            }
+            if let Some(m) = model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            let perm = match write_mode {
+                WriteMode::ReadOnly => "plan",
+                WriteMode::Direct | WriteMode::Worktree => "acceptEdits",
+            };
+            args.push("--permission-mode".to_string());
+            args.push(perm.to_string());
+            args
+        }
+        "codex" => {
+            let mut args = vec!["exec".to_string()];
+            if let Some(sid) = resume {
+                args.push("resume".to_string());
+                args.push(sid.to_string());
+            }
+            args.push("--json".to_string());
+            let sandbox = match write_mode {
+                WriteMode::ReadOnly => "read-only",
+                WriteMode::Direct | WriteMode::Worktree => "workspace-write",
+            };
+            args.push("--sandbox".to_string());
+            args.push(sandbox.to_string());
+            if let Some(m) = model {
+                args.push("-m".to_string());
+                args.push(m.to_string());
+            }
+            if let Some(r) = reasoning {
+                args.push("-c".to_string());
+                args.push(format!("model_reasoning_effort={r}"));
+            }
+            args.push(prompt.to_string());
+            args
+        }
+        "gemini" => {
+            let mut args = vec![
+                "-p".to_string(),
+                prompt.to_string(),
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+            ];
+            if let Some(sid) = resume {
+                args.push("--resume".to_string());
+                args.push(sid.to_string());
+            }
+            if let Some(m) = model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            if write_mode == WriteMode::ReadOnly {
+                args.push("--approval-mode".to_string());
+                args.push("plan".to_string());
+            }
+            args
+        }
+        "opencode" => {
+            let mut args = vec![
+                "run".to_string(),
+                prompt.to_string(),
+                "--format".to_string(),
+                "json".to_string(),
+            ];
+            if let Some(sid) = resume {
+                args.push("--session".to_string());
+                args.push(sid.to_string());
+            }
+            if let Some(m) = model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            args
+        }
+        "aider" => {
+            let mut args = vec!["--yes".to_string()];
+            if write_mode == WriteMode::ReadOnly {
+                args.push("--chat-mode".to_string());
+                args.push("ask".to_string());
+            }
+            if let Some(m) = model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            args.push("--message".to_string());
+            args.push(prompt.to_string());
+            args
+        }
         _ => Vec::new(),
     }
 }
@@ -305,6 +592,7 @@ pub fn render_args_template(template: &[String], prompt: &str, prompt_file: &str
 /// Default executable name for a known preset (`None` for `custom`/unknown).
 fn default_bin_for_preset(preset: &str) -> Option<String> {
     match preset {
+        "agy-cli" | "agy" => Some("agy".to_string()),
         "claude" | "codex" | "gemini" | "opencode" | "aider" => Some(preset.to_string()),
         _ => None,
     }
@@ -350,346 +638,415 @@ impl AgentRunner for GenericCliRunner {
                     .collect()
             });
 
-            // Full prompt: role + anti-sycophancy + task + collaboration guardrails.
-            let mut full_prompt = String::new();
-            if !req.agent.system_prompt.trim().is_empty() {
-                full_prompt.push_str("【角色定位】\n");
-                full_prompt.push_str(req.agent.system_prompt.trim());
-                full_prompt.push_str("\n\n");
-            }
-            if req.anti_sycophancy {
-                full_prompt.push_str(
-                    "【严格审查约束】禁止空泛赞美；若发现边界条件、并发、性能或安全风险，必须明确指出至少 2 点具体问题。\n\n",
-                );
-            }
-            full_prompt.push_str(&req.prompt);
-            full_prompt.push_str(crate::runner::GROUP_CHAT_MENTION_RULES);
-
-            let _ = tx.send(AgentEvent::StatusChanged {
-                status: AgentStatus::Thinking,
-                label: format!("正在通过 {preset} 构建任务上下文"),
-            });
-
-            // Materialize a temp prompt file only when the template references it.
-            let mut prompt_path: Option<PathBuf> = None;
-            let args: Vec<String> = match &args_template {
-                Some(tpl) => {
-                    if tpl.iter().any(|a| a.contains("{prompt_file}")) {
-                        let p = std::env::temp_dir().join(format!(
-                            "agora_generic_prompt_{}.txt",
-                            uuid::Uuid::new_v4()
-                        ));
-                        tokio::fs::write(&p, full_prompt.as_bytes())
-                            .await
-                            .with_context(|| format!("write temp prompt file {}", p.display()))?;
-                        prompt_path = Some(p.clone());
-                        render_args_template(tpl, &full_prompt, &p.to_string_lossy())
-                    } else {
-                        render_args_template(tpl, &full_prompt, "")
-                    }
+            let compose_prompt = |body: &str| -> String {
+                let mut p = String::new();
+                if !req.agent.system_prompt.trim().is_empty() {
+                    p.push_str("【角色定位】\n");
+                    p.push_str(req.agent.system_prompt.trim());
+                    p.push_str("\n\n");
                 }
-                None => build_preset_args(preset, &full_prompt),
+                if req.anti_sycophancy {
+                    p.push_str(
+                        "【严格审查约束】禁止空泛赞美；若发现边界条件、并发、性能或安全风险，必须明确指出至少 2 点具体问题。\n\n",
+                    );
+                }
+                p.push_str(body);
+                p.push_str(crate::runner::GROUP_CHAT_MENTION_RULES);
+                p
             };
 
-            let (spawn_bin, spawn_args, stdin_prompt) =
-                resolve_windows_spawn(&bin, &args, preset, &full_prompt);
-
-            let mut cmd = hidden_tokio_command(&spawn_bin);
-            cmd.args(&spawn_args)
-                .current_dir(&req.cwd)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
-            if stdin_prompt.is_some() {
-                cmd.stdin(std::process::Stdio::piped());
-            } else {
-                cmd.stdin(std::process::Stdio::null());
-            }
-            #[cfg(unix)]
+            let mut active_resume: Option<String> = if args_template.is_none()
+                && preset_supports_resume(preset)
             {
-                use std::os::unix::process::CommandExt;
-                cmd.process_group(0);
-            }
-
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = remove_prompt(prompt_path.as_ref()).await;
-                    let _ = tx.send(AgentEvent::Error {
-                        message: format!("无法启动 {preset} ({spawn_bin}): {e}"),
-                    });
-                    return Err(e.into());
-                }
-            };
-            if let Some(prompt_text) = stdin_prompt {
-                if let Some(mut child_stdin) = child.stdin.take() {
-                    tokio::spawn(async move {
-                        let _ = child_stdin.write_all(prompt_text.as_bytes()).await;
-                        let _ = child_stdin.shutdown().await;
-                    });
-                }
-            }
-
-            // Bind the tree to a Windows Job Object / Unix Process Group so Stop kills descendants.
-            #[cfg(windows)]
-            let _job_guard = match crate::runner::WindowsJobGuard::new() {
-                Ok(g) => {
-                    if let Some(pid) = child.id() {
-                        if let Err(e) = g.assign_pid(pid) {
-                            tracing::warn!("CLI 子进程绑定 Job Object 失败 (pid={pid}): {e}");
-                        }
-                    }
-                    Some(g)
-                }
-                Err(e) => {
-                    tracing::warn!("创建 Windows Job Object 失败: {e}");
-                    None
-                }
-            };
-            #[cfg(unix)]
-            let _pgid_guard = child.id().map(crate::runner::UnixProcessGroupGuard::new);
-
-            let _ = tx.send(AgentEvent::StatusChanged {
-                status: AgentStatus::Working,
-                label: format!("{preset} 正在执行任务"),
-            });
-
-            let stdout = child.stdout.take().expect("piped stdout");
-            // Drain stderr concurrently, keeping a rolling tail of the last 4096 bytes.
-            let stderr_task = child.stderr.take().map(|stderr| {
-                tokio::spawn(async move {
-                    let mut lines = BufReader::new(stderr).lines();
-                    let mut buf = String::new();
-                    while let Ok(Some(l)) = lines.next_line().await {
-                        crate::runner::append_rolling_tail(&mut buf, &l, 4096);
-                    }
-                    buf
-                })
-            });
-            let mut lines = BufReader::new(stdout).lines();
-
-            let mut accumulated = String::new();
-            let mut final_text: Option<String> = None;
-            let mut exact_usage = false;
-
-            let hard_budget_secs = req.run_budget_secs.max(1);
-            let idle_limit_secs = if req.idle_timeout_secs == 0 {
-                crate::models::DEFAULT_IDLE_TIMEOUT_SECS
+                req.agent
+                    .external_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
             } else {
-                req.idle_timeout_secs
-            }
-            .max(1)
-            .min(hard_budget_secs);
-            let started_at = tokio::time::Instant::now();
-            let mut last_activity_at = started_at;
-            let mut tool_steps: usize = 0;
-            let mut last_activity_label: Option<String> = None;
+                None
+            };
+            let mut active_body = req.prompt.clone();
 
-            let hard_deadline =
-                tokio::time::sleep(std::time::Duration::from_secs(hard_budget_secs));
-            tokio::pin!(hard_deadline);
-            let idle_deadline =
-                tokio::time::sleep(std::time::Duration::from_secs(idle_limit_secs));
-            tokio::pin!(idle_deadline);
+            for attempt in 0..2u8 {
+                let full_prompt = compose_prompt(&active_body);
+                let _ = tx.send(AgentEvent::StatusChanged {
+                    status: AgentStatus::Thinking,
+                    label: if attempt == 0 {
+                        format!("正在通过 {preset} 构建任务上下文")
+                    } else {
+                        format!("{preset} 会话续接失败，自动切换冷启动重试...")
+                    },
+                });
 
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = &mut hard_deadline => {
-                        if let Some(h) = stderr_task.as_ref() { h.abort(); }
-                        let _ = child.kill().await;
-                        let msg = crate::runner::format_timeout_error(
-                            false,
-                            hard_budget_secs,
-                            started_at.elapsed().as_secs(),
-                            tool_steps,
-                            last_activity_label.as_deref(),
-                            last_activity_at.elapsed().as_secs(),
-                        );
-                        tracing::error!(
-                            agent = %req.agent.handle,
-                            preset,
-                            hard_budget_secs,
-                            tool_steps,
-                            last_activity = %last_activity_label.as_deref().unwrap_or("等待模型首个响应"),
-                            "{msg}"
-                        );
-                        let _ = tx.send(AgentEvent::Error { message: msg });
-                        let _ = remove_prompt(prompt_path.as_ref()).await;
-                        return Ok(());
+                // Materialize a temp prompt file only when the template references it.
+                let mut prompt_path: Option<PathBuf> = None;
+                let args: Vec<String> = match &args_template {
+                    Some(tpl) => {
+                        if tpl.iter().any(|a| a.contains("{prompt_file}")) {
+                            let p = std::env::temp_dir().join(format!(
+                                "agora_generic_prompt_{}.txt",
+                                uuid::Uuid::new_v4()
+                            ));
+                            tokio::fs::write(&p, full_prompt.as_bytes())
+                                .await
+                                .with_context(|| format!("write temp prompt file {}", p.display()))?;
+                            prompt_path = Some(p.clone());
+                            render_args_template(tpl, &full_prompt, &p.to_string_lossy())
+                        } else {
+                            render_args_template(tpl, &full_prompt, "")
+                        }
                     }
-                    _ = &mut idle_deadline => {
-                        if let Some(h) = stderr_task.as_ref() { h.abort(); }
-                        let _ = child.kill().await;
-                        let is_idle = started_at.elapsed()
-                            < std::time::Duration::from_secs(hard_budget_secs);
-                        let msg = crate::runner::format_timeout_error(
-                            is_idle,
-                            if is_idle { idle_limit_secs } else { hard_budget_secs },
-                            started_at.elapsed().as_secs(),
-                            tool_steps,
-                            last_activity_label.as_deref(),
-                            last_activity_at.elapsed().as_secs(),
-                        );
-                        tracing::error!(
-                            agent = %req.agent.handle,
-                            preset,
-                            idle_limit_secs,
-                            hard_budget_secs,
-                            tool_steps,
-                            last_activity = %last_activity_label.as_deref().unwrap_or("等待模型首个响应"),
-                            "{msg}"
-                        );
-                        let _ = tx.send(AgentEvent::Error { message: msg });
+                    None => build_preset_args_for_req(
+                        preset,
+                        &full_prompt,
+                        req.agent.model.as_deref(),
+                        req.agent.reasoning.as_deref(),
+                        req.agent.write_mode,
+                        active_resume.as_deref(),
+                    ),
+                };
+
+                let (spawn_bin, spawn_args, stdin_prompt) =
+                    resolve_windows_spawn(&bin, &args, preset, &full_prompt);
+
+                let mut cmd = hidden_tokio_command(&spawn_bin);
+                cmd.args(&spawn_args)
+                    .current_dir(&req.cwd)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                if stdin_prompt.is_some() {
+                    cmd.stdin(std::process::Stdio::piped());
+                } else {
+                    cmd.stdin(std::process::Stdio::null());
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    cmd.process_group(0);
+                }
+
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => {
                         let _ = remove_prompt(prompt_path.as_ref()).await;
-                        return Ok(());
-                    }
-                    _ = crate::runner::wait_for_cancel(&mut cancel) => {
-                        if let Some(h) = stderr_task.as_ref() { h.abort(); }
-                        let _ = child.kill().await;
                         let _ = tx.send(AgentEvent::Error {
-                            message: "任务已被用户中止".to_string(),
+                            message: format!("无法启动 {preset} ({spawn_bin}): {e}"),
                         });
-                        let _ = remove_prompt(prompt_path.as_ref()).await;
-                        return Ok(());
+                        return Err(e.into());
                     }
-                    next = lines.next_line() => {
-                        match next {
-                            Ok(Some(line)) => {
-                                if !line.trim().is_empty() {
-                                    last_activity_at = tokio::time::Instant::now();
-                                    idle_deadline.as_mut().reset(
-                                        last_activity_at
-                                            + std::time::Duration::from_secs(idle_limit_secs),
-                                    );
-                                }
-                                match parse_stream_json_line(&line) {
-                                    StreamLine::SessionId(sid) => {
-                                        let _ = tx.send(AgentEvent::SessionId { session_id: sid });
-                                    }
-                                    StreamLine::ToolUse { tool, summary } => {
-                                        tool_steps += 1;
-                                        let short: String = summary.chars().take(60).collect();
-                                        last_activity_label = Some(format!("[{tool}] {short}"));
-                                        let _ = tx.send(AgentEvent::ToolUse { tool, summary });
-                                    }
-                                    StreamLine::ToolError { message, .. } => {
-                                        tool_steps += 1;
-                                        let short: String = message.chars().take(60).collect();
-                                        last_activity_label = Some(format!("[error] {short}"));
-                                        let _ = tx.send(AgentEvent::ToolUse {
-                                            tool: "error".to_string(),
-                                            summary: message.chars().take(120).collect(),
-                                        });
-                                    }
-                                    StreamLine::TextDelta(t) => {
-                                        if last_activity_label.is_none() {
-                                            last_activity_label = Some("流式输出文本中".to_string());
-                                        }
-                                        accumulated.push_str(&t);
-                                        let _ = tx.send(AgentEvent::TextDelta { text: t });
-                                    }
-                                    StreamLine::FinalText(t) => {
-                                        final_text = Some(t);
-                                    }
-                                    StreamLine::Usage { input, output, cost_usd } => {
-                                        exact_usage = true;
-                                        let cost = cost_usd.unwrap_or_else(|| {
-                                            ((input + output) as f64 / 1000.0) * FALLBACK_COST_PER_1K
-                                        });
-                                        let _ = tx.send(AgentEvent::Usage {
-                                            input_tokens: input,
-                                            output_tokens: output,
-                                            cost_usd: cost,
-                                            source: "stream_json".to_string(),
-                                        });
-                                    }
-                                    StreamLine::Ignored => {}
-                                }
+                };
+                if let Some(prompt_text) = stdin_prompt {
+                    if let Some(mut child_stdin) = child.stdin.take() {
+                        tokio::spawn(async move {
+                            let _ = child_stdin.write_all(prompt_text.as_bytes()).await;
+                            let _ = child_stdin.shutdown().await;
+                        });
+                    }
+                }
+
+                // Bind the tree to a Windows Job Object / Unix Process Group so Stop kills descendants.
+                #[cfg(windows)]
+                let _job_guard = match crate::runner::WindowsJobGuard::new() {
+                    Ok(g) => {
+                        if let Some(pid) = child.id() {
+                            if let Err(e) = g.assign_pid(pid) {
+                                tracing::warn!("CLI 子进程绑定 Job Object 失败 (pid={pid}): {e}");
                             }
-                            Ok(None) => break,
-                            Err(e) => {
-                                let _ = tx.send(AgentEvent::Error {
-                                    message: format!("读取输出流失败: {e}"),
-                                });
-                                break;
+                        }
+                        Some(g)
+                    }
+                    Err(e) => {
+                        tracing::warn!("创建 Windows Job Object 失败: {e}");
+                        None
+                    }
+                };
+                #[cfg(unix)]
+                let _pgid_guard = child.id().map(crate::runner::UnixProcessGroupGuard::new);
+
+                let _ = tx.send(AgentEvent::StatusChanged {
+                    status: AgentStatus::Working,
+                    label: format!("{preset} 正在执行任务"),
+                });
+
+                let stdout = child.stdout.take().expect("piped stdout");
+                // Drain stderr concurrently, keeping a rolling tail of the last 4096 bytes.
+                let stderr_task = child.stderr.take().map(|stderr| {
+                    tokio::spawn(async move {
+                        let mut lines = BufReader::new(stderr).lines();
+                        let mut buf = String::new();
+                        while let Ok(Some(l)) = lines.next_line().await {
+                            crate::runner::append_rolling_tail(&mut buf, &l, 4096);
+                        }
+                        buf
+                    })
+                });
+                let mut lines = BufReader::new(stdout).lines();
+
+                let mut accumulated = String::new();
+                let mut final_text: Option<String> = None;
+                let mut exact_usage = false;
+
+                let hard_budget_secs = req.run_budget_secs.max(1);
+                let idle_limit_secs = if req.idle_timeout_secs == 0 {
+                    crate::models::DEFAULT_IDLE_TIMEOUT_SECS
+                } else {
+                    req.idle_timeout_secs
+                }
+                .max(1)
+                .min(hard_budget_secs);
+                let started_at = tokio::time::Instant::now();
+                let mut last_activity_at = started_at;
+                let mut tool_steps: usize = 0;
+                let mut last_activity_label: Option<String> = None;
+
+                let hard_deadline =
+                    tokio::time::sleep(std::time::Duration::from_secs(hard_budget_secs));
+                tokio::pin!(hard_deadline);
+                let idle_deadline =
+                    tokio::time::sleep(std::time::Duration::from_secs(idle_limit_secs));
+                tokio::pin!(idle_deadline);
+
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut hard_deadline => {
+                            if let Some(h) = stderr_task.as_ref() { h.abort(); }
+                            let _ = child.kill().await;
+                            let msg = crate::runner::format_timeout_error(
+                                false,
+                                hard_budget_secs,
+                                started_at.elapsed().as_secs(),
+                                tool_steps,
+                                last_activity_label.as_deref(),
+                                last_activity_at.elapsed().as_secs(),
+                            );
+                            tracing::error!(
+                                agent = %req.agent.handle,
+                                preset,
+                                hard_budget_secs,
+                                tool_steps,
+                                last_activity = %last_activity_label.as_deref().unwrap_or("等待模型首个响应"),
+                                "{msg}"
+                            );
+                            let _ = tx.send(AgentEvent::Error { message: msg });
+                            let _ = remove_prompt(prompt_path.as_ref()).await;
+                            return Ok(());
+                        }
+                        _ = &mut idle_deadline => {
+                            if let Some(h) = stderr_task.as_ref() { h.abort(); }
+                            let _ = child.kill().await;
+                            let is_idle = started_at.elapsed()
+                                < std::time::Duration::from_secs(hard_budget_secs);
+                            let msg = crate::runner::format_timeout_error(
+                                is_idle,
+                                if is_idle { idle_limit_secs } else { hard_budget_secs },
+                                started_at.elapsed().as_secs(),
+                                tool_steps,
+                                last_activity_label.as_deref(),
+                                last_activity_at.elapsed().as_secs(),
+                            );
+                            tracing::error!(
+                                agent = %req.agent.handle,
+                                preset,
+                                idle_limit_secs,
+                                hard_budget_secs,
+                                tool_steps,
+                                last_activity = %last_activity_label.as_deref().unwrap_or("等待模型首个响应"),
+                                "{msg}"
+                            );
+                            let _ = tx.send(AgentEvent::Error { message: msg });
+                            let _ = remove_prompt(prompt_path.as_ref()).await;
+                            return Ok(());
+                        }
+                        _ = crate::runner::wait_for_cancel(&mut cancel) => {
+                            if let Some(h) = stderr_task.as_ref() { h.abort(); }
+                            let _ = child.kill().await;
+                            let _ = tx.send(AgentEvent::Error {
+                                message: "任务已被用户中止".to_string(),
+                            });
+                            let _ = remove_prompt(prompt_path.as_ref()).await;
+                            return Ok(());
+                        }
+                        next = lines.next_line() => {
+                            match next {
+                                Ok(Some(line)) => {
+                                    if !line.trim().is_empty() {
+                                        last_activity_at = tokio::time::Instant::now();
+                                        idle_deadline.as_mut().reset(
+                                            last_activity_at
+                                                + std::time::Duration::from_secs(idle_limit_secs),
+                                        );
+                                    }
+                                    let is_plain_text = !line.trim_start().starts_with('{');
+                                    for ev in parse_stream_json_events(&line) {
+                                        match ev {
+                                            StreamLine::SessionId(sid) => {
+                                                let _ = tx.send(AgentEvent::SessionId { session_id: sid });
+                                            }
+                                            StreamLine::ToolUse { tool, summary } => {
+                                                tool_steps += 1;
+                                                let short: String = summary.chars().take(60).collect();
+                                                last_activity_label = Some(format!("[{tool}] {short}"));
+                                                let _ = tx.send(AgentEvent::ToolUse { tool, summary });
+                                            }
+                                            StreamLine::ToolError { message, .. } => {
+                                                tool_steps += 1;
+                                                let short: String = message.chars().take(60).collect();
+                                                last_activity_label = Some(format!("[error] {short}"));
+                                                let _ = tx.send(AgentEvent::ToolUse {
+                                                    tool: "error".to_string(),
+                                                    summary: message.chars().take(120).collect(),
+                                                });
+                                            }
+                                            StreamLine::TextDelta(t) => {
+                                                if last_activity_label.is_none() {
+                                                    last_activity_label = Some("流式输出文本中".to_string());
+                                                }
+                                                if is_plain_text {
+                                                    if !accumulated.is_empty() && !accumulated.ends_with('\n') {
+                                                        accumulated.push('\n');
+                                                    }
+                                                    accumulated.push_str(&line);
+                                                    accumulated.push('\n');
+                                                    let _ = tx.send(AgentEvent::TextDelta {
+                                                        text: format!("{line}\n"),
+                                                    });
+                                                } else {
+                                                    accumulated.push_str(&t);
+                                                    let _ = tx.send(AgentEvent::TextDelta { text: t });
+                                                }
+                                            }
+                                            StreamLine::FinalText(t) => {
+                                                final_text = Some(t);
+                                            }
+                                            StreamLine::Usage { input, output, cost_usd } => {
+                                                exact_usage = true;
+                                                let cost = cost_usd.unwrap_or_else(|| {
+                                                    ((input + output) as f64 / 1000.0) * FALLBACK_COST_PER_1K
+                                                });
+                                                let _ = tx.send(AgentEvent::Usage {
+                                                    input_tokens: input,
+                                                    output_tokens: output,
+                                                    cost_usd: cost,
+                                                    source: "stream_json".to_string(),
+                                                });
+                                            }
+                                            StreamLine::Ignored => {}
+                                        }
+                                    }
+                                }
+                                Ok(None) => break,
+                                Err(e) => {
+                                    let _ = tx.send(AgentEvent::Error {
+                                        message: format!("读取输出流失败: {e}"),
+                                    });
+                                    break;
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            let status = child.wait().await;
-            let stderr_tail = match stderr_task {
-                Some(h) => tokio::time::timeout(std::time::Duration::from_secs(3), h)
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .unwrap_or_default(),
-                None => String::new(),
-            };
-            let _ = remove_prompt(prompt_path.as_ref()).await;
+                let status = child.wait().await;
+                let stderr_tail = match stderr_task {
+                    Some(h) => tokio::time::timeout(std::time::Duration::from_secs(3), h)
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .unwrap_or_default(),
+                    None => String::new(),
+                };
+                let _ = remove_prompt(prompt_path.as_ref()).await;
 
-            let has_structured_final = final_text.is_some();
-            let reply = final_text.unwrap_or(accumulated).trim().to_string();
-            if !exact_usage {
-                let est_in = (full_prompt.chars().count() as i64 / 3).max(1);
-                let est_out = (reply.chars().count() as i64 / 3).max(1);
-                let cost = ((est_in + est_out) as f64 / 1000.0) * FALLBACK_COST_PER_1K;
-                let _ = tx.send(AgentEvent::Usage {
-                    input_tokens: est_in,
-                    output_tokens: est_out,
-                    cost_usd: cost,
-                    source: "estimate".to_string(),
-                });
-            }
+                let has_structured_final = final_text.is_some();
+                let reply = final_text.unwrap_or(accumulated).trim().to_string();
 
-            if let Ok(st) = status {
-                if !st.success() && (!has_structured_final || reply.is_empty()) {
-                    let detail = if !stderr_tail.trim().is_empty() {
-                        stderr_tail.trim().to_string()
-                    } else {
-                        reply
-                    };
-                    let msg = if detail.is_empty() {
-                        format!("{preset} 异常退出 (code: {:?})", st.code())
-                    } else {
-                        format!("{preset} 异常退出 (code: {:?}): {}", st.code(), detail)
-                    };
-                    tracing::error!("@{} {msg}", req.agent.handle);
-                    let _ = tx.send(AgentEvent::Error { message: msg });
+                // Self-healing `--resume` fallback: if a resumed turn failed cleanly with no reply,
+                // clear stored session_id and retry once with full cold-start context.
+                let failed_resume = attempt == 0
+                    && active_resume.is_some()
+                    && reply.is_empty()
+                    && status.as_ref().map(|s| !s.success()).unwrap_or(false);
+                if failed_resume {
+                    tracing::warn!(
+                        agent = %req.agent.handle,
+                        preset,
+                        "CLI --resume 失败，清除会话 ID 并切换完整冷启动上下文重试: {}",
+                        stderr_tail.trim()
+                    );
+                    let _ = tx.send(AgentEvent::SessionId {
+                        session_id: String::new(),
+                    });
+                    active_resume = None;
+                    if let Some(ref fallback) = req.cold_start_fallback_prompt {
+                        active_body = fallback.clone();
+                    }
+                    continue;
+                }
+
+                if !exact_usage {
+                    let est_in = (full_prompt.chars().count() as i64 / 3).max(1);
+                    let est_out = (reply.chars().count() as i64 / 3).max(1);
+                    let cost = ((est_in + est_out) as f64 / 1000.0) * FALLBACK_COST_PER_1K;
+                    let _ = tx.send(AgentEvent::Usage {
+                        input_tokens: est_in,
+                        output_tokens: est_out,
+                        cost_usd: cost,
+                        source: "estimate".to_string(),
+                    });
+                }
+
+                if let Ok(st) = status {
+                    if !st.success() && (!has_structured_final || reply.is_empty()) {
+                        let detail = if !stderr_tail.trim().is_empty() {
+                            stderr_tail.trim().to_string()
+                        } else {
+                            reply
+                        };
+                        let msg = if detail.is_empty() {
+                            format!("{preset} 异常退出 (code: {:?})", st.code())
+                        } else {
+                            format!("{preset} 异常退出 (code: {:?}): {}", st.code(), detail)
+                        };
+                        tracing::error!("@{} {msg}", req.agent.handle);
+                        let _ = tx.send(AgentEvent::Error { message: msg });
+                        return Ok(());
+                    }
+                }
+
+                if reply.is_empty() {
+                    let _ = tx.send(AgentEvent::StatusChanged {
+                        status: AgentStatus::Idle,
+                        label: "空闲".to_string(),
+                    });
                     return Ok(());
                 }
-            }
 
-            if reply.is_empty() {
+                // Avoid duplicate double-posting: emit EITHER a DecisionCard OR a normal FinalReply.
+                if let Some((reason, options)) = extract_escalation(&reply) {
+                    let _ = tx.send(AgentEvent::DecisionRequested {
+                        reason: if reply.len() > reason.len() {
+                            reply.clone()
+                        } else {
+                            reason
+                        },
+                        options,
+                    });
+                } else {
+                    let mentions = parse_mentions(&reply);
+                    let _ = tx.send(AgentEvent::FinalReply {
+                        summary: reply,
+                        mentions,
+                    });
+                }
                 let _ = tx.send(AgentEvent::StatusChanged {
                     status: AgentStatus::Idle,
                     label: "空闲".to_string(),
                 });
                 return Ok(());
             }
-
-            // Avoid duplicate double-posting: emit EITHER a DecisionCard OR a normal FinalReply.
-            if let Some((reason, options)) = extract_escalation(&reply) {
-                let _ = tx.send(AgentEvent::DecisionRequested {
-                    reason: if reply.len() > reason.len() {
-                        reply.clone()
-                    } else {
-                        reason
-                    },
-                    options,
-                });
-            } else {
-                let mentions = parse_mentions(&reply);
-                let _ = tx.send(AgentEvent::FinalReply {
-                    summary: reply,
-                    mentions,
-                });
-            }
-            let _ = tx.send(AgentEvent::StatusChanged {
-                status: AgentStatus::Idle,
-                label: "空闲".to_string(),
-            });
             Ok(())
         })
     }
@@ -712,14 +1069,14 @@ mod tests {
         let ids: Vec<&str> = found.iter().map(|h| h.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["hermes", "claude", "codex", "gemini", "opencode", "aider"]
+            vec!["hermes", "agy-cli", "claude", "codex", "gemini", "opencode", "aider"]
         );
-        for h in &found {
+        for (h, p) in found.iter().zip(PRESETS.iter()) {
             assert!(!h.display_name.is_empty());
             assert!(!h.bin_path.is_empty());
-            // When unavailable, bin_path must fall back to the bare name.
+            // When unavailable, bin_path must fall back to the preset binary name.
             if !h.available {
-                assert_eq!(h.bin_path, h.id);
+                assert_eq!(h.bin_path, p.bin);
             }
         }
     }
@@ -762,15 +1119,170 @@ mod tests {
             build_preset_args("claude", p),
             vec!["-p", "hello world", "--output-format", "stream-json", "--verbose"]
         );
-        assert_eq!(build_preset_args("codex", p), vec!["exec", "hello world"]);
-        assert_eq!(build_preset_args("gemini", p), vec!["-p", "hello world"]);
-        assert_eq!(build_preset_args("opencode", p), vec!["run", "hello world"]);
+        assert_eq!(build_preset_args("codex", p), vec!["exec", "--json", "hello world"]);
+        assert_eq!(
+            build_preset_args("gemini", p),
+            vec!["-p", "hello world", "--output-format", "stream-json"]
+        );
+        assert_eq!(
+            build_preset_args("opencode", p),
+            vec!["run", "hello world", "--format", "json"]
+        );
         assert_eq!(
             build_preset_args("aider", p),
             vec!["--yes", "--message", "hello world"]
         );
         assert!(build_preset_args("custom", p).is_empty());
         assert!(build_preset_args("unknown", p).is_empty());
+    }
+
+    #[test]
+    fn builds_rich_preset_args_with_resume_model_and_readonly_sandbox() {
+        let claude = build_preset_args_for_req(
+            "claude",
+            "audit",
+            Some("claude-sonnet-4-5"),
+            None,
+            WriteMode::ReadOnly,
+            Some("sess-123"),
+        );
+        assert_eq!(
+            claude,
+            vec![
+                "-p",
+                "audit",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--resume",
+                "sess-123",
+                "--model",
+                "claude-sonnet-4-5",
+                "--permission-mode",
+                "plan"
+            ]
+        );
+
+        let codex = build_preset_args_for_req(
+            "codex",
+            "fix bug",
+            Some("o3"),
+            Some("high"),
+            WriteMode::Direct,
+            Some("thr-9"),
+        );
+        assert_eq!(
+            codex,
+            vec![
+                "exec",
+                "resume",
+                "thr-9",
+                "--json",
+                "--sandbox",
+                "workspace-write",
+                "-m",
+                "o3",
+                "-c",
+                "model_reasoning_effort=high",
+                "fix bug"
+            ]
+        );
+
+        let gemini_ro = build_preset_args_for_req(
+            "gemini",
+            "review",
+            Some("gemini-2.5-pro"),
+            None,
+            WriteMode::ReadOnly,
+            Some("gem-1"),
+        );
+        assert!(gemini_ro.contains(&"--resume".to_string()));
+        assert!(gemini_ro.contains(&"--approval-mode".to_string()));
+        assert!(gemini_ro.contains(&"plan".to_string()));
+
+        assert!(preset_supports_resume("agy-cli"));
+        assert!(preset_supports_resume("claude"));
+        assert!(preset_supports_resume("codex"));
+        assert!(preset_supports_resume("gemini"));
+        assert!(preset_supports_resume("opencode"));
+        assert!(!preset_supports_resume("aider"));
+
+        let agy_ro = build_preset_args_for_req(
+            "agy-cli",
+            "audit",
+            Some("gemini-neon"),
+            Some("high"),
+            WriteMode::ReadOnly,
+            Some("conv-9"),
+        );
+        assert_eq!(
+            agy_ro,
+            vec![
+                "-p",
+                "audit",
+                "--output-format",
+                "stream-json",
+                "--resume",
+                "conv-9",
+                "--model",
+                "gemini-neon",
+                "--effort",
+                "high",
+                "--mode",
+                "plan"
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_claude_codex_and_gemini_stream_json_events() {
+        let claude_init = r#"{"type":"system","subtype":"init","session_id":"c-sess-1"}"#;
+        assert_eq!(
+            parse_stream_json_events(claude_init),
+            vec![StreamLine::SessionId("c-sess-1".into())]
+        );
+
+        let claude_asst = r#"{"type":"assistant","session_id":"c-sess-1","message":{"content":[{"type":"tool_use","name":"Read","input":{"path":"src/main.rs"}},{"type":"text","text":"checked"}]}}"#;
+        let evs = parse_stream_json_events(claude_asst);
+        assert!(evs.iter().any(|e| matches!(e, StreamLine::ToolUse { tool, .. } if tool == "Read")));
+        assert!(evs.iter().any(|e| matches!(e, StreamLine::TextDelta(t) if t == "checked")));
+
+        let codex_thr = r#"{"type":"thread.started","thread_id":"codex-thr-7"}"#;
+        assert_eq!(
+            parse_stream_json_events(codex_thr),
+            vec![StreamLine::SessionId("codex-thr-7".into())]
+        );
+        let codex_msg = r#"{"type":"item.completed","item":{"type":"agent_message","text":"All green"}}"#;
+        assert_eq!(
+            parse_stream_json_events(codex_msg),
+            vec![StreamLine::FinalText("All green".into())]
+        );
+        let codex_usage = r#"{"type":"turn.completed","usage":{"input_tokens":120,"output_tokens":45}}"#;
+        assert_eq!(
+            parse_stream_json_events(codex_usage),
+            vec![StreamLine::Usage { input: 120, output: 45, cost_usd: None }]
+        );
+
+        let gem_msg = r#"{"type":"message","role":"assistant","content":"hi from gemini","delta":true}"#;
+        assert_eq!(
+            parse_stream_json_events(gem_msg),
+            vec![StreamLine::TextDelta("hi from gemini".into())]
+        );
+
+        // Real Antigravity CLI (`agy -p ... --output-format stream-json`) envelopes
+        let agy_init = r#"{"event":"init","conversation_id":"conv-agy-1","init":{"cwd":"H:\\agora"}}"#;
+        assert_eq!(
+            parse_stream_json_events(agy_init),
+            vec![StreamLine::SessionId("conv-agy-1".into())]
+        );
+        let agy_delta = r#"{"event":"step_update","step_update":{"conversation_id":"conv-agy-1","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"OK"}}"#;
+        let agy_delta_evs = parse_stream_json_events(agy_delta);
+        assert!(agy_delta_evs.iter().any(|e| matches!(e, StreamLine::TextDelta(t) if t == "OK")));
+        let agy_res = r#"{"event":"result","result":{"conversation_id":"conv-agy-1","status":"SUCCESS","response":"OK\n","usage":{"input_tokens":15949,"output_tokens":23}}}"#;
+        let agy_res_evs = parse_stream_json_events(agy_res);
+        assert!(agy_res_evs.iter().any(|e| matches!(e, StreamLine::SessionId(s) if s == "conv-agy-1")));
+        assert!(agy_res_evs.iter().any(|e| matches!(e, StreamLine::Usage { input: 15949, output: 23, .. })));
+        assert!(agy_res_evs.iter().any(|e| matches!(e, StreamLine::FinalText(t) if t == "OK\n")));
     }
 
     #[test]

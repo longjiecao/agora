@@ -58,7 +58,8 @@ export function VerifyAutoFixBar({
 
   const [command, setCommand] = useState(room.verify_command ?? "");
   const [editingCmd, setEditingCmd] = useState(false);
-  const [running, setRunning] = useState(false);
+  const [runningRoomId, setRunningRoomId] = useState<string | null>(null);
+  const running = runningRoomId === room.id;
   const [result, setResult] = useState<VerifyResult | null>(null);
   const [outputOpen, setOutputOpen] = useState(false);
 
@@ -66,13 +67,15 @@ export function VerifyAutoFixBar({
     defaultTargetHandle ?? agents[0]?.handle ?? "",
   );
   const [autoReverify, setAutoReverify] = useState(false);
+  const autoReverifyRef = useRef(autoReverify);
+  autoReverifyRef.current = autoReverify;
   const [autoRoundsUsed, setAutoRoundsUsed] = useState(0);
   const [awaitingAgentFinish, setAwaitingAgentFinish] = useState(false);
   const prevWorkingRef = useRef(roomWorking);
   const roomIdRef = useRef(room.id);
   roomIdRef.current = room.id;
 
-  // Sync room verify command & auto-detect when switching rooms
+  // Reset verification state ONLY when switching rooms (not when room.verify_command refreshes!)
   useEffect(() => {
     setResult(null);
     setOutputOpen(false);
@@ -97,24 +100,39 @@ export function VerifyAutoFixBar({
     return () => {
       cancelled = true;
     };
-  }, [room.id, room.verify_command]);
+  }, [room.id]);
 
-  // Keep targetHandle valid when agents or selected worktree changes
+  // Keep command synced when room.verify_command changes externally without clearing existing result
+  useEffect(() => {
+    const saved = (room.verify_command ?? "").trim();
+    if (saved && !editingCmd && !running) {
+      setCommand((prev) => (prev.trim() === saved ? prev : saved));
+    }
+  }, [room.verify_command]);
+
+  // Reset targetHandle only when room / worktree / default target changes
   useEffect(() => {
     if (defaultTargetHandle && agents.some((a) => a.handle === defaultTargetHandle)) {
       setTargetHandle(defaultTargetHandle);
-      return;
     }
-    if (!agents.some((a) => a.handle === targetHandle)) {
-      setTargetHandle(agents[0]?.handle ?? "");
-    }
-  }, [defaultTargetHandle, agents, targetHandle]);
+  }, [room.id, activeWorktreeId, defaultTargetHandle]);
+
+  // Fallback targetHandle only if the currently selected agent was removed
+  useEffect(() => {
+    setTargetHandle((cur) => {
+      if (cur && agents.some((a) => a.handle === cur)) return cur;
+      if (defaultTargetHandle && agents.some((a) => a.handle === defaultTargetHandle)) {
+        return defaultTargetHandle;
+      }
+      return agents[0]?.handle ?? "";
+    });
+  }, [agents, defaultTargetHandle]);
 
   async function runCheck(isAutoFollowup = false): Promise<VerifyResult | null> {
     const cmd = command.trim();
     if (!cmd || running) return null;
     const targetRoomId = room.id;
-    setRunning(true);
+    setRunningRoomId(targetRoomId);
     try {
       if (cmd !== (room.verify_command ?? "").trim()) {
         await api.updateRoomVerifyCommand(targetRoomId, cmd).catch(() => {});
@@ -150,7 +168,7 @@ export function VerifyAutoFixBar({
     } catch {
       return null;
     } finally {
-      setRunning(false);
+      setRunningRoomId((cur) => (cur === targetRoomId ? null : cur));
     }
   }
 
@@ -169,10 +187,17 @@ export function VerifyAutoFixBar({
       `@${handle} 本地验证命令 \`${verifyRes.command}\` 执行失败（exit=${verifyRes.exit_code}${verifyRes.timed_out ? "，超时" : ""}${roundIdx > 1 ? `，第 ${roundIdx} 轮 Auto-Fix` : ""}）。请根据以下报错定位根因并直接修复，修完后说明改动点：\n\n当前变更文件：\n${filesSummary}\n\n报错输出尾部：\n\`\`\`\n${tail}\n\`\`\``,
       `@${handle} Local verification \`${verifyRes.command}\` failed (exit=${verifyRes.exit_code}${verifyRes.timed_out ? ", timed out" : ""}${roundIdx > 1 ? `, Auto-Fix round ${roundIdx}` : ""}). Please diagnose the root cause, fix it directly, and summarize your changes:\n\nChanged files:\n${filesSummary}\n\nOutput tail:\n\`\`\`\n${tail}\n\`\`\``,
     );
-    await onDispatchPrompt(prompt);
-    if (autoReverify) {
+    const shouldAwait = autoReverifyRef.current;
+    if (shouldAwait) {
       setAutoRoundsUsed(roundIdx);
       setAwaitingAgentFinish(true);
+    }
+    try {
+      await onDispatchPrompt(prompt);
+    } catch {
+      if (shouldAwait) {
+        setAwaitingAgentFinish(false);
+      }
     }
   }
 
@@ -185,7 +210,7 @@ export function VerifyAutoFixBar({
       setAwaitingAgentFinish(false);
       void (async () => {
         const res = await runCheck(true);
-        if (!res || res.passed || res.cancelled) return;
+        if (!res || res.passed || res.cancelled || !autoReverifyRef.current) return;
         if (autoRoundsUsed < autoFixMaxRounds) {
           await dispatchAutoFix(res, autoRoundsUsed + 1);
         } else {

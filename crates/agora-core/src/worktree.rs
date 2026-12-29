@@ -875,6 +875,81 @@ pub fn create_checkpoint(
     })
 }
 
+/// R-24: Compute a read-only unified diff & per-file stats strictly between two Git refs
+/// (e.g., an agent turn's `before_ref` and `after_ref` checkpoints).
+pub fn diff_between_refs(
+    repo_path: impl AsRef<Path>,
+    before_ref: &str,
+    after_ref: &str,
+) -> Result<WorktreeDiff> {
+    validate_ref_arg(before_ref, "before_ref")?;
+    validate_ref_arg(after_ref, "after_ref")?;
+    let repo = repo_path.as_ref();
+
+    let (ok_ns, ns_out, ns_err) =
+        run_git(repo, &["diff", "--numstat", "--no-renames", before_ref, after_ref])?;
+    if !ok_ns {
+        bail!("git diff --numstat failed: {}", ns_err.trim());
+    }
+    let (ok_st, st_out, _) =
+        run_git(repo, &["diff", "--name-status", "--no-renames", before_ref, after_ref])?;
+    let mut status_map = std::collections::HashMap::<String, String>::new();
+    if ok_st {
+        for line in st_out.lines() {
+            let mut parts = line.split('\t');
+            if let (Some(st), Some(path)) = (parts.next(), parts.next()) {
+                status_map.insert(path.trim().to_string(), st.trim().to_string());
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    for line in ns_out.lines() {
+        let mut parts = line.split('\t');
+        let Some(add_s) = parts.next() else { continue };
+        let Some(del_s) = parts.next() else { continue };
+        let Some(path) = parts.next() else { continue };
+        let p = path.trim().to_string();
+        if p.is_empty() {
+            continue;
+        }
+        let additions = add_s.trim().parse::<i64>().unwrap_or(0);
+        let deletions = del_s.trim().parse::<i64>().unwrap_or(0);
+        let status = status_map
+            .get(&p)
+            .cloned()
+            .unwrap_or_else(|| "M".to_string());
+        files.push(DiffFileStat {
+            path: p,
+            status,
+            additions,
+            deletions,
+        });
+    }
+
+    let (ok_ud, mut unified_diff, ud_err) =
+        run_git(repo, &["diff", "--no-renames", before_ref, after_ref])?;
+    if !ok_ud {
+        bail!("git diff failed: {}", ud_err.trim());
+    }
+    const MAX_DIFF_BYTES: usize = 256 * 1024;
+    if unified_diff.len() > MAX_DIFF_BYTES {
+        let mut cut = MAX_DIFF_BYTES;
+        while cut > 0 && !unified_diff.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        unified_diff.truncate(cut);
+        unified_diff.push_str("\n... [diff truncated at 256KB] ...\n");
+    }
+
+    Ok(WorktreeDiff {
+        branch_name: after_ref.to_string(),
+        base_branch: before_ref.to_string(),
+        files,
+        unified_diff,
+    })
+}
+
 /// List local checkpoints for a worktree (newest first).
 pub fn list_checkpoints(
     worktree_path: impl AsRef<Path>,
@@ -989,6 +1064,12 @@ pub fn rollback_file_from_checkpoint(
     if !ok {
         bail!("git checkout {ref_name} -- {trimmed} failed: {}", err.trim());
     }
+    // `git checkout <ref> -- <path>` stages the file in `.git/index`; unstage it so the
+    // working tree reflects the restored file cleanly without unexpected staged diffs.
+    let (reset_ok, _, _) = run_git(wt, &["reset", "--quiet", "HEAD", "--", trimmed])?;
+    if !reset_ok {
+        let _ = run_git(wt, &["rm", "--cached", "--quiet", "--", trimmed]);
+    }
     Ok(format!("已从快照 {ref_name} 恢复单文件 {trimmed}"))
 }
 
@@ -1052,7 +1133,7 @@ pub async fn run_verify_command(
     timeout_secs: u64,
     mut cancel_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<crate::models::VerifyResult> {
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncBufReadExt, BufReader};
 
     let cmd_str = command.trim().to_string();
     if cmd_str.is_empty() {
@@ -1090,19 +1171,35 @@ pub async fn run_verify_command(
         .spawn()
         .with_context(|| format!("failed to spawn verification command: {cmd_str}"))?;
 
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
+    #[cfg(windows)]
+    let _job_guard = {
+        let guard = crate::runner::WindowsJobGuard::new().ok();
+        if let (Some(g), Some(pid)) = (guard.as_ref(), child.id()) {
+            let _ = g.assign_pid(pid);
+        }
+        guard
+    };
+    #[cfg(unix)]
+    let _pg_guard = child.id().map(crate::runner::UnixProcessGroupGuard::new);
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
 
     let out_task = tokio::spawn(async move {
         let mut buf = String::new();
-        let mut chunk = [0u8; 2048];
-        if let Some(ref mut s) = stdout {
-            while let Ok(n) = s.read(&mut chunk).await {
-                if n == 0 {
-                    break;
+        if let Some(s) = stdout {
+            let mut reader = BufReader::new(s);
+            let mut raw = Vec::new();
+            loop {
+                raw.clear();
+                match reader.read_until(b'\n', &mut raw).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&raw);
+                        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                        crate::runner::append_rolling_tail(&mut buf, trimmed, 8192);
+                    }
                 }
-                let text = String::from_utf8_lossy(&chunk[..n]);
-                crate::runner::append_rolling_tail(&mut buf, &text, 8192);
             }
         }
         buf
@@ -1110,14 +1207,19 @@ pub async fn run_verify_command(
 
     let err_task = tokio::spawn(async move {
         let mut buf = String::new();
-        let mut chunk = [0u8; 2048];
-        if let Some(ref mut s) = stderr {
-            while let Ok(n) = s.read(&mut chunk).await {
-                if n == 0 {
-                    break;
+        if let Some(s) = stderr {
+            let mut reader = BufReader::new(s);
+            let mut raw = Vec::new();
+            loop {
+                raw.clear();
+                match reader.read_until(b'\n', &mut raw).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&raw);
+                        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                        crate::runner::append_rolling_tail(&mut buf, trimmed, 8192);
+                    }
                 }
-                let text = String::from_utf8_lossy(&chunk[..n]);
-                crate::runner::append_rolling_tail(&mut buf, &text, 8192);
             }
         }
         buf
@@ -1130,13 +1232,20 @@ pub async fn run_verify_command(
         if let Some(pid) = child.id() {
             #[cfg(windows)]
             {
-                let mut tk = hidden_command("taskkill");
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let mut tk = tokio::process::Command::new("taskkill");
                 tk.args(["/F", "/T", "/PID", &pid.to_string()]);
-                let _ = tk.output();
+                tk.creation_flags(CREATE_NO_WINDOW);
+                tk.stdin(std::process::Stdio::null());
+                let _ = tk.output().await;
             }
             #[cfg(unix)]
             {
-                crate::runner::terminate_child_tree(pid);
+                let pid_copy = pid;
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::runner::terminate_child_tree(pid_copy);
+                })
+                .await;
             }
         }
         let _ = child.kill().await;
@@ -1490,6 +1599,12 @@ mod tests {
         // Checkpoint & rollback_checkpoint_preserving keeps .env.test & leaves index clean
         let cp = create_checkpoint(&wt, "wt-123456789012345678901234567890-abcd", "cp").unwrap();
         std::fs::write(wt.join("stray.txt"), "junk\n").unwrap();
+        let cp_after = create_checkpoint(&wt, "wt-123456789012345678901234567890-abcd", "cp-after").unwrap();
+        let turn_diff = diff_between_refs(&wt, &cp.ref_name, &cp_after.ref_name).unwrap();
+        assert_eq!(turn_diff.files.len(), 1);
+        assert_eq!(turn_diff.files[0].path, "stray.txt");
+        assert!(turn_diff.unified_diff.contains("+junk"));
+
         rollback_checkpoint_preserving(&wt, &cp.ref_name, &[".env.test".to_string()]).unwrap();
         assert!(!wt.join("stray.txt").exists());
         assert!(wt.join(".env.test").is_file());
