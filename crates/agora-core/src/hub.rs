@@ -94,10 +94,12 @@ pub enum HubEvent {
 /// automatic cross-examination fires once every online participant has stated their opening stance.
 struct RoundtableWave {
     room_id: String,
-    /// Ordered handles of Wave 1 participants (rank #1 opens Wave 2 cross-examination).
+    /// Ordered handles of Wave 1 participants.
     participants: Vec<String>,
-    /// Completed Wave 1 replies: `(handle, msg_id)`.
-    completed: Vec<(String, String)>,
+    /// Completed Wave 1 replies in finish order: `(handle, msg_id, summary_text)`.
+    /// The earliest finisher (`completed[0]`) opens Wave 2 so the last Wave 1 speaker
+    /// never emits two consecutive bubbles back-to-back.
+    completed: Vec<(String, String, String)>,
 }
 
 pub struct AgoraHub {
@@ -2943,6 +2945,7 @@ impl AgoraHub {
                             &valid_chain_id,
                             &agent.handle,
                             &reply_id,
+                            &summary,
                         ) {
                             hub.maybe_auto_handoff(
                                 &room_clone.id,
@@ -3100,6 +3103,7 @@ impl AgoraHub {
         chain_id: &str,
         sender: &str,
         reply_msg_id: &str,
+        summary_text: &str,
     ) -> bool {
         let finished_wave: Option<RoundtableWave> = {
             let mut map = self.roundtable_waves.lock().unwrap();
@@ -3109,10 +3113,13 @@ impl AgoraHub {
             if !wave
                 .completed
                 .iter()
-                .any(|(h, _)| h.eq_ignore_ascii_case(sender))
+                .any(|(h, _, _)| h.eq_ignore_ascii_case(sender))
             {
-                wave.completed
-                    .push((sender.to_string(), reply_msg_id.to_string()));
+                wave.completed.push((
+                    sender.to_string(),
+                    reply_msg_id.to_string(),
+                    summary_text.to_string(),
+                ));
             }
             if wave.completed.len() >= wave.participants.len() {
                 map.remove(chain_id)
@@ -3140,36 +3147,59 @@ impl AgoraHub {
         let Ok(agents) = self.db.list_agents(room_id) else {
             return true;
         };
-        // First participant in room order opens Wave 2 cross-examination after reading all peers'
-        // Wave 1 answers (which are guaranteed unread via monotonic `delivered_seq` cursor!).
+        // Pick the EARLIEST Wave 1 finisher (`completed[0]`, NOT the last speaker who just finished!)
+        // so: (a) the same agent never posts two consecutive bubbles, (b) the opener is already idle
+        // and starts immediately, and (c) the opener gets to respond directly to the later peer's
+        // newly-posted points/risks.
         let opener = wave
-            .participants
+            .completed
             .iter()
-            .find_map(|h| agents.iter().find(|a| a.handle == *h))
+            .find_map(|(h, _, _)| {
+                if h.eq_ignore_ascii_case(sender) {
+                    None
+                } else {
+                    agents.iter().find(|a| a.handle.eq_ignore_ascii_case(h))
+                }
+            })
+            .or_else(|| {
+                wave.participants
+                    .iter()
+                    .find_map(|h| agents.iter().find(|a| a.handle == *h))
+            })
             .cloned();
         let Some(opener) = opener else {
             self.reconcile_room_status(room_id);
             return true;
         };
 
-        let peer_handles: Vec<String> = wave
-            .participants
-            .iter()
-            .filter(|h| !h.eq_ignore_ascii_case(&opener.handle))
-            .map(|h| format!("@{h}"))
-            .collect();
-        let trigger_peer_msg_id = wave
-            .completed
-            .iter()
-            .rev()
-            .find(|(h, _)| !h.eq_ignore_ascii_case(&opener.handle))
-            .map(|(_, mid)| mid.clone());
+        // Embed every other peer's actual Wave 1 reply verbatim (capped per peer) directly into
+        // the Wave 2 prompt AND pass `trigger_msg_id: None` so `build_agent_context_with_stats`
+        // can NEVER filter out the peer reply via `included_ids`.
+        let mut peer_handles: Vec<String> = Vec::new();
+        let mut peer_blocks: Vec<String> = Vec::new();
+        for (h, _, body) in &wave.completed {
+            if h.eq_ignore_ascii_case(&opener.handle) {
+                continue;
+            }
+            peer_handles.push(format!("@{h}"));
+            let excerpt: String = body.chars().take(2400).collect();
+            let suffix = if body.chars().count() > 2400 {
+                "\n…（已截断，完整内容见群聊记录）"
+            } else {
+                ""
+            };
+            peer_blocks.push(format!("--- @{h} 的第 1 轮观点 ---\n{excerpt}{suffix}"));
+        }
 
         let cross_prompt = format!(
-            "[圆桌第 2 轮 · 自动交叉互评] 第 1 轮全员独立作答已结束，你刚刚已收到 {} 的完整回复。请只针对**分歧点、方案硬伤、遗漏风险或关键补充**做精炼点评（不重复双方已一致的内容）：\n\
-             - 若存在实质分歧、硬伤指正或需要某成员回应/举证，请在回复末尾直接 `@对方成员名` 触发对方自动回辩；\n\
-             - 若各方观点已基本一致或补充完毕，给出简短收敛结论即可，不要再 `@` 任何人。",
-            peer_handles.join("、")
+            "[圆桌第 2 轮 · 自动交叉互评]\n\
+             第 1 轮全员独立作答已结束，以下是同伴（{}）刚刚发表的完整观点：\n\n{}\n\n\
+             【互评与互辩要求】\n\
+             1. 请逐条正面回应同伴提出的观点、风险或漏洞：明确说明你认同哪条、反驳哪条、以及对方还漏了什么硬伤（精炼不复读）；\n\
+             2. 只要你提出了任何新的反对意见、硬伤指正、补充风险/约束或需要对方确认/修正的点，必须在文末明确 `@对方成员名` 触发对方自动回辩——绝不允许自己提完新风险/约束又自说自话“无需再辩、不再 @ 任何人”！\n\
+             3. 只有当你完全认同同伴全部观点、无任何新风险/新约束需要对方确认时，才可以给出简短收敛结论且不加 @。",
+            peer_handles.join("、"),
+            peer_blocks.join("\n\n")
         );
 
         let cap_label = if room.max_auto_hops < 0 {
@@ -3178,8 +3208,9 @@ impl AgoraHub {
             format!("{hops}/{} 轮", room.max_auto_hops)
         };
         info!(
-            "圆桌第 1 轮全员答毕，自动开启第 2 轮交叉互评 -> @{}（{cap_label}）",
-            opener.handle
+            "圆桌第 1 轮全员答毕，自动开启第 2 轮交叉互评 -> @{}（已内嵌 {} 位同伴观点，{cap_label}）",
+            opener.handle,
+            peer_blocks.len()
         );
         self.dispatch_to_agent_with_context(
             &room,
@@ -3187,7 +3218,7 @@ impl AgoraHub {
             chain_id,
             &cross_prompt,
             None,
-            trigger_peer_msg_id.as_deref(),
+            None,
             None,
         );
         true
@@ -3280,9 +3311,9 @@ impl AgoraHub {
             let forwarded = if is_roundtable {
                 format!(
                     "来自 @{sender} 的圆桌质疑/回应（第 {hops} 轮交锋）：\n{content}\n\n\
-                     [圆桌互辩原则] 请直接针对上述分歧点、硬伤或补充点给出精炼回应（有依据就举证，对方说得对就干脆认账修正，不客套不复读）：\n\
-                     - 若仍有未消解的实质分歧需要 @{sender} 继续回辩，请在文末写 `@{sender}`；\n\
-                     - 若已达成一致、修正完毕或只需交由用户拍板，请给出收敛结论且不要再 `@` 其他成员。"
+                     [圆桌互辩原则] 请直接针对上述分歧点、硬伤或补充点逐条正面回应（有依据就举证，对方说得对就干脆认账修正，不客套不复读）：\n\
+                     - 只要你提出了任何新的反对意见、硬伤指正、补充风险/约束或仍未消解的分歧，必须在文末明确写 `@{sender}` 触发对方继续回辩（绝不允许提完新风险又自说自话“不再 @ 任何人”）；\n\
+                     - 只有当你完全采纳对方观点、无任何新增异议或待对方确认的约束时，才可以给出收敛结论且不加 @。"
                 )
             } else {
                 format!("来自 @{sender} 的协作消息：\n{content}")
@@ -5182,7 +5213,7 @@ impl AgoraHub {
                     Some(cid) => cid,
                     None => self.ensure_valid_chain_id(room_id, &msg.id, None),
                 };
-                if !self.on_roundtable_wave_reply(room_id, &handoff_cid, &sender, &msg.id) {
+                if !self.on_roundtable_wave_reply(room_id, &handoff_cid, &sender, &msg.id, content) {
                     let handoff_mentions: Vec<String> = mentions
                         .iter()
                         .filter(|m| m.as_str() != sender.as_str())
@@ -7155,25 +7186,16 @@ mod tests {
         assert!(w1_a["prompt"].as_str().unwrap().contains("圆桌第 1 轮"));
         assert!(w1_c["prompt"].as_str().unwrap().contains("圆桌第 1 轮"));
 
-        // Re-arm agy listener BEFORE Wave 1 finishes so it catches Wave 2 cross-review!
-        let (tx_a2, mut rx_a2) = tokio::sync::oneshot::channel();
+        // Re-arm cursor listener BEFORE Wave 1 finishes; cursor finishes 1st, agy finishes 2nd ->
+        // Wave 2 MUST open with `cursor` (earliest finisher, NOT `agy` who just finished!) and
+        // MUST embed `agy`'s full Wave 1 text directly in the Wave 2 prompt!
+        let (tx_c2, mut rx_c2) = tokio::sync::oneshot::channel();
         hub.listen_waiters
             .lock()
             .unwrap()
-            .insert("agy".into(), vec![tx_a2]);
+            .insert("cursor".into(), vec![tx_c2]);
 
-        // 1st agent posts Wave 1 -> Wave 2 must NOT fire yet!
-        let _ = hub
-            .dispatch_mcp_tool(
-                "board_post",
-                json!({ "room_id": room.id, "chain_id": chain_id, "sender": "agy", "content": "方案 A：保留原消息并做 LLM 压缩" }),
-                false,
-            )
-            .await
-            .unwrap();
-        assert!(rx_a2.try_recv().is_err(), "Wave 2 must wait until all Wave 1 peers reply");
-
-        // 2nd agent posts Wave 1 -> Wave 2 automatically fires to rank #1 (`agy`)!
+        // 1st finisher (`cursor`) posts Wave 1 -> Wave 2 must NOT fire yet!
         let _ = hub
             .dispatch_mcp_tool(
                 "board_post",
@@ -7182,13 +7204,29 @@ mod tests {
             )
             .await
             .unwrap();
-        let w2_a = rx_a2
+        assert!(rx_c2.try_recv().is_err(), "Wave 2 must wait until all Wave 1 peers reply");
+
+        // 2nd finisher (`agy`, even though rank #1!) posts Wave 1 -> Wave 2 MUST open with `cursor`
+        // (never two consecutive bubbles from `agy`) and embed `agy`'s full Wave 1 reply verbatim!
+        let _ = hub
+            .dispatch_mcp_tool(
+                "board_post",
+                json!({ "room_id": room.id, "chain_id": chain_id, "sender": "agy", "content": "方案 A：保留原消息并做 LLM 压缩，但注意会话隔离风险" }),
+                false,
+            )
+            .await
+            .unwrap();
+        let w2_c = rx_c2
             .try_recv()
-            .expect("rank #1 must automatically receive Wave 2 cross-review once all peers finish Wave 1");
+            .expect("earliest finisher (`cursor`) must automatically receive Wave 2 cross-review");
+        let w2_prompt = w2_c["prompt"].as_str().unwrap();
         assert!(
-            w2_a["prompt"].as_str().unwrap().contains("圆桌第 2 轮 · 自动交叉互评"),
-            "unexpected Wave 2 prompt: {}",
-            w2_a["prompt"]
+            w2_prompt.contains("圆桌第 2 轮 · 自动交叉互评"),
+            "unexpected Wave 2 prompt: {w2_prompt}"
+        );
+        assert!(
+            w2_prompt.contains("方案 A：保留原消息并做 LLM 压缩，但注意会话隔离风险"),
+            "Wave 2 prompt MUST embed peer's actual Wave 1 text (never empty context!): {w2_prompt}"
         );
 
         // Now agy challenges cursor with @cursor across 6 consecutive rounds under unlimited (-1):

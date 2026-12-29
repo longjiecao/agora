@@ -8,6 +8,7 @@ import {
   GitCompare,
   Image as ImageIcon,
   RotateCcw,
+  SlidersHorizontal,
   Trash2,
   Undo2,
 } from "lucide-react";
@@ -353,6 +354,7 @@ interface MessageItemProps {
     beforeRef: string,
     agentHandle: string,
   ) => void | Promise<void>;
+  onOpenModelPicker?: (agentHandle: string) => void;
 }
 
 export const MessageItem = React.memo(function MessageItem({
@@ -369,6 +371,7 @@ export const MessageItem = React.memo(function MessageItem({
   onReeditRecalled,
   onDeleteMessage,
   onRollbackTurn,
+  onOpenModelPicker,
 }: MessageItemProps) {
   const { tr } = useI18n();
   // Local expanded state so clicking "执行日志" re-renders ONLY this single card (< 0.5ms)
@@ -389,6 +392,21 @@ export const MessageItem = React.memo(function MessageItem({
     setTurnDiff(null);
     setTurnDiffErr(null);
   }, [m.id]);
+
+  const rateLimitTargetHandle = useMemo(() => {
+    if (m.sender_handle === "human") return null;
+    const text = m.summary_text || "";
+    const looksRateLimited =
+      /\b429\b|rate[- ]?limit|too many requests|model busy|模型繁忙|请换模型|switch models|quota exceeded|overloaded/i.test(
+        text,
+      );
+    if (!looksRateLimited) return null;
+    if (m.sender_handle !== "system") {
+      return m.sender_handle;
+    }
+    const matched = text.match(/@([a-z0-9_-]{1,32})/i);
+    return matched ? matched[1] : null;
+  }, [m.sender_handle, m.summary_text]);
 
   const turnCheckpoint = useMemo(() => {
     const raw = m.detail?.checkpoint as
@@ -878,6 +896,26 @@ export const MessageItem = React.memo(function MessageItem({
                 )}
               </div>
             )}
+          </div>
+        )}
+        {rateLimitTargetHandle && onOpenModelPicker && (
+          <div className="pt-1.5 mt-1 border-t border-[var(--border)]/60 flex items-center justify-between gap-2 text-[11px]">
+            <span className="text-[var(--muted)]">
+              {tr("检测到模型繁忙或限流", "Model rate-limited or busy")}
+            </span>
+            <button
+              type="button"
+              onClick={() => onOpenModelPicker(rateLimitTargetHandle)}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-[var(--primary)]/40 bg-[var(--primary)]/10 text-[var(--primary)] hover:bg-[var(--primary)]/20 font-medium transition"
+            >
+              <SlidersHorizontal className="w-3 h-3" />
+              <span>
+                {tr(
+                  `切换 @${rateLimitTargetHandle} 模型`,
+                  `Switch @${rateLimitTargetHandle} model`,
+                )}
+              </span>
+            </button>
           </div>
         )}
         {traceOpen && trace.length > 0 && (

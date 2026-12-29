@@ -9,3 +9,4 @@ pub mod acp;
 pub mod generic_cli;
 pub mod hermes;
 pub mod http_openai;
+pub mod models_probe;

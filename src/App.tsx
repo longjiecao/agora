@@ -2,6 +2,7 @@ import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState }
 import {
   ArrowDown,
   BookOpen,
+  Check,
   ChevronDown,
   Clock,
   Copy,
@@ -18,9 +19,11 @@ import {
   Plug,
   Plus,
   RefreshCw,
+  Search,
   Send,
   Settings,
   Shield,
+  SlidersHorizontal,
   Square,
   Star,
   Trash2,
@@ -46,6 +49,7 @@ import {
 } from "./logStore";
 import type {
   Agent,
+  AgentModelsInfo,
   Artifact,
   BootstrapPayload,
   DetectedGuiIde,
@@ -137,6 +141,24 @@ export default function App() {
   const [dragOverAgentId, setDragOverAgentId] = useState<string | null>(null);
   const suppressAgentClickRef = useRef(false);
   const [scanHelpOpen, setScanHelpOpen] = useState(false);
+  const [modelPopover, setModelPopover] = useState<{
+    agentId: string;
+    top: number;
+    left: number;
+  } | null>(null);
+  const [modelSearch, setModelSearch] = useState("");
+  const [agentModelsMap, setAgentModelsMap] = useState<Record<string, AgentModelsInfo>>({});
+  const [modelLoadingId, setModelLoadingId] = useState<string | null>(null);
+  const [recentModelsByEngine, setRecentModelsByEngine] = useState<Record<string, string[]>>(() => {
+    try {
+      const raw = localStorage.getItem("agora-recent-models");
+      if (raw) return JSON.parse(raw) as Record<string, string[]>;
+    } catch {
+      // ignore invalid storage
+    }
+    return {};
+  });
+  const [addPresetModels, setAddPresetModels] = useState<AgentModelsInfo | null>(null);
   const [guideModalOpen, setGuideModalOpen] = useState(false);
   const [guideCollapsed, setGuideCollapsed] = useState<boolean>(
     () => localStorage.getItem("agora-guide-collapsed") === "1",
@@ -358,6 +380,7 @@ export default function App() {
       setContextMenuOpen(false);
       setStopMenuOpen(false);
       setScanHelpOpen(false);
+      setModelPopover(null);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -367,6 +390,7 @@ export default function App() {
           contextMenuOpen ||
           stopMenuOpen ||
           scanHelpOpen ||
+          modelPopover !== null ||
           guideModalOpen ||
           newRoomOpen ||
           addAgentOpen;
@@ -375,6 +399,7 @@ export default function App() {
         setContextMenuOpen(false);
         setStopMenuOpen(false);
         setScanHelpOpen(false);
+        setModelPopover(null);
         setGuideModalOpen(false);
         setNewRoomOpen(false);
         setAddAgentOpen(false);
@@ -389,7 +414,7 @@ export default function App() {
       window.removeEventListener("mousedown", onMouseDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [mentionPickerOpen, reviewMenuOpen, contextMenuOpen, stopMenuOpen, scanHelpOpen, guideModalOpen, newRoomOpen, addAgentOpen, replyTarget]);
+  }, [mentionPickerOpen, reviewMenuOpen, contextMenuOpen, stopMenuOpen, scanHelpOpen, modelPopover, guideModalOpen, newRoomOpen, addAgentOpen, replyTarget]);
 
   useEffect(() => {
     if (!confirmKey) return;
@@ -552,8 +577,28 @@ export default function App() {
   const [agentNodeId, setAgentNodeId] = useState("");
   const [agentWriteMode, setAgentWriteMode] = useState<WriteMode>("direct");
   const [agentModel, setAgentModel] = useState("");
+  const [agentReasoning, setAgentReasoning] = useState("");
   const [agentBinPath, setAgentBinPath] = useState("");
   const [agentExtraArgs, setAgentExtraArgs] = useState("");
+
+  useEffect(() => {
+    if (!addAgentOpen || agentPreset === "mcp_client") {
+      setAddPresetModels(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .listPresetModels(agentPreset, false)
+      .then((info) => {
+        if (!cancelled) setAddPresetModels(info);
+      })
+      .catch(() => {
+        if (!cancelled) setAddPresetModels(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [addAgentOpen, agentPreset]);
   function parseMentions(text: string): string[] {
     const out: string[] = [];
     for (let i = 0; i < text.length; i++) {
@@ -859,6 +904,107 @@ export default function App() {
   const agents = snapshot?.agents ?? [];
   const messages = snapshot?.messages ?? [];
   const pendingDecisions = snapshot?.pending_decisions ?? [];
+
+  const fetchAgentModels = useCallback(
+    async (agentId: string, forceRefresh = false) => {
+      if (!room) return;
+      setModelLoadingId(agentId);
+      try {
+        const info = await api.listAgentModels(room.id, agentId, forceRefresh);
+        setAgentModelsMap((prev) => ({ ...prev, [agentId]: info }));
+      } catch {
+        // Non-fatal: user can still pick recent or custom model ID
+      } finally {
+        setModelLoadingId((curr) => (curr === agentId ? null : curr));
+      }
+    },
+    [room],
+  );
+
+  const openModelPopoverForAgent = useCallback(
+    (agentId: string, anchorEl?: HTMLElement | null) => {
+      const cardEl =
+        anchorEl?.closest("[data-agent-card-id]") ??
+        (document.querySelector(`[data-agent-card-id="${agentId}"]`) as HTMLElement | null);
+      const rect = cardEl?.getBoundingClientRect();
+      const popH = 380;
+      const top = rect
+        ? Math.max(56, Math.min(rect.top, window.innerHeight - popH - 16))
+        : 120;
+      const left = rect
+        ? Math.min(rect.right + 10, window.innerWidth - 320)
+        : leftCollapsed
+          ? 24
+          : leftWidth + 12;
+      setModelSearch("");
+      setModelPopover((prev) =>
+        prev && prev.agentId === agentId ? null : { agentId, top, left },
+      );
+      void fetchAgentModels(agentId, false);
+    },
+    [fetchAgentModels, leftCollapsed, leftWidth],
+  );
+
+  const openModelPopoverByHandle = useCallback(
+    (handle: string) => {
+      const target = agents.find(
+        (a) =>
+          a.handle.toLowerCase() === handle.toLowerCase() &&
+          a.adapter_type !== "mcp_client",
+      );
+      if (!target) {
+        logUiWarn(
+          tr(`未找到可配置模型的成员 @${handle}`, `No configurable model agent @${handle}`),
+          { source: "UI" },
+        );
+        return;
+      }
+      if (leftCollapsed) setLeftCollapsed(false);
+      requestAnimationFrame(() => openModelPopoverForAgent(target.id));
+    },
+    [agents, leftCollapsed, openModelPopoverForAgent, tr],
+  );
+
+  const rememberRecentModel = useCallback((engineKey: string, modelId: string) => {
+    const clean = modelId.trim();
+    if (!clean) return;
+    setRecentModelsByEngine((prev) => {
+      const nextList = [clean, ...(prev[engineKey] ?? []).filter((x) => x !== clean)].slice(0, 6);
+      const next = { ...prev, [engineKey]: nextList };
+      try {
+        localStorage.setItem("agora-recent-models", JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+  }, []);
+
+  const handleSelectAgentModel = useCallback(
+    async (agent: Agent, nextModel: string | null, nextReasoning: string | null) => {
+      if (!room) return;
+      const engineKey =
+        typeof agent.adapter_config?.preset === "string" && agent.adapter_config.preset
+          ? agent.adapter_config.preset
+          : agent.adapter_type;
+      await api.setAgentModel(room.id, agent.id, nextModel, nextReasoning);
+      if (nextModel) rememberRecentModel(engineKey, nextModel);
+      await loadSnapshot(room.id);
+      logUiSuccess(
+        nextModel
+          ? tr(
+              `已切换 @${agent.handle} 模型为 ${nextModel}（保留当前会话上下文）`,
+              `Switched @${agent.handle} model to ${nextModel} (context preserved)`,
+            )
+          : tr(
+              `@${agent.handle} 已恢复引擎默认模型（保留当前会话上下文）`,
+              `@${agent.handle} restored to engine default model`,
+            ),
+        { source: "Hub" },
+      );
+    },
+    [room, loadSnapshot, rememberRecentModel, tr],
+  );
   const messageById = useMemo(() => {
     const map = new Map<string, Message>();
     for (const m of messages) map.set(m.id, m);
@@ -1497,7 +1643,7 @@ export default function App() {
       display_name: handle,
       adapter_type: adapterType,
       model: agentModel.trim() || null,
-      reasoning: "medium",
+      reasoning: agentReasoning.trim() || null,
       write_mode: agentWriteMode,
       system_prompt: "",
       external_session_id: null,
@@ -1510,6 +1656,7 @@ export default function App() {
       setAddAgentOpen(false);
       setAgentHandle("");
       setAgentModel("");
+      setAgentReasoning("");
       setAgentNodeId("");
       setAgentBinPath("");
       setAgentExtraArgs("");
@@ -2255,31 +2402,78 @@ export default function App() {
                                   tr("待唤醒", "Standby")
                                 )
                               ) : a.adapter_type === "http_openai" ? (
-                                tr("HTTP 模型接口", "HTTP API Model")
-                              ) : isLocalCli ? (
                                 <button
-                                  onClick={async (e) => {
+                                  type="button"
+                                  data-popover
+                                  onPointerDown={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
                                     e.stopPropagation();
-                                    const nextMode: WriteMode =
-                                      a.write_mode === "worktree" ? "direct" : "worktree";
-                                    await api.setAgentWriteMode(room.id, a.id, nextMode);
-                                    await loadSnapshot(room.id);
+                                    openModelPopoverForAgent(a.id, e.currentTarget);
                                   }}
-                                  title="点击切换：主目录直连协同（推荐）⇄ Worktree 隔离分支"
-                                  className="hover:text-[var(--primary)] hover:underline text-left"
+                                  title={tr("点击切换模型（保留当前上下文）", "Click to switch model (preserves context)")}
+                                  className="inline-flex items-center gap-0.5 max-w-full hover:text-[var(--primary)] hover:underline text-left truncate"
                                 >
-                                  {a.write_mode === "worktree"
-                                    ? "Worktree 隔离"
-                                    : a.write_mode === "read_only"
-                                      ? "只读审查"
-                                      : "主目录协同"}
+                                  <span className="truncate">
+                                    {a.model || tr("默认模型", "Default")}
+                                  </span>
+                                  <ChevronDown className="w-2.5 h-2.5 shrink-0 opacity-70" />
                                 </button>
-                              ) : a.write_mode === "worktree" ? (
-                                "Worktree 隔离"
-                              ) : a.write_mode === "read_only" ? (
-                                "只读审查"
                               ) : (
-                                "主目录协同"
+                                <div className="flex items-center gap-1 min-w-0">
+                                  {isLocalCli ? (
+                                    <button
+                                      type="button"
+                                      onPointerDown={(e) => e.stopPropagation()}
+                                      onClick={async (e) => {
+                                        e.stopPropagation();
+                                        const nextMode: WriteMode =
+                                          a.write_mode === "worktree" ? "direct" : "worktree";
+                                        await api.setAgentWriteMode(room.id, a.id, nextMode);
+                                        await loadSnapshot(room.id);
+                                      }}
+                                      title="点击切换：主目录直连协同（推荐）⇄ Worktree 隔离分支"
+                                      className="hover:text-[var(--primary)] hover:underline text-left shrink-0"
+                                    >
+                                      {a.write_mode === "worktree"
+                                        ? "Worktree"
+                                        : a.write_mode === "read_only"
+                                          ? "只读"
+                                          : "主目录"}
+                                    </button>
+                                  ) : (
+                                    <span className="shrink-0">
+                                      {a.write_mode === "worktree"
+                                        ? "Worktree"
+                                        : a.write_mode === "read_only"
+                                          ? "只读"
+                                          : "主目录"}
+                                    </span>
+                                  )}
+                                  <span className="opacity-45 shrink-0">·</span>
+                                  <button
+                                    type="button"
+                                    data-popover
+                                    onPointerDown={(e) => e.stopPropagation()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openModelPopoverForAgent(a.id, e.currentTarget);
+                                    }}
+                                    title={tr(
+                                      `当前模型：${a.model ?? "跟随引擎默认"}${a.reasoning ? ` · 推理 ${a.reasoning}` : ""}（点击切换，保留当前上下文）`,
+                                      `Model: ${a.model ?? "Default"}${a.reasoning ? ` · ${a.reasoning}` : ""} (click to switch)`,
+                                    )}
+                                    className={`inline-flex items-center gap-0.5 min-w-0 truncate hover:text-[var(--primary)] hover:underline text-left ${
+                                      a.model ? "text-[var(--fg)]/80" : ""
+                                    }`}
+                                  >
+                                    <span className="truncate">
+                                      {a.model
+                                        ? a.model.replace(/^(anthropic|openai|deepseek)\//, "")
+                                        : tr("默认模型", "Default")}
+                                    </span>
+                                    <ChevronDown className="w-2.5 h-2.5 shrink-0 opacity-70" />
+                                  </button>
+                                </div>
                               )}
                             </div>
                           </div>
@@ -2310,6 +2504,21 @@ export default function App() {
                               </button>
                             )}
                             <div className="hidden group-hover:flex items-center gap-0.5">
+                              {!isGui && (
+                                <button
+                                  type="button"
+                                  data-popover
+                                  onPointerDown={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openModelPopoverForAgent(a.id, e.currentTarget);
+                                  }}
+                                  title={tr("配置模型与推理强度（保留当前上下文）", "Configure model & reasoning (preserves context)")}
+                                  className="p-0.5 rounded hover:bg-[var(--bg)] text-[var(--muted)] hover:text-[var(--primary)]"
+                                >
+                                  <SlidersHorizontal className="w-3 h-3" />
+                                </button>
+                              )}
                               {(() => {
                                 const acpPreset = nativeAcpPresetForGeneric(a);
                                 if (!acpPreset) return null;
@@ -3537,6 +3746,7 @@ export default function App() {
                         onReeditRecalled={handleReeditRecalled}
                         onDeleteMessage={handleDeleteMessage}
                         onRollbackTurn={handleRollbackTurn}
+                        onOpenModelPicker={openModelPopoverByHandle}
                       />
                     </div>
                   ))}
@@ -4341,15 +4551,53 @@ export default function App() {
                 </select>
               </div>
               <div className="space-y-1">
-                <label className="text-[var(--muted)]">模型覆盖（可选）</label>
+                <label className="text-[var(--muted)]">
+                  {tr("模型覆盖（可选）", "Model Override (optional)")}
+                </label>
                 <input
+                  list="add-agent-models-list"
                   value={agentModel}
                   onChange={(e) => setAgentModel(e.target.value)}
-                  placeholder="如 deepseek-chat"
-                  className="w-full px-2.5 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] focus:outline-none"
+                  placeholder={
+                    addPresetModels?.default_model
+                      ? tr(
+                          `默认: ${addPresetModels.default_model}`,
+                          `Default: ${addPresetModels.default_model}`,
+                        )
+                      : tr("留空跟随默认，或选择/输入模型 ID", "Default, or pick/type model ID")
+                  }
+                  className="w-full px-2.5 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] focus:outline-none focus:border-[var(--primary)]"
                 />
+                <datalist id="add-agent-models-list">
+                  {(addPresetModels?.models ?? []).map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                </datalist>
               </div>
             </div>
+            {addPresetModels?.supports_reasoning && (
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="text-[var(--muted)]">{tr("推理强度", "Reasoning Effort")}</span>
+                <div className="inline-flex items-center rounded-md border border-[var(--border)] bg-[var(--bg)] overflow-hidden">
+                  {["", ...addPresetModels.reasoning_options].map((lvl) => (
+                    <button
+                      key={lvl || "default"}
+                      type="button"
+                      onClick={() => setAgentReasoning(lvl)}
+                      className={`px-2 py-0.5 capitalize transition ${
+                        agentReasoning === lvl
+                          ? "bg-[var(--primary)] text-white font-medium"
+                          : "text-[var(--muted)] hover:text-[var(--fg)]"
+                      }`}
+                    >
+                      {lvl || tr("默认", "Default")}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
             {agentPreset === "custom-acp" && (
               <div className="grid grid-cols-2 gap-2 p-2.5 rounded-lg border border-[var(--border)] bg-[var(--bg)]/80">
                 <div className="space-y-1">
@@ -4554,6 +4802,285 @@ export default function App() {
           </div>
         </div>
       )}
+      {/* Raycast / Linear Style Floating Per-Agent Model & Reasoning Popover (R-26) */}
+      {modelPopover &&
+        room &&
+        (() => {
+          const targetAgent = agents.find((a) => a.id === modelPopover.agentId);
+          if (!targetAgent) return null;
+          const info = agentModelsMap[targetAgent.id];
+          const isLoading = modelLoadingId === targetAgent.id;
+          const engineKey =
+            typeof targetAgent.adapter_config?.preset === "string" &&
+            targetAgent.adapter_config.preset
+              ? targetAgent.adapter_config.preset
+              : targetAgent.adapter_type;
+          const recentList = recentModelsByEngine[engineKey] ?? [];
+          const q = modelSearch.trim().toLowerCase();
+          const allModels = info?.models ?? [];
+          const filteredModels = q
+            ? allModels.filter(
+                (m) =>
+                  m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q),
+              )
+            : allModels;
+          const exactMatch =
+            q.length > 0 &&
+            allModels.some((m) => m.id.toLowerCase() === q);
+          const extraRecent = recentList.filter(
+            (id) =>
+              !allModels.some((m) => m.id === id) &&
+              (!q || id.toLowerCase().includes(q)),
+          );
+          const sourceLabel =
+            info?.source === "acp_live"
+              ? tr("ACP 实时", "ACP Live")
+              : info?.source === "cli_live" || info?.source === "http_live"
+                ? tr("实时探测", "Live")
+                : tr("预置列表", "Preset");
+
+          return (
+            <div
+              data-popover
+              style={{ top: modelPopover.top, left: modelPopover.left }}
+              className="fixed z-50 w-[304px] rounded-xl border border-[var(--border)] bg-[var(--card)] shadow-2xl text-xs overflow-hidden flex flex-col"
+            >
+              {/* Header */}
+              <div className="px-3 py-2 border-b border-[var(--border)] bg-[var(--bg)]/60 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="font-semibold truncate">@{targetAgent.handle}</span>
+                  <span className="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--border)] text-[10px] text-[var(--muted)] shrink-0">
+                    {isLoading ? tr("探测中...", "Probing...") : sourceLabel}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void fetchAgentModels(targetAgent.id, true)}
+                    disabled={isLoading}
+                    title={tr("强制重新拉取最新可用模型", "Force refresh available models")}
+                    className="p-1 rounded hover:bg-[var(--bg)] text-[var(--muted)] hover:text-[var(--fg)] disabled:opacity-40"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? "animate-spin" : ""}`} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setModelPopover(null)}
+                    className="p-1 rounded hover:bg-[var(--bg)] text-[var(--muted)] hover:text-[var(--fg)]"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Search / Custom Model Input */}
+              <div className="p-2 border-b border-[var(--border)]/70">
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-[var(--muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    autoFocus
+                    value={modelSearch}
+                    onChange={(e) => setModelSearch(e.target.value)}
+                    onKeyDown={async (e) => {
+                      if (e.key === "Enter" && modelSearch.trim()) {
+                        e.preventDefault();
+                        const pick =
+                          filteredModels.length === 1 && !exactMatch
+                            ? filteredModels[0].id
+                            : modelSearch.trim();
+                        await handleSelectAgentModel(
+                          targetAgent,
+                          pick,
+                          targetAgent.reasoning ?? null,
+                        );
+                        setModelPopover(null);
+                      }
+                    }}
+                    placeholder={tr(
+                      "搜索模型或输入自定义 ID 回车...",
+                      "Search or type custom model ID...",
+                    )}
+                    className="w-full pl-8 pr-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-xs focus:outline-none focus:border-[var(--primary)]"
+                  />
+                </div>
+              </div>
+
+              {/* Model List */}
+              <div className="max-h-60 overflow-y-auto scroll-thin p-1.5 space-y-0.5">
+                {!q && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await handleSelectAgentModel(
+                        targetAgent,
+                        null,
+                        targetAgent.reasoning ?? null,
+                      );
+                      setModelPopover(null);
+                    }}
+                    className={`w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between gap-2 transition ${
+                      !targetAgent.model
+                        ? "bg-[var(--primary)]/12 text-[var(--primary)] font-medium"
+                        : "hover:bg-[var(--bg)] text-[var(--fg)]"
+                    }`}
+                  >
+                    <span className="truncate">
+                      {tr("跟随引擎默认", "Engine Default")}
+                      {info?.default_model && (
+                        <span className="ml-1 text-[10px] text-[var(--muted)] font-normal">
+                          ({info.default_model})
+                        </span>
+                      )}
+                    </span>
+                    {!targetAgent.model && <Check className="w-3.5 h-3.5 shrink-0" />}
+                  </button>
+                )}
+
+                {q && !exactMatch && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await handleSelectAgentModel(
+                        targetAgent,
+                        modelSearch.trim(),
+                        targetAgent.reasoning ?? null,
+                      );
+                      setModelPopover(null);
+                    }}
+                    className="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between gap-2 bg-[var(--primary)]/10 text-[var(--primary)] hover:bg-[var(--primary)]/18 font-medium transition"
+                  >
+                    <span className="truncate">
+                      {tr(`使用自定义模型: ${modelSearch.trim()}`, `Use custom: ${modelSearch.trim()}`)}
+                    </span>
+                    <span className="text-[10px] shrink-0">Enter</span>
+                  </button>
+                )}
+
+                {filteredModels.length > 0 && (
+                  <div className="px-2 pt-1.5 pb-0.5 text-[10px] text-[var(--muted)]">
+                    {tr(`可用模型 (${filteredModels.length})`, `Available (${filteredModels.length})`)}
+                  </div>
+                )}
+                {filteredModels.map((m) => {
+                  const active = targetAgent.model === m.id;
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={async () => {
+                        await handleSelectAgentModel(
+                          targetAgent,
+                          m.id,
+                          targetAgent.reasoning ?? null,
+                        );
+                        setModelPopover(null);
+                      }}
+                      className={`w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between gap-2 transition ${
+                        active
+                          ? "bg-[var(--primary)]/12 text-[var(--primary)] font-medium"
+                          : "hover:bg-[var(--bg)] text-[var(--fg)]"
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate">{m.label}</div>
+                        {m.label !== m.id && (
+                          <div className="text-[10px] text-[var(--muted)] font-mono truncate">
+                            {m.id}
+                          </div>
+                        )}
+                      </div>
+                      {active && <Check className="w-3.5 h-3.5 shrink-0" />}
+                    </button>
+                  );
+                })}
+
+                {extraRecent.length > 0 && (
+                  <>
+                    <div className="px-2 pt-1.5 pb-0.5 text-[10px] text-[var(--muted)]">
+                      {tr("最近使用", "Recent")}
+                    </div>
+                    {extraRecent.map((id) => {
+                      const active = targetAgent.model === id;
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          onClick={async () => {
+                            await handleSelectAgentModel(
+                              targetAgent,
+                              id,
+                              targetAgent.reasoning ?? null,
+                            );
+                            setModelPopover(null);
+                          }}
+                          className={`w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between gap-2 transition ${
+                            active
+                              ? "bg-[var(--primary)]/12 text-[var(--primary)] font-medium"
+                              : "hover:bg-[var(--bg)] text-[var(--fg)]"
+                          }`}
+                        >
+                          <span className="truncate font-mono">{id}</span>
+                          {active && <Check className="w-3.5 h-3.5 shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
+
+                {!isLoading && filteredModels.length === 0 && extraRecent.length === 0 && !q && (
+                  <div className="px-2.5 py-3 text-center text-[11px] text-[var(--muted)]">
+                    {tr(
+                      "暂未探测到列表，可直接在上方输入任意模型 ID 回车生效",
+                      "No models detected; type any model ID above and press Enter",
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Footer: Reasoning Effort Pills + Context Preserved Hint */}
+              <div className="px-2.5 py-2 border-t border-[var(--border)] bg-[var(--bg)]/50 space-y-1.5">
+                {info?.supports_reasoning && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] text-[var(--muted)] shrink-0">
+                      {tr("推理强度", "Reasoning")}
+                    </span>
+                    <div className="inline-flex items-center rounded-md border border-[var(--border)] bg-[var(--card)] overflow-hidden text-[10px]">
+                      {["", ...info.reasoning_options].map((lvl) => {
+                        const active = (targetAgent.reasoning ?? "") === lvl;
+                        return (
+                          <button
+                            key={lvl || "default"}
+                            type="button"
+                            onClick={() =>
+                              void handleSelectAgentModel(
+                                targetAgent,
+                                targetAgent.model ?? null,
+                                lvl || null,
+                              )
+                            }
+                            className={`px-1.5 py-0.5 capitalize transition ${
+                              active
+                                ? "bg-[var(--primary)] text-white font-medium"
+                                : "text-[var(--muted)] hover:text-[var(--fg)]"
+                            }`}
+                          >
+                            {lvl || tr("默认", "Auto")}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+                <div className="text-[10px] text-[var(--muted)]">
+                  {tr(
+                    "切换模型自动保留当前会话上下文，下轮立即生效",
+                    "Preserves active session context; takes effect immediately",
+                  )}
+                </div>
+              </div>
+            </div>
+          );
+        })()}
     </div>
   );
 }

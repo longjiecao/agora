@@ -336,6 +336,22 @@ export interface DetectedHarness {
   transport?: string;
 }
 
+export interface ModelOption {
+  id: string;
+  label: string;
+  group?: string;
+}
+
+export interface AgentModelsInfo {
+  default_model: string | null;
+  current_model: string | null;
+  current_reasoning: string | null;
+  supports_reasoning: boolean;
+  reasoning_options: string[];
+  models: ModelOption[];
+  source: string;
+}
+
 export interface DetectedGuiIde {
   id: string;
   display_name: string;

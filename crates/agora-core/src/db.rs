@@ -1081,6 +1081,25 @@ impl Db {
         Ok(())
     }
 
+    /// Update an agent's model & reasoning override while strictly preserving
+    /// `external_session_id` and `last_seen_seq` so live conversation context stays intact (R-26).
+    pub fn update_agent_model(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+        model: Option<&str>,
+        reasoning: Option<&str>,
+    ) -> Result<()> {
+        let norm_model = model.map(str::trim).filter(|s| !s.is_empty());
+        let norm_reasoning = reasoning.map(str::trim).filter(|s| !s.is_empty());
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE agents SET model = ?3, reasoning = ?4 WHERE id = ?1 AND room_id = ?2",
+            params![agent_id, room_id, norm_model, norm_reasoning],
+        )?;
+        Ok(())
+    }
+
     pub fn update_agent_write_mode(&self, agent_id: &str, mode: WriteMode) -> Result<()> {
         let conn = self.conn()?;
         // Switching write_mode changes CLI `--in` cwd (main repo <-> worktree), so clear
@@ -2838,11 +2857,20 @@ mod tests {
 
         // Upgrading a1 in-place to ACP updates adapter_type & preset, clears stale session, preserves bin_path.
         db.switch_agent_to_acp("r-lead", "a1", "agy-acp").unwrap();
+        db.update_agent_session("a1", Some("live-acp-sid")).unwrap();
+        db.advance_agent_seen_seq("a1", 42).unwrap();
+
+        // Updating model & reasoning MUST preserve external_session_id and last_seen_seq!
+        db.update_agent_model("r-lead", "a1", Some("claude-opus-5-5-high"), Some("high"))
+            .unwrap();
         let agents = db.list_agents("r-lead").unwrap();
         let a1 = agents.iter().find(|a| a.id == "a1").unwrap();
         assert_eq!(a1.adapter_type, adapter::CLI_ACP);
         assert_eq!(a1.adapter_config["preset"], "agy-acp");
         assert_eq!(a1.adapter_config["bin_path"], "G:\\agy\\bin\\agy.exe");
-        assert!(a1.external_session_id.is_none());
+        assert_eq!(a1.model.as_deref(), Some("claude-opus-5-5-high"));
+        assert_eq!(a1.reasoning.as_deref(), Some("high"));
+        assert_eq!(a1.external_session_id.as_deref(), Some("live-acp-sid"));
+        assert_eq!(a1.last_seen_seq, 42);
     }
 }

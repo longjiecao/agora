@@ -22,6 +22,9 @@ use agora_core::mesh_invite::{
 };
 use agora_core::models::*;
 use agora_core::runners::generic_cli::{detect_installed_harnesses, DetectedHarness};
+use agora_core::runners::models_probe::{
+    probe_models_for_agent, probe_models_for_preset, AgentModelsInfo,
+};
 use agora_core::worktree::{
     self, CheckpointInfo, MergeOutcome, MergePrecheck, MergeStrategy, WorktreeDiff,
 };
@@ -347,6 +350,49 @@ fn cmd_switch_agent_to_acp(
         .map_err(|e| e.to_string())?;
     state.hub.emit(HubEvent::RoomUpdated { room_id });
     Ok(())
+}
+
+#[tauri::command]
+fn cmd_set_agent_model(
+    state: State<'_, AppState>,
+    room_id: String,
+    agent_id: String,
+    model: Option<String>,
+    reasoning: Option<String>,
+) -> Result<(), String> {
+    state
+        .hub
+        .db
+        .update_agent_model(&room_id, &agent_id, model.as_deref(), reasoning.as_deref())
+        .map_err(|e| e.to_string())?;
+    state.hub.emit(HubEvent::RoomUpdated { room_id });
+    Ok(())
+}
+
+#[tauri::command]
+async fn cmd_list_agent_models(
+    state: State<'_, AppState>,
+    room_id: String,
+    agent_id: String,
+    force_refresh: Option<bool>,
+) -> Result<AgentModelsInfo, String> {
+    let agent = state
+        .hub
+        .db
+        .list_agents(&room_id)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|a| a.id == agent_id)
+        .ok_or_else(|| "成员不存在".to_string())?;
+    Ok(probe_models_for_agent(&agent, &state.hub.acp, force_refresh.unwrap_or(false)).await)
+}
+
+#[tauri::command]
+async fn cmd_list_preset_models(
+    preset: String,
+    force_refresh: Option<bool>,
+) -> Result<AgentModelsInfo, String> {
+    Ok(probe_models_for_preset(&preset, force_refresh.unwrap_or(false)).await)
 }
 
 #[tauri::command]
@@ -2330,6 +2376,9 @@ pub fn run() {
             cmd_remove_agent,
             cmd_reorder_agents,
             cmd_switch_agent_to_acp,
+            cmd_set_agent_model,
+            cmd_list_agent_models,
+            cmd_list_preset_models,
             cmd_set_agent_strict_review,
             cmd_set_agent_write_mode,
             cmd_delete_room,

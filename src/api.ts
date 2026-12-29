@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { logUiError, markErrorLogged, recordLog, sanitizeSecrets } from "./logStore";
 import type {
   Agent,
+  AgentModelsInfo,
   Artifact,
   ArtifactRevision,
   BootstrapPayload,
@@ -273,6 +274,25 @@ export const api = {
         roomId,
       },
     ),
+  setAgentModel: (
+    roomId: string,
+    agentId: string,
+    model: string | null,
+    reasoning: string | null,
+  ) =>
+    invokeLogged<void>(
+      "cmd_set_agent_model",
+      { roomId, agentId, model, reasoning },
+      {
+        label: model ? `切换模型为 ${model}` : "恢复引擎默认模型",
+        source: "Hub",
+        roomId,
+      },
+    ),
+  listAgentModels: (roomId: string, agentId: string, forceRefresh = false) =>
+    invoke<AgentModelsInfo>("cmd_list_agent_models", { roomId, agentId, forceRefresh }),
+  listPresetModels: (preset: string, forceRefresh = false) =>
+    invoke<AgentModelsInfo>("cmd_list_preset_models", { preset, forceRefresh }),
   setAgentStrictReview: (roomId: string, agentId: string, strict: boolean) =>
     invokeLogged<void>(
       "cmd_set_agent_strict_review",

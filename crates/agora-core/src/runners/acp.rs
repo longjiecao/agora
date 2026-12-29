@@ -24,6 +24,7 @@ use crate::runner::{
 };
 use crate::runners::generic_cli::find_on_path;
 use crate::runners::hermes::extract_escalation;
+use crate::runners::models_probe::ModelOption;
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use serde_json::{json, Value};
@@ -189,6 +190,7 @@ struct AcpSessionInfo {
     current_mode: Option<String>,
     available_modes: Vec<String>,
     current_model: Option<String>,
+    available_models: Vec<ModelOption>,
     model_config_id: Option<String>,
     mode_config_id: Option<String>,
 }
@@ -675,6 +677,34 @@ fn parse_session_info(session_id_fallback: Option<&str>, result: &Value) -> Resu
         .and_then(|v| v.as_str())
         .map(str::to_string);
 
+    let mut available_models: Vec<ModelOption> = result
+        .pointer("/models/availableModels")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| {
+                    let id = m
+                        .get("modelId")
+                        .or_else(|| m.get("id"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    let label = m
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(id);
+                    Some(ModelOption {
+                        id: id.to_string(),
+                        label: label.to_string(),
+                        group: "live".to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     let mut model_config_id = None;
     let mut mode_config_id = None;
     if let Some(opts) = result.get("configOptions").and_then(|v| v.as_array()) {
@@ -692,6 +722,23 @@ fn parse_session_info(session_id_fallback: Option<&str>, result: &Value) -> Resu
                         .and_then(|v| v.as_str())
                         .map(str::to_string);
                 }
+                if available_models.is_empty() {
+                    if let Some(oarr) = opt.get("options").and_then(|v| v.as_array()) {
+                        for entry in oarr {
+                            if let Some(val) = entry.get("value").and_then(|v| v.as_str()) {
+                                let name = entry
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(val);
+                                available_models.push(ModelOption {
+                                    id: val.to_string(),
+                                    label: name.to_string(),
+                                    group: "live".to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
             } else if cat == "mode" || cid == Some("mode") {
                 mode_config_id = cid.map(str::to_string);
             }
@@ -703,6 +750,7 @@ fn parse_session_info(session_id_fallback: Option<&str>, result: &Value) -> Resu
         current_mode,
         available_modes,
         current_model,
+        available_models,
         model_config_id,
         mode_config_id,
     })
@@ -734,11 +782,23 @@ pub struct AcpRunner {
     slots: Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<Option<AcpConnection>>>>>,
     /// Mirror of synchronous process killers so `evict_*` / `shutdown_all` terminate child trees immediately.
     killers: Mutex<HashMap<(String, String), Arc<ProcessKiller>>>,
+    /// Non-blocking cache of `(default_model, available_models)` reported by each ACP session.
+    models_cache: Mutex<HashMap<(String, String), (Option<String>, Vec<ModelOption>)>>,
 }
 
 impl AcpRunner {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Return cached `(default_model, available_models)` from the agent's live ACP session.
+    pub fn cached_models(&self, room_id: &str, agent_id: &str) -> (Option<String>, Vec<ModelOption>) {
+        self.models_cache
+            .lock()
+            .unwrap()
+            .get(&(room_id.to_string(), agent_id.to_string()))
+            .cloned()
+            .unwrap_or((None, Vec::new()))
     }
 
     fn slot_for(&self, key: &(String, String)) -> Arc<tokio::sync::Mutex<Option<AcpConnection>>> {
@@ -1144,6 +1204,15 @@ impl AcpRunner {
             },
             &session_val,
         )?;
+        if !conn.session.available_models.is_empty() {
+            self.models_cache.lock().unwrap().insert(
+                pool_key.clone(),
+                (
+                    conn.session.current_model.clone(),
+                    conn.session.available_models.clone(),
+                ),
+            );
+        }
 
         tracing::info!(
             "ACP 长连接已就绪：{} {} (session={}, resumed={}, cwd={})",
