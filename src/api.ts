@@ -263,6 +263,16 @@ export const api = {
         roomId,
       },
     ),
+  switchAgentToAcp: (roomId: string, agentId: string, acpPreset: string) =>
+    invokeLogged<void>(
+      "cmd_switch_agent_to_acp",
+      { roomId, agentId, acpPreset },
+      {
+        label: `升级为 ACP 长连接 (${acpPreset})`,
+        source: "Hub",
+        roomId,
+      },
+    ),
   setAgentStrictReview: (roomId: string, agentId: string, strict: boolean) =>
     invokeLogged<void>(
       "cmd_set_agent_strict_review",

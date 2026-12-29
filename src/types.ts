@@ -332,6 +332,8 @@ export interface DetectedHarness {
   display_name: string;
   bin_path: string;
   available: boolean;
+  adapter_type?: string;
+  transport?: string;
 }
 
 export interface DetectedGuiIde {

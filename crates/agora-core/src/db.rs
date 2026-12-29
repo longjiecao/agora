@@ -1009,7 +1009,45 @@ impl Db {
                 params![idx as i64, aid, room_id],
             )?;
         }
+        // Rank #1 is always the room's Lead so sidebar drag order and Lead mode stay 100% synced.
+        if let Some(first_id) = agent_ids.first() {
+            tx.execute(
+                "UPDATE rooms SET lead_agent_id = ?1 WHERE id = ?2",
+                params![first_id, room_id],
+            )?;
+        }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Upgrade an existing CLI agent in-place to `cli_acp` with the given ACP preset
+    /// while preserving `bin_path`, `node_id`, `strict_review`, handle, and sort order.
+    pub fn switch_agent_to_acp(&self, room_id: &str, agent_id: &str, acp_preset: &str) -> Result<()> {
+        let conn = self.conn()?;
+        let existing_cfg: Option<String> = conn
+            .query_row(
+                "SELECT adapter_config_json FROM agents WHERE id = ?1 AND room_id = ?2",
+                params![agent_id, room_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw) = existing_cfg else {
+            anyhow::bail!("agent not found");
+        };
+        let mut cfg: serde_json::Value =
+            serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}));
+        if let Some(obj) = cfg.as_object_mut() {
+            obj.insert("preset".to_string(), serde_json::json!(acp_preset));
+        }
+        conn.execute(
+            "UPDATE agents SET adapter_type = ?1, adapter_config_json = ?2, external_session_id = NULL WHERE id = ?3 AND room_id = ?4",
+            params![
+                crate::models::adapter::CLI_ACP,
+                serde_json::to_string(&cfg)?,
+                agent_id,
+                room_id
+            ],
+        )?;
         Ok(())
     }
 
@@ -2748,5 +2786,63 @@ mod tests {
 
         db.delete_artifact(&art.id).unwrap();
         assert!(db.list_artifacts(&room.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn reorder_agents_syncs_lead_to_first_and_switch_to_acp_preserves_config() {
+        let db = Db::open_in_memory().unwrap();
+        let room = Room {
+            id: "r-lead".into(),
+            name: "Lead Sync".into(),
+            repo_path: ".".into(),
+            base_branch: "main".into(),
+            collab_mode: CollabMode::Lead,
+            lead_agent_id: Some("a2".into()),
+            max_auto_hops: 3,
+            anti_sycophancy: false,
+            roundtable_all: true,
+            rolling_summary: String::new(),
+            pinned_context: String::new(),
+            cold_start_context_limit: 8,
+            run_budget_secs: crate::models::DEFAULT_RUN_BUDGET_SECS,
+            verify_command: String::new(),
+            worktree_env_files: vec![],
+            local_only: false,
+            status: RoomStatus::Idle,
+            created_at: now_ms(),
+        };
+        db.create_room(&room).unwrap();
+        let mk = |id: &str, handle: &str| Agent {
+            id: id.into(),
+            room_id: "r-lead".into(),
+            handle: handle.into(),
+            display_name: handle.into(),
+            adapter_type: adapter::CLI_GENERIC.into(),
+            model: None,
+            reasoning: None,
+            write_mode: WriteMode::Direct,
+            system_prompt: String::new(),
+            external_session_id: Some("old-sess".into()),
+            adapter_config: serde_json::json!({ "preset": "agy-cli", "bin_path": "G:\\agy\\bin\\agy.exe" }),
+            capabilities: serde_json::json!({}),
+            status: AgentStatus::Idle,
+            last_seen_seq: 0,
+        };
+        db.upsert_agent(&mk("a1", "agy-cli")).unwrap();
+        db.upsert_agent(&mk("a2", "hermes")).unwrap();
+
+        // Dragging a1 to position #1 must automatically update rooms.lead_agent_id to a1.
+        db.reorder_agents("r-lead", &["a1".into(), "a2".into()]).unwrap();
+        let r_after = db.get_room("r-lead").unwrap().unwrap();
+        assert_eq!(r_after.lead_agent_id.as_deref(), Some("a1"));
+
+        // Upgrading a1 in-place to ACP updates adapter_type & preset, clears stale session, preserves bin_path.
+        db.switch_agent_to_acp("r-lead", "a1", "agy-acp").unwrap();
+        let agents = db.list_agents("r-lead").unwrap();
+        let a1 = agents.iter().find(|a| a.id == "a1").unwrap();
+        assert_eq!(a1.adapter_type, adapter::CLI_ACP);
+        assert_eq!(a1.adapter_config["preset"], "agy-acp");
+        assert_eq!(a1.adapter_config["bin_path"], "G:\\agy\\bin\\agy.exe");
+        assert!(a1.external_session_id.is_none());
     }
 }

@@ -14,11 +14,12 @@ use std::pin::Pin;
 use tokio::sync::mpsc;
 
 /// Canonical group-chat `@mention` & concise-ack rules injected into all CLI/API runners
-/// so agents never trigger accidental ping-pong handoffs when merely naming or acknowledging peers.
-pub const GROUP_CHAT_MENTION_RULES: &str = "\n\n【群聊 @ 与回复规范】\n\
-1. 只有在明确需要某成员立刻接手干活或回复时，才在正文里写 @成员名；仅仅提及名字、举例、转述或表示收到/待命时，直接写名字（不要加 @），避免误触发无意义的自动接力。\n\
-2. 若用户一条消息包含先后顺序任务（如「A 先改，B 等改完再检查」），作为后序成员只需极简一句确认（如「收到，等 A 改完后我来复检」），不要啰嗦也不要反向 @ 前序成员。\n\
-3. 回答直接、清晰、简洁；仅当真正遇到无法自行推进的严重阻塞或重大方案分歧时，才写 @human 请用户拍板，日常对话不要写 @human。";
+/// so agents debate substantively when disagreeing while naturally converging once aligned.
+pub const GROUP_CHAT_MENTION_RULES: &str = "\n\n【群聊 @ 与圆桌互辩规范】\n\
+1. 在圆桌讨论中，若你对另一位成员的方案提出实质质疑、指出硬伤/遗漏风险、给出关键修正或需要对方核实回辩，请在回复末尾明确写 `@对方成员名` 自动拉对方回应；仅当只是顺带提及名字、举例、转述或双方已达成一致时，直接写名字（不加 @），让讨论自然收敛。\n\
+2. 互辩发言务必精炼，只聚焦分歧点、硬伤与可验证依据（对方说得对就干脆认账修正，不客套、不车轱辘复读）。\n\
+3. 若用户一条消息包含先后顺序任务（如「A 先改，B 等改完再检查」），作为后序成员只需极简一句确认，不要反向 @ 前序成员。\n\
+4. 仅当遇到重大方案僵持或需要人工拍板时才写 @human，日常对话与成员间正常交锋不要写 @human。";
 
 /// Standardized event emitted by any runner back into the Agora Hub.
 #[derive(Debug, Clone, Serialize, Deserialize)]

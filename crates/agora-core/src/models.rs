@@ -346,6 +346,7 @@ pub mod adapter {
     pub const MCP_CLIENT: &str = "mcp_client";
     pub const CLI_HERMES: &str = "cli_hermes";
     pub const CLI_GENERIC: &str = "cli_generic";
+    pub const CLI_ACP: &str = "cli_acp";
     pub const HTTP_OPENAI: &str = "http_openai";
 }
 

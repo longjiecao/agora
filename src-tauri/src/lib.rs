@@ -222,7 +222,7 @@ fn cmd_update_room_settings(
             &args.room_id,
             args.collab_mode,
             args.lead_agent_id.as_deref(),
-            args.max_auto_hops.clamp(0, 50),
+            args.max_auto_hops.clamp(-1, 50),
             args.anti_sycophancy,
             &args.worktree_env_files,
         )
@@ -327,6 +327,23 @@ fn cmd_reorder_agents(
         .hub
         .db
         .reorder_agents(&room_id, &agent_ids)
+        .map_err(|e| e.to_string())?;
+    state.hub.emit(HubEvent::RoomUpdated { room_id });
+    Ok(())
+}
+
+#[tauri::command]
+fn cmd_switch_agent_to_acp(
+    state: State<'_, AppState>,
+    room_id: String,
+    agent_id: String,
+    acp_preset: String,
+) -> Result<(), String> {
+    state.hub.acp.evict_agent(&room_id, &agent_id);
+    state
+        .hub
+        .db
+        .switch_agent_to_acp(&room_id, &agent_id, &acp_preset)
         .map_err(|e| e.to_string())?;
     state.hub.emit(HubEvent::RoomUpdated { room_id });
     Ok(())
@@ -520,6 +537,7 @@ fn cmd_set_agent_write_mode(
         .db
         .update_agent_write_mode(&agent_id, write_mode)
         .map_err(|e| e.to_string())?;
+    state.hub.acp.evict_agent(&room_id, &agent_id);
     state.hub.emit(HubEvent::RoomUpdated { room_id });
     Ok(())
 }
@@ -2311,6 +2329,7 @@ pub fn run() {
             cmd_add_agent,
             cmd_remove_agent,
             cmd_reorder_agents,
+            cmd_switch_agent_to_acp,
             cmd_set_agent_strict_review,
             cmd_set_agent_write_mode,
             cmd_delete_room,

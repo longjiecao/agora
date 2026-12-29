@@ -25,12 +25,20 @@ pub struct DetectedHarness {
     pub display_name: String,
     pub bin_path: String,
     pub available: bool,
+    /// Target Agora adapter (`cli_hermes` | `cli_acp` | `cli_generic`).
+    #[serde(default)]
+    pub adapter_type: String,
+    /// Transport tag for UI badges (`acp` | `cli`).
+    #[serde(default)]
+    pub transport: String,
 }
 
 struct PresetDef {
     id: &'static str,
     bin: &'static str,
     display_name: &'static str,
+    adapter_type: &'static str,
+    transport: &'static str,
     known_paths: &'static [&'static str],
 }
 
@@ -39,42 +47,88 @@ const PRESETS: &[PresetDef] = &[
         id: "hermes",
         bin: "hermes",
         display_name: "Hermes CLI",
+        adapter_type: adapter::CLI_HERMES,
+        transport: "cli",
         known_paths: &[],
     },
     PresetDef {
-        id: "agy-cli",
+        id: "agy-acp",
         bin: "agy",
-        display_name: "Antigravity CLI",
+        display_name: "Antigravity (ACP)",
+        adapter_type: adapter::CLI_ACP,
+        transport: "acp",
+        known_paths: &[],
+    },
+    PresetDef {
+        id: "claude-acp",
+        bin: "claude-agent-acp",
+        display_name: "Claude Code (ACP)",
+        adapter_type: adapter::CLI_ACP,
+        transport: "acp",
+        known_paths: &[],
+    },
+    PresetDef {
+        id: "codex-acp",
+        bin: "codex-acp",
+        display_name: "Codex (ACP)",
+        adapter_type: adapter::CLI_ACP,
+        transport: "acp",
+        known_paths: &[],
+    },
+    PresetDef {
+        id: "gemini-acp",
+        bin: "gemini",
+        display_name: "Gemini CLI (ACP)",
+        adapter_type: adapter::CLI_ACP,
+        transport: "acp",
+        known_paths: &[],
+    },
+    PresetDef {
+        id: "opencode-acp",
+        bin: "opencode",
+        display_name: "OpenCode (ACP)",
+        adapter_type: adapter::CLI_ACP,
+        transport: "acp",
+        known_paths: &[],
+    },
+    PresetDef {
+        id: "kiro-acp",
+        bin: "kiro-cli",
+        display_name: "Kiro CLI (ACP)",
+        adapter_type: adapter::CLI_ACP,
+        transport: "acp",
+        known_paths: &[],
+    },
+    PresetDef {
+        id: "cursor-acp",
+        bin: "cursor-agent",
+        display_name: "Cursor Agent (ACP)",
+        adapter_type: adapter::CLI_ACP,
+        transport: "acp",
         known_paths: &[],
     },
     PresetDef {
         id: "claude",
         bin: "claude",
         display_name: "Claude Code",
+        adapter_type: adapter::CLI_GENERIC,
+        transport: "cli",
         known_paths: &[],
     },
     PresetDef {
         id: "codex",
         bin: "codex",
         display_name: "Codex CLI",
-        known_paths: &[],
-    },
-    PresetDef {
-        id: "gemini",
-        bin: "gemini",
-        display_name: "Gemini CLI",
-        known_paths: &[],
-    },
-    PresetDef {
-        id: "opencode",
-        bin: "opencode",
-        display_name: "OpenCode",
+        adapter_type: adapter::CLI_GENERIC,
+        transport: "cli",
         known_paths: &[],
     },
     PresetDef {
         id: "aider",
         bin: "aider",
         display_name: "Aider",
+        adapter_type: adapter::CLI_GENERIC,
+        transport: "cli",
         known_paths: &[],
     },
 ];
@@ -352,6 +406,8 @@ pub fn detect_installed_harnesses() -> Vec<DetectedHarness> {
                 display_name: p.display_name.to_string(),
                 bin_path,
                 available,
+                adapter_type: p.adapter_type.to_string(),
+                transport: p.transport.to_string(),
             }
         })
         .collect()
@@ -465,12 +521,19 @@ pub fn build_preset_args_for_req(
                 args.push("--effort".to_string());
                 args.push(r.to_string());
             }
-            let mode = match write_mode {
-                WriteMode::ReadOnly => "plan",
-                WriteMode::Direct | WriteMode::Worktree => "accept-edits",
-            };
-            args.push("--mode".to_string());
-            args.push(mode.to_string());
+            match write_mode {
+                WriteMode::ReadOnly => {
+                    args.push("--mode".to_string());
+                    args.push("plan".to_string());
+                }
+                WriteMode::Direct | WriteMode::Worktree => {
+                    // Non-interactive `-p` mode has no TTY to answer `request-review` prompts for
+                    // `run_command` / tools; `--dangerously-skip-permissions` prevents silent aborts.
+                    args.push("--mode".to_string());
+                    args.push("accept-edits".to_string());
+                    args.push("--dangerously-skip-permissions".to_string());
+                }
+            }
             args
         }
         "claude" => {
@@ -489,27 +552,34 @@ pub fn build_preset_args_for_req(
                 args.push("--model".to_string());
                 args.push(m.to_string());
             }
+            if let Some(r) = reasoning {
+                args.push("--effort".to_string());
+                args.push(r.to_string());
+            }
+            // In non-interactive `-p` mode, `acceptEdits` blocks Bash commands because there is
+            // no TTY for confirmation; `bypassPermissions` enables unattended execution in
+            // Direct/Worktree while `plan` enforces true read-only analysis.
             let perm = match write_mode {
                 WriteMode::ReadOnly => "plan",
-                WriteMode::Direct | WriteMode::Worktree => "acceptEdits",
+                WriteMode::Direct | WriteMode::Worktree => "bypassPermissions",
             };
             args.push("--permission-mode".to_string());
             args.push(perm.to_string());
             args
         }
         "codex" => {
-            let mut args = vec!["exec".to_string()];
-            if let Some(sid) = resume {
-                args.push("resume".to_string());
-                args.push(sid.to_string());
-            }
-            args.push("--json".to_string());
+            // Codex CLI requires `exec` flags (`--json`, `--sandbox`, `-c`, `-m`) BEFORE `resume <sid>`.
+            let mut args = vec!["exec".to_string(), "--json".to_string()];
             let sandbox = match write_mode {
                 WriteMode::ReadOnly => "read-only",
                 WriteMode::Direct | WriteMode::Worktree => "workspace-write",
             };
             args.push("--sandbox".to_string());
             args.push(sandbox.to_string());
+            // Prevent non-interactive stalls/rejections when user's `~/.codex/config.toml`
+            // has `approval_policy = "on-request"` or `"untrusted"`.
+            args.push("-c".to_string());
+            args.push("approval_policy=never".to_string());
             if let Some(m) = model {
                 args.push("-m".to_string());
                 args.push(m.to_string());
@@ -517,6 +587,10 @@ pub fn build_preset_args_for_req(
             if let Some(r) = reasoning {
                 args.push("-c".to_string());
                 args.push(format!("model_reasoning_effort={r}"));
+            }
+            if let Some(sid) = resume {
+                args.push("resume".to_string());
+                args.push(sid.to_string());
             }
             args.push(prompt.to_string());
             args
@@ -536,10 +610,14 @@ pub fn build_preset_args_for_req(
                 args.push("--model".to_string());
                 args.push(m.to_string());
             }
-            if write_mode == WriteMode::ReadOnly {
-                args.push("--approval-mode".to_string());
-                args.push("plan".to_string());
-            }
+            // Headless Gemini CLI defaults to interactive confirmation (blocking tools/writes when
+            // stdin is closed); pass `yolo` in Direct/Worktree and `plan` in ReadOnly.
+            let approval = match write_mode {
+                WriteMode::ReadOnly => "plan",
+                WriteMode::Direct | WriteMode::Worktree => "yolo",
+            };
+            args.push("--approval-mode".to_string());
+            args.push(approval.to_string());
             args
         }
         "opencode" => {
@@ -644,6 +722,11 @@ impl AgentRunner for GenericCliRunner {
                     p.push_str("【角色定位】\n");
                     p.push_str(req.agent.system_prompt.trim());
                     p.push_str("\n\n");
+                }
+                if req.agent.write_mode == WriteMode::ReadOnly {
+                    p.push_str(
+                        "【权限约束：只读审查模式】仅可读取与分析代码，禁止修改文件或执行写操作命令。\n\n",
+                    );
                 }
                 if req.anti_sycophancy {
                     p.push_str(
@@ -1017,6 +1100,22 @@ impl AgentRunner for GenericCliRunner {
                 }
 
                 if reply.is_empty() {
+                    let detail = stderr_tail.trim();
+                    let msg = if !detail.is_empty() {
+                        format!(
+                            "{preset} 结束但未输出回复（已执行 {tool_steps} 步）：{detail}"
+                        )
+                    } else if tool_steps > 0 {
+                        format!(
+                            "{preset} 在执行 {tool_steps} 步工具后提前结束且未输出正文（可能是权限校验或工具被拒绝；建议切换为 ACP 长连接）"
+                        )
+                    } else {
+                        format!(
+                            "{preset} 正常退出但未输出任何回复内容（建议检查登录态或切换为 ACP 长连接）"
+                        )
+                    };
+                    tracing::warn!("@{} {msg}", req.agent.handle);
+                    let _ = tx.send(AgentEvent::Error { message: msg });
                     let _ = tx.send(AgentEvent::StatusChanged {
                         status: AgentStatus::Idle,
                         label: "空闲".to_string(),
@@ -1069,11 +1168,25 @@ mod tests {
         let ids: Vec<&str> = found.iter().map(|h| h.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["hermes", "agy-cli", "claude", "codex", "gemini", "opencode", "aider"]
+            vec![
+                "hermes",
+                "agy-acp",
+                "claude-acp",
+                "codex-acp",
+                "gemini-acp",
+                "opencode-acp",
+                "kiro-acp",
+                "cursor-acp",
+                "claude",
+                "codex",
+                "aider"
+            ]
         );
         for (h, p) in found.iter().zip(PRESETS.iter()) {
             assert!(!h.display_name.is_empty());
             assert!(!h.bin_path.is_empty());
+            assert_eq!(h.adapter_type, p.adapter_type);
+            assert_eq!(h.transport, p.transport);
             // When unavailable, bin_path must fall back to the preset binary name.
             if !h.available {
                 assert_eq!(h.bin_path, p.bin);
@@ -1163,6 +1276,19 @@ mod tests {
             ]
         );
 
+        let claude_rw = build_preset_args_for_req(
+            "claude",
+            "fix",
+            None,
+            Some("high"),
+            WriteMode::Direct,
+            None,
+        );
+        assert!(claude_rw.contains(&"--effort".to_string()));
+        assert!(claude_rw.contains(&"high".to_string()));
+        assert!(claude_rw.contains(&"--permission-mode".to_string()));
+        assert!(claude_rw.contains(&"bypassPermissions".to_string()));
+
         let codex = build_preset_args_for_req(
             "codex",
             "fix bug",
@@ -1175,15 +1301,17 @@ mod tests {
             codex,
             vec![
                 "exec",
-                "resume",
-                "thr-9",
                 "--json",
                 "--sandbox",
                 "workspace-write",
+                "-c",
+                "approval_policy=never",
                 "-m",
                 "o3",
                 "-c",
                 "model_reasoning_effort=high",
+                "resume",
+                "thr-9",
                 "fix bug"
             ]
         );
@@ -1199,6 +1327,17 @@ mod tests {
         assert!(gemini_ro.contains(&"--resume".to_string()));
         assert!(gemini_ro.contains(&"--approval-mode".to_string()));
         assert!(gemini_ro.contains(&"plan".to_string()));
+
+        let gemini_rw = build_preset_args_for_req(
+            "gemini",
+            "fix",
+            None,
+            None,
+            WriteMode::Direct,
+            None,
+        );
+        assert!(gemini_rw.contains(&"--approval-mode".to_string()));
+        assert!(gemini_rw.contains(&"yolo".to_string()));
 
         assert!(preset_supports_resume("agy-cli"));
         assert!(preset_supports_resume("claude"));
@@ -1232,6 +1371,16 @@ mod tests {
                 "plan"
             ]
         );
+        let agy_rw = build_preset_args_for_req(
+            "agy-cli",
+            "fix",
+            None,
+            None,
+            WriteMode::Direct,
+            None,
+        );
+        assert!(agy_rw.contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(agy_rw.contains(&"accept-edits".to_string()));
     }
 
     #[test]
@@ -1268,6 +1417,24 @@ mod tests {
             parse_stream_json_events(gem_msg),
             vec![StreamLine::TextDelta("hi from gemini".into())]
         );
+
+        // OpenCode `opencode run --format json` nested `part` + camelCase `sessionID` envelopes
+        let oc_text = r#"{"type":"text","sessionID":"ses_oc_1","part":{"type":"text","text":"hello from opencode"}}"#;
+        let oc_evs = parse_stream_json_events(oc_text);
+        assert!(oc_evs.contains(&StreamLine::SessionId("ses_oc_1".into())));
+        assert!(oc_evs.contains(&StreamLine::TextDelta("hello from opencode".into())));
+
+        let oc_tool = r#"{"type":"tool_use","sessionID":"ses_oc_1","part":{"tool":"bash","state":{"title":"Run tests","input":{"command":"cargo test"}}}}"#;
+        let oc_tool_evs = parse_stream_json_events(oc_tool);
+        assert!(oc_tool_evs.iter().any(|e| matches!(e, StreamLine::ToolUse { tool, summary } if tool == "bash" && summary == "Run tests")));
+
+        let oc_finish = r#"{"type":"step_finish","sessionID":"ses_oc_1","part":{"cost":0.012,"tokens":{"input":500,"output":120}}}"#;
+        let oc_fin_evs = parse_stream_json_events(oc_finish);
+        assert!(oc_fin_evs.contains(&StreamLine::Usage {
+            input: 500,
+            output: 120,
+            cost_usd: Some(0.012)
+        }));
 
         // Real Antigravity CLI (`agy -p ... --output-format stream-json`) envelopes
         let agy_init = r#"{"event":"init","conversation_id":"conv-agy-1","init":{"cwd":"H:\\agora"}}"#;

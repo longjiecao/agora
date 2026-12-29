@@ -274,22 +274,35 @@ pub fn parse_stream_json_events(line: &str) -> Vec<StreamLine> {
             }
         }
         "tool_call" | "tool_use" | "tool_start" => {
+            // OpenCode nests tool call details under `part` (`sessionID`, `part.tool`, `part.state.input`).
+            if let Some(sid) = val
+                .get("sessionID")
+                .or_else(|| val.pointer("/part/sessionID"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                events.push(StreamLine::SessionId(sid.to_string()));
+            }
+            let part = val.get("part").filter(|v| v.is_object());
             let tool = val
                 .get("tool")
                 .or_else(|| val.get("tool_name"))
                 .or_else(|| val.get("name"))
+                .or_else(|| part.and_then(|p| p.get("tool").or_else(|| p.get("name"))))
                 .and_then(|v| v.as_str())
                 .unwrap_or("tool")
                 .to_string();
             let summary = val
                 .get("summary")
                 .or_else(|| val.get("preview"))
+                .or_else(|| part.and_then(|p| p.pointer("/state/title")))
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| {
                     val.get("arguments")
                         .or_else(|| val.get("parameters"))
                         .or_else(|| val.get("input"))
+                        .or_else(|| part.and_then(|p| p.pointer("/state/input")))
                         .map(|a| {
                             let s = a.to_string();
                             s.chars().take(120).collect()
@@ -325,14 +338,47 @@ pub fn parse_stream_json_events(line: &str) -> Vec<StreamLine> {
             }
         }
         "delta" | "text_delta" | "content_block_delta" | "text" => {
+            // OpenCode `opencode run --format json` emits `{"type":"text","sessionID":"ses_...","part":{"type":"text","text":"..."}}`.
+            if let Some(sid) = val
+                .get("sessionID")
+                .or_else(|| val.pointer("/part/sessionID"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                events.push(StreamLine::SessionId(sid.to_string()));
+            }
             let text = val
                 .get("text")
                 .or_else(|| val.get("delta").and_then(|d| d.get("text")))
+                .or_else(|| val.pointer("/part/text"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
             if !text.is_empty() {
                 events.push(StreamLine::TextDelta(text));
+            }
+        }
+        // OpenCode `step_finish` carries token usage & cost under `part.tokens` / `part.cost`.
+        "step_finish" => {
+            if let Some(sid) = val
+                .get("sessionID")
+                .or_else(|| val.pointer("/part/sessionID"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                events.push(StreamLine::SessionId(sid.to_string()));
+            }
+            if let Some(toks) = val.pointer("/part/tokens") {
+                let input = toks.get("input").and_then(|v| v.as_i64()).unwrap_or(0);
+                let output = toks.get("output").and_then(|v| v.as_i64()).unwrap_or(0);
+                let cost = val.pointer("/part/cost").and_then(|v| v.as_f64());
+                if input > 0 || output > 0 || cost.is_some() {
+                    events.push(StreamLine::Usage {
+                        input,
+                        output,
+                        cost_usd: cost,
+                    });
+                }
             }
         }
         "usage" => {
@@ -475,6 +521,11 @@ fn compose_hermes_full_prompt(req: &RunRequest, body: &str) -> String {
         full_prompt.push_str("【角色定位】\n");
         full_prompt.push_str(req.agent.system_prompt.trim());
         full_prompt.push_str("\n\n");
+    }
+    if req.agent.write_mode == crate::models::WriteMode::ReadOnly {
+        full_prompt.push_str(
+            "【权限约束：只读审查模式】当前为只读审查模式：仅允许读取与分析代码，严禁修改任何文件、写入磁盘或执行改变工作区状态的写命令。\n\n",
+        );
     }
     if req.anti_sycophancy {
         full_prompt.push_str(
@@ -939,6 +990,15 @@ impl AgentRunner for HermesCliRunner {
             }
 
             if reply.is_empty() {
+                let detail = stderr_tail.trim();
+                let msg = if !detail.is_empty() {
+                    format!("Hermes 正常退出但未输出正文：{detail}")
+                } else {
+                    "Hermes 正常退出但未输出任何回复内容（请检查模型配额、工具执行日志或重试）"
+                        .to_string()
+                };
+                tracing::warn!("@{} {msg}", req.agent.handle);
+                let _ = tx.send(AgentEvent::Error { message: msg });
                 let _ = tx.send(AgentEvent::StatusChanged {
                     status: AgentStatus::Idle,
                     label: "空闲".to_string(),

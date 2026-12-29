@@ -25,6 +25,7 @@ import {
   Star,
   Trash2,
   X,
+  Zap,
 } from "lucide-react";
 import { open, confirm } from "@tauri-apps/plugin-dialog";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -58,6 +59,30 @@ import type {
   WriteMode,
 } from "./types";
 
+/** Canonical CLI/ACP engine family so `agy-cli` and `agy-acp` never duplicate in "Available". */
+function engineFamily(id: string): string {
+  const norm = id.trim().toLowerCase();
+  if (norm === "agy-cli" || norm === "agy-acp") return "agy-cli-family";
+  if (norm === "claude" || norm === "claude-acp") return "claude-family";
+  if (norm === "codex" || norm === "codex-acp") return "codex-family";
+  if (norm === "gemini" || norm === "gemini-acp") return "gemini-family";
+  if (norm === "opencode" || norm === "opencode-acp") return "opencode-family";
+  return norm;
+}
+
+/** Map legacy `cli_generic` presets with native ACP support to their in-place ACP preset ID. */
+function nativeAcpPresetForGeneric(a: Agent): string | null {
+  if (a.adapter_type !== "cli_generic") return null;
+  const preset =
+    typeof a.adapter_config?.preset === "string"
+      ? a.adapter_config.preset.trim().toLowerCase()
+      : "";
+  if (preset === "agy-cli" || preset === "agy") return "agy-acp";
+  if (preset === "gemini") return "gemini-acp";
+  if (preset === "opencode") return "opencode-acp";
+  return null;
+}
+
 function agentKindBadge(a: Agent): { label: string; cls: string } {
   if (a.adapter_type === "mcp_client") {
     return {
@@ -69,6 +94,12 @@ function agentKindBadge(a: Agent): { label: string; cls: string } {
     return {
       label: "API",
       cls: "bg-[#06b6d4]/15 text-[#22d3ee] border-[#06b6d4]/35",
+    };
+  }
+  if (a.adapter_type === "cli_acp") {
+    return {
+      label: "ACP",
+      cls: "bg-[#0d9488]/15 text-[#0f766e] dark:text-[#2dd4bf] border-[#0d9488]/35",
     };
   }
   return {
@@ -517,10 +548,12 @@ export default function App() {
   const [newRoomName, setNewRoomName] = useState("");
   const [newRoomPath, setNewRoomPath] = useState("");
   const [agentHandle, setAgentHandle] = useState("");
-  const [agentPreset, setAgentPreset] = useState("claude");
+  const [agentPreset, setAgentPreset] = useState("agy-acp");
   const [agentNodeId, setAgentNodeId] = useState("");
   const [agentWriteMode, setAgentWriteMode] = useState<WriteMode>("direct");
   const [agentModel, setAgentModel] = useState("");
+  const [agentBinPath, setAgentBinPath] = useState("");
+  const [agentExtraArgs, setAgentExtraArgs] = useState("");
   function parseMentions(text: string): string[] {
     const out: string[] = [];
     for (let i = 0; i < text.length; i++) {
@@ -1431,16 +1464,29 @@ export default function App() {
       );
       return;
     }
+    const isAcpPreset = agentPreset.endsWith("-acp");
     const adapterType =
       agentPreset === "hermes"
         ? "cli_hermes"
-        : agentPreset === "http_openai"
-          ? "http_openai"
-          : agentPreset === "mcp_client"
-            ? "mcp_client"
-            : "cli_generic";
+        : isAcpPreset
+          ? "cli_acp"
+          : agentPreset === "http_openai"
+            ? "http_openai"
+            : agentPreset === "mcp_client"
+              ? "mcp_client"
+              : "cli_generic";
     const adapterConfig: Record<string, unknown> =
-      adapterType === "cli_generic" ? { preset: agentPreset } : {};
+      adapterType === "cli_generic" || adapterType === "cli_acp"
+        ? { preset: agentPreset }
+        : {};
+    if (agentPreset === "custom-acp") {
+      if (agentBinPath.trim()) adapterConfig.bin_path = agentBinPath.trim();
+      const parsedArgs = agentExtraArgs
+        .trim()
+        .split(/\s+/)
+        .filter((s) => s.length > 0);
+      if (parsedArgs.length > 0) adapterConfig.args = parsedArgs;
+    }
     if (agentNodeId) {
       adapterConfig.node_id = agentNodeId;
     }
@@ -1465,6 +1511,8 @@ export default function App() {
       setAgentHandle("");
       setAgentModel("");
       setAgentNodeId("");
+      setAgentBinPath("");
+      setAgentExtraArgs("");
       await loadSnapshot(room.id);
       logUiSuccess(`已添加协作成员 @${handle}`, { source: "Hub" });
     } catch {
@@ -1651,7 +1699,7 @@ export default function App() {
                   } else {
                     updateSettings({
                       collab_mode: "lead",
-                      lead_agent_id: leadAgent?.id ?? agents[0]?.id ?? null,
+                      lead_agent_id: agents[0]?.id ?? null,
                       roundtable_all: true,
                     });
                   }
@@ -1659,8 +1707,8 @@ export default function App() {
                 title={
                   room.collab_mode === "lead"
                     ? tr(
-                        "主导规划模式（由主管先出派活计划，在左侧成员卡片点星标可换主管）；点击切换为圆桌讨论",
-                        "Lead mode (Lead plans first; click star on sidebar member card to switch Lead). Click to switch to Roundtable.",
+                        "主导规划模式（由第 1 位成员先出派活计划，拖动成员到首位或点星标可换主管）；点击切换为圆桌讨论",
+                        "Lead mode (1st member plans first; drag to top or click star to switch Lead). Click to switch to Roundtable.",
                       )
                     : tr(
                         "圆桌讨论模式（默认全员在线并发独立作答，底栏可临时单点某人）；点击切换为主导规划",
@@ -1819,28 +1867,48 @@ export default function App() {
               <div
                 className="inline-flex items-center rounded-md border border-[var(--border)] bg-[var(--bg)] overflow-hidden"
                 title={tr(
-                  "自动协作轮数上限（0 表示每轮人工确认）",
-                  "Auto-handoff hop limit (0 = manual confirmation every turn)",
+                  "自动互辩/协作轮数（不限 = 自由互辩直至达成共识；0 = 每轮人工确认；点中间数值可一键切换不限）",
+                  "Auto-debate hop limit (Unlimited = debate until consensus; 0 = manual approval each turn; click value to toggle Unlimited)",
                 )}
               >
                 <span className="px-2 text-[var(--muted)]">{tr("自动轮数", "Auto Hops")}</span>
                 <button
                   onClick={() =>
                     updateSettings({
-                      max_auto_hops: Math.max(0, room.max_auto_hops - 1),
+                      max_auto_hops:
+                        room.max_auto_hops < 0 ? 6 : Math.max(0, room.max_auto_hops - 1),
                     })
                   }
                   className="px-1.5 py-1 hover:bg-[var(--card)] border-l border-[var(--border)] text-[var(--muted)] hover:text-[var(--fg)]"
                 >
                   −
                 </button>
-                <span className="px-2 font-semibold tabular-nums">
-                  {room.max_auto_hops}
-                </span>
                 <button
                   onClick={() =>
                     updateSettings({
-                      max_auto_hops: Math.min(50, room.max_auto_hops + 1),
+                      max_auto_hops: room.max_auto_hops < 0 ? 4 : -1,
+                    })
+                  }
+                  title={
+                    room.max_auto_hops < 0
+                      ? tr("当前不限轮数（直至达成共识），点击切回有限轮数", "Unlimited rounds; click to set finite cap")
+                      : tr("点击切换为不限轮数（推荐圆桌互辩）", "Click to switch to Unlimited debate")
+                  }
+                  className={`px-2 py-1 font-semibold tabular-nums hover:bg-[var(--card)] border-l border-[var(--border)] ${
+                    room.max_auto_hops < 0 ? "text-[var(--primary)]" : ""
+                  }`}
+                >
+                  {room.max_auto_hops < 0 ? tr("不限", "∞") : room.max_auto_hops}
+                </button>
+                <button
+                  onClick={() =>
+                    updateSettings({
+                      max_auto_hops:
+                        room.max_auto_hops < 0
+                          ? -1
+                          : room.max_auto_hops >= 20
+                            ? -1
+                            : room.max_auto_hops + 1,
                     })
                   }
                   className="px-1.5 py-1 hover:bg-[var(--card)] border-l border-[var(--border)] text-[var(--muted)] hover:text-[var(--fg)]"
@@ -2123,8 +2191,8 @@ export default function App() {
                           }}
                           title={
                             hasMention(input, a.handle)
-                              ? tr("点击取消 @ · 按住上下拖动可调整回复顺位", "Click to unmention · Drag up/down to reorder")
-                              : tr("点击 @ 提及 · 按住上下拖动可调整回复顺位（第 1 位为平等模式默认回复）", "Click to @mention · Drag up/down to reorder (1st is default responder)")
+                              ? tr("点击取消 @ · 按住上下拖动排序（第 1 位即主导成员）", "Click to unmention · Drag up/down to reorder (1st is Lead)")
+                              : tr("点击 @ 提及 · 按住上下拖动排序（第 1 位即主导模式的主导成员）", "Click to @mention · Drag up/down to reorder (1st is Lead in Lead mode)")
                           }
                           className={`group p-2 rounded-lg border cursor-grab active:cursor-grabbing flex items-center gap-2 select-none ${
                             draggingAgentId === a.id
@@ -2242,21 +2310,52 @@ export default function App() {
                               </button>
                             )}
                             <div className="hidden group-hover:flex items-center gap-0.5">
+                              {(() => {
+                                const acpPreset = nativeAcpPresetForGeneric(a);
+                                if (!acpPreset) return null;
+                                return (
+                                  <button
+                                    onPointerDown={(e) => e.stopPropagation()}
+                                    onClick={async (e) => {
+                                      e.stopPropagation();
+                                      await api.switchAgentToAcp(room.id, a.id, acpPreset);
+                                      await loadSnapshot(room.id);
+                                      logUiSuccess(
+                                        tr(
+                                          `@${a.handle} 已原地升级为 ACP 长连接（零冷启动）`,
+                                          `@${a.handle} upgraded in-place to ACP persistent connection`,
+                                        ),
+                                        { source: "Hub" },
+                                      );
+                                    }}
+                                    title={tr(
+                                      `原地升级 @${a.handle} 为 ACP 长连接（零冷启动 · 秒级打断）`,
+                                      `Upgrade @${a.handle} in-place to ACP persistent connection`,
+                                    )}
+                                    className="p-0.5 rounded hover:bg-[var(--bg)] text-[#0f766e] dark:text-[#2dd4bf]"
+                                  >
+                                    <Zap className="w-3 h-3" />
+                                  </button>
+                                );
+                              })()}
                               {room.collab_mode === "lead" &&
                                 room.lead_agent_id !== a.id &&
                                 !(leadAgent?.id === a.id && !room.lead_agent_id) && (
                                   <button
                                     onPointerDown={(e) => e.stopPropagation()}
-                                    onClick={(e) => {
+                                    onClick={async (e) => {
                                       e.stopPropagation();
-                                      void updateSettings({
-                                        collab_mode: "lead",
-                                        lead_agent_id: a.id,
-                                      });
+                                      // Promoting to Lead moves the member to rank #1 so drag order and Lead stay 100% synced.
+                                      const reordered = [
+                                        a.id,
+                                        ...agents.filter((x) => x.id !== a.id).map((x) => x.id),
+                                      ];
+                                      await api.reorderAgents(room.id, reordered);
+                                      await loadSnapshot(room.id);
                                     }}
                                     title={tr(
-                                      `将 @${a.handle} 设为主导成员`,
-                                      `Set @${a.handle} as Lead`,
+                                      `将 @${a.handle} 置顶并设为主导成员`,
+                                      `Move @${a.handle} to top as Lead`,
                                     )}
                                     className="p-0.5 rounded hover:bg-[var(--bg)] text-[var(--muted)] hover:text-[var(--primary)]"
                                   >
@@ -2363,18 +2462,29 @@ export default function App() {
                 {(() => {
                   const joinedHandles = new Set(agents.map((a) => a.handle.toLowerCase()));
                   const joinedEngines = new Set<string>();
+                  const joinedFamilies = new Set<string>();
                   for (const a of agents) {
-                    if (a.adapter_type === "cli_hermes") joinedEngines.add("hermes");
+                    if (a.adapter_type === "cli_hermes") {
+                      joinedEngines.add("hermes");
+                      joinedFamilies.add("hermes");
+                    }
                     const preset = a.adapter_config?.preset;
-                    if (typeof preset === "string") joinedEngines.add(preset.toLowerCase());
+                    if (typeof preset === "string") {
+                      joinedEngines.add(preset.toLowerCase());
+                      joinedFamilies.add(engineFamily(preset));
+                    }
                     const harness = a.capabilities?.harness;
-                    if (typeof harness === "string") joinedEngines.add(harness.toLowerCase());
+                    if (typeof harness === "string") {
+                      joinedEngines.add(harness.toLowerCase());
+                      joinedFamilies.add(engineFamily(harness));
+                    }
                   }
                   const availClis = harnesses.filter(
                     (h) =>
                       h.available &&
                       !joinedHandles.has(h.id.toLowerCase()) &&
-                      !joinedEngines.has(h.id.toLowerCase()),
+                      !joinedEngines.has(h.id.toLowerCase()) &&
+                      !joinedFamilies.has(engineFamily(h.id)),
                   );
                   const availIdes = guiIdes.filter(
                     (i) => i.detected && !joinedHandles.has(i.id.toLowerCase()),
@@ -2417,28 +2527,40 @@ export default function App() {
                           >
                             <div className="flex items-center gap-1.5 min-w-0">
                               <span className="truncate font-medium">{cli.display_name}</span>
-                              <span className="px-1 rounded border text-[9px] font-medium bg-[#22c55e]/15 text-[#22c55e] border-[#22c55e]/35 shrink-0">
-                                CLI
-                              </span>
+                              {cli.transport === "acp" || cli.adapter_type === "cli_acp" ? (
+                                <span className="px-1 rounded border text-[9px] font-medium bg-[#0d9488]/15 text-[#0f766e] dark:text-[#2dd4bf] border-[#0d9488]/35 shrink-0">
+                                  ACP
+                                </span>
+                              ) : (
+                                <span className="px-1 rounded border text-[9px] font-medium bg-[#22c55e]/15 text-[#22c55e] border-[#22c55e]/35 shrink-0">
+                                  CLI
+                                </span>
+                              )}
                             </div>
                             <button
                               onClick={async () => {
+                                const resolvedAdapter =
+                                  cli.adapter_type ||
+                                  (cli.id === "hermes" ? "cli_hermes" : "cli_generic");
                                 await api.addAgent({
                                   id: crypto.randomUUID(),
                                   room_id: room.id,
                                   handle: cli.id,
                                   display_name: cli.display_name,
-                                  adapter_type: cli.id === "hermes" ? "cli_hermes" : "cli_generic",
+                                  adapter_type: resolvedAdapter,
                                   model: null,
                                   reasoning: null,
                                   write_mode: "direct",
                                   system_prompt: "",
                                   external_session_id: null,
                                   adapter_config:
-                                    cli.id === "hermes"
+                                    resolvedAdapter === "cli_hermes"
                                       ? { bin_path: cli.bin_path, session_source: "tool" }
                                       : { preset: cli.id, bin_path: cli.bin_path },
-                                  capabilities: { kind: "cli", harness: cli.id },
+                                  capabilities: {
+                                    kind: resolvedAdapter === "cli_acp" ? "acp" : "cli",
+                                    harness: cli.id,
+                                  },
                                   status: "idle",
                                 });
                                 await loadSnapshot(room.id);
@@ -3602,10 +3724,7 @@ export default function App() {
           {/* Composer */}
           <div className="relative shrink-0 p-3 border-t border-[var(--border)] bg-[var(--card)]">
             {mentionPickerOpen && room && (() => {
-              const isRoundtableAll =
-                room.collab_mode === "peer" && room.roundtable_all !== false;
               const explicitMentions = parseMentions(input);
-              const showAllOption = !isRoundtableAll || hasMention(input, "all");
               return (
                 <div
                   data-popover
@@ -3614,22 +3733,6 @@ export default function App() {
                   <div className="px-2.5 py-1 text-[10px] text-[var(--muted)]">
                     {tr("本条消息临时指定（不改房间模式）", "Override for this message only")}
                   </div>
-                  {showAllOption && (
-                    <button
-                      onClick={() => {
-                        toggleMention("all");
-                        setMentionPickerOpen(false);
-                      }}
-                      className={`w-full px-2.5 py-1.5 rounded-md text-left flex items-center justify-between hover:bg-[var(--bg)] ${
-                        hasMention(input, "all") ? "text-[var(--primary)] font-medium" : "text-[var(--fg)]"
-                      }`}
-                    >
-                      <span>{tr("@all（全体成员）", "@all (All members)")}</span>
-                      {hasMention(input, "all") && (
-                        <span className="text-[10px]">{tr("已选", "Selected")}</span>
-                      )}
-                    </button>
-                  )}
                   {agents.map((a) => {
                     const selected = hasMention(input, a.handle);
                     return (
@@ -4186,12 +4289,24 @@ export default function App() {
                   className="w-full px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)]"
                 >
                   <option value="hermes">Hermes CLI</option>
-                  <option value="agy-cli">Antigravity CLI (agy)</option>
-                  <option value="claude">Claude Code</option>
-                  <option value="codex">Codex CLI</option>
-                  <option value="gemini">Gemini CLI</option>
-                  <option value="opencode">OpenCode</option>
-                  <option value="aider">Aider</option>
+                  <optgroup label={tr("ACP 长连接（零冷启动 · 推荐）", "ACP Persistent (Zero Cold-Start)")}>
+                    <option value="agy-acp">Antigravity (ACP · agy acp)</option>
+                    <option value="claude-acp">Claude Code (ACP · claude-agent-acp)</option>
+                    <option value="codex-acp">Codex (ACP · codex-acp)</option>
+                    <option value="gemini-acp">Gemini CLI (ACP · --experimental-acp)</option>
+                    <option value="opencode-acp">OpenCode (ACP · opencode acp)</option>
+                    <option value="kiro-acp">Kiro CLI (ACP · kiro-cli acp)</option>
+                    <option value="cursor-acp">Cursor Agent (ACP · cursor-agent acp)</option>
+                    <option value="custom-acp">{tr("自定义 ACP 服务...", "Custom ACP Server...")}</option>
+                  </optgroup>
+                  <optgroup label={tr("标准 CLI 短进程", "Classic CLI Subprocess")}>
+                    <option value="agy-cli">Antigravity CLI (agy -p)</option>
+                    <option value="claude">Claude Code</option>
+                    <option value="codex">Codex CLI</option>
+                    <option value="gemini">Gemini CLI</option>
+                    <option value="opencode">OpenCode</option>
+                    <option value="aider">Aider</option>
+                  </optgroup>
                   <option value="http_openai">OpenAI / DeepSeek / Ollama API</option>
                   <option value="mcp_client">外部 IDE (Cursor/WorkBuddy/QCode)</option>
                 </select>
@@ -4235,6 +4350,32 @@ export default function App() {
                 />
               </div>
             </div>
+            {agentPreset === "custom-acp" && (
+              <div className="grid grid-cols-2 gap-2 p-2.5 rounded-lg border border-[var(--border)] bg-[var(--bg)]/80">
+                <div className="space-y-1">
+                  <label className="text-[11px] text-[var(--muted)]">
+                    {tr("ACP 可执行文件路径", "ACP Binary Path")}
+                  </label>
+                  <input
+                    value={agentBinPath}
+                    onChange={(e) => setAgentBinPath(e.target.value)}
+                    placeholder={tr("例如 /usr/local/bin/my-acp", "e.g. /usr/local/bin/my-acp")}
+                    className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] text-xs focus:outline-none focus:border-[var(--primary)]"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] text-[var(--muted)]">
+                    {tr("启动参数（空格分隔）", "Args (space-separated)")}
+                  </label>
+                  <input
+                    value={agentExtraArgs}
+                    onChange={(e) => setAgentExtraArgs(e.target.value)}
+                    placeholder={tr("例如 acp --stdio", "e.g. acp --stdio")}
+                    className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] text-xs focus:outline-none focus:border-[var(--primary)]"
+                  />
+                </div>
+              </div>
+            )}
             {agentPreset === "mcp_client" && (
               <div className="p-2.5 rounded-lg border border-[var(--border)] bg-[var(--bg)]/80 flex items-center justify-between gap-2">
                 <span className="text-[11px] text-[var(--muted)] leading-relaxed">

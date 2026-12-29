@@ -8,6 +8,7 @@ use crate::mesh::{MeshFrame, MeshRegistry};
 use crate::models::*;
 use crate::proc::hidden_tokio_command;
 use crate::runner::{AgentEvent, AgentRunner, RunRequest};
+use crate::runners::acp::AcpRunner;
 use crate::runners::generic_cli::GenericCliRunner;
 use crate::runners::hermes::HermesCliRunner;
 use crate::runners::http_openai::HttpOpenAiRunner;
@@ -89,10 +90,21 @@ pub enum HubEvent {
     LogEntry { entry: crate::log_bus::LogEntry },
 }
 
+/// Tracks Wave 1 independent replies in a multi-agent Roundtable chain so Wave 2
+/// automatic cross-examination fires once every online participant has stated their opening stance.
+struct RoundtableWave {
+    room_id: String,
+    /// Ordered handles of Wave 1 participants (rank #1 opens Wave 2 cross-examination).
+    participants: Vec<String>,
+    /// Completed Wave 1 replies: `(handle, msg_id)`.
+    completed: Vec<(String, String)>,
+}
+
 pub struct AgoraHub {
     pub db: Arc<Db>,
     pub hermes: Arc<HermesCliRunner>,
     pub generic_cli: Arc<GenericCliRunner>,
+    pub acp: Arc<AcpRunner>,
     pub http_openai: Arc<HttpOpenAiRunner>,
     pub mesh: Arc<MeshRegistry>,
     pub events: broadcast::Sender<HubEvent>,
@@ -117,6 +129,8 @@ pub struct AgoraHub {
     agent_chains: Mutex<HashMap<String, String>>,
     /// Per-agent FIFO follow-up queue keyed by `"{room_id}:{agent_handle}"` (Option 2: queue instead of killing busy runs).
     pending_followups: Mutex<HashMap<String, VecDeque<QueuedTurn>>>,
+    /// Active Wave 1 roundtable barriers keyed by `chain_id` (R-21B automatic cross-examination).
+    roundtable_waves: Mutex<HashMap<String, RoundtableWave>>,
     /// Daily soft cost cap in USD (configurable via `AGORA_DAILY_COST_LIMIT`).
     pub daily_cost_limit: f64,
 }
@@ -210,6 +224,7 @@ impl AgoraHub {
             db,
             hermes: Arc::new(HermesCliRunner::default()),
             generic_cli: Arc::new(GenericCliRunner),
+            acp: Arc::new(AcpRunner::new()),
             http_openai: Arc::new(HttpOpenAiRunner::default()),
             mesh,
             events,
@@ -222,6 +237,7 @@ impl AgoraHub {
             active_chains: Mutex::new(HashMap::new()),
             agent_chains: Mutex::new(HashMap::new()),
             pending_followups: Mutex::new(HashMap::new()),
+            roundtable_waves: Mutex::new(HashMap::new()),
             daily_cost_limit: limit,
         });
         hub.restore_persisted_queues();
@@ -326,7 +342,8 @@ impl AgoraHub {
             base_branch,
             collab_mode: CollabMode::Peer,
             lead_agent_id: None,
-            max_auto_hops: 3,
+            // -1 = unlimited roundtable debate rounds until agents converge naturally.
+            max_auto_hops: -1,
             anti_sycophancy: false,
             roundtable_all: true,
             rolling_summary: String::new(),
@@ -350,10 +367,17 @@ impl AgoraHub {
             if first_lead_id.is_none() {
                 first_lead_id = Some(aid.clone());
             }
-            let (adapter_type, adapter_config) = if h.id == "hermes" {
+            let (adapter_type, adapter_config) = if h.adapter_type == adapter::CLI_HERMES
+                || h.id == "hermes"
+            {
                 (
                     adapter::CLI_HERMES.to_string(),
                     json!({ "bin_path": h.bin_path, "session_source": "tool" }),
+                )
+            } else if h.adapter_type == adapter::CLI_ACP {
+                (
+                    adapter::CLI_ACP.to_string(),
+                    json!({ "preset": h.id, "bin_path": h.bin_path }),
                 )
             } else {
                 (
@@ -384,7 +408,7 @@ impl AgoraHub {
                 &room.id,
                 CollabMode::Peer,
                 Some(&lid),
-                3,
+                room.max_auto_hops,
                 false,
                 &room.worktree_env_files,
             );
@@ -848,7 +872,9 @@ impl AgoraHub {
                 .and_then(|v| v.as_str())
                 .map(crate::runners::generic_cli::preset_supports_resume)
                 .unwrap_or(false);
-        let is_stateful_warm = (agent.adapter_type == adapter::CLI_HERMES || generic_resumable)
+        let is_stateful_warm = (agent.adapter_type == adapter::CLI_HERMES
+            || agent.adapter_type == adapter::CLI_ACP
+            || generic_resumable)
             && agent.external_session_id.is_some()
             && agent.last_seen_seq > 0;
 
@@ -1940,13 +1966,42 @@ impl AgoraHub {
         } else {
             text.to_string()
         };
+        // Clear any stale Wave 1 barrier in this room when a fresh human message arrives.
+        self.clear_roundtable_waves_for_room(room_id);
+
         let is_roundtable_multi = fresh_room.collab_mode == CollabMode::Peer
             && fresh_room.roundtable_all
             && idle_targets.len() > 1;
         let dispatch_prompt = if is_roundtable_multi {
+            let peer_list = idle_targets
+                .iter()
+                .map(|a| format!("@{}", a.handle))
+                .collect::<Vec<_>>()
+                .join("、");
+            if fresh_room.max_auto_hops != 0 {
+                let participants: Vec<String> =
+                    idle_targets.iter().map(|a| a.handle.clone()).collect();
+                self.roundtable_waves.lock().unwrap().insert(
+                    chain_id.clone(),
+                    RoundtableWave {
+                        room_id: room_id.to_string(),
+                        participants,
+                        completed: Vec::new(),
+                    },
+                );
+                format!(
+                    "{base_prompt}\n\n[圆桌第 1 轮 · 独立立场] 当前共有 {} 位成员（{peer_list}）并发独立作答。请直接亮明核心判断、依据与关键风险（精炼不水字数）；全员答完后将自动进入第 2 轮交叉互评，本轮先不要互相 @。",
+                    idle_targets.len()
+                )
+            } else {
+                format!(
+                    "{base_prompt}\n\n[圆桌讨论提示：当前有 {} 位在线成员（{peer_list}）并发独立作答，请直接给出你的独立判断与关键风险，避免迎合或复读。]",
+                    idle_targets.len()
+                )
+            }
+        } else if fresh_room.collab_mode == CollabMode::Peer && fresh_room.max_auto_hops != 0 {
             format!(
-                "{base_prompt}\n\n[圆桌讨论提示：当前有 {} 位在线成员并发独立作答，请直接给出你的独立判断与关键风险，避免迎合或复读；非必要请勿反向 @ 其他成员。]",
-                idle_targets.len()
+                "{base_prompt}\n\n[圆桌互辩提示：若你的分析对其他成员的观点提出了实质质疑、指正硬伤或关键补充并需要对方回辩/核实，请在文末直接 `@对方成员名` 邀请对方回应；若无分歧或已达成一致则不加 @。]"
             )
         } else {
             base_prompt
@@ -2669,6 +2724,9 @@ impl AgoraHub {
             } else if agent.adapter_type == adapter::HTTP_OPENAI {
                 let runner = Arc::clone(&hub.http_openai);
                 tokio::spawn(async move { runner.run(req, ev_tx, cancel_rx).await })
+            } else if agent.adapter_type == adapter::CLI_ACP {
+                let runner = Arc::clone(&hub.acp);
+                tokio::spawn(async move { runner.run(req, ev_tx, cancel_rx).await })
             } else if agent.adapter_type == adapter::CLI_GENERIC {
                 let runner = Arc::clone(&hub.generic_cli);
                 tokio::spawn(async move { runner.run(req, ev_tx, cancel_rx).await })
@@ -2877,15 +2935,24 @@ impl AgoraHub {
                             room_id: room_clone.id.clone(),
                         });
 
-                        // Auto-handoff to mentioned peer agents within configurable max_auto_hops
-                        hub.maybe_auto_handoff(
+                        // R-21B: If this reply belongs to a Wave 1 roundtable barrier, wait until all
+                        // participants finish, then automatically open Wave 2 cross-examination.
+                        // Otherwise route explicit `@mention` debate handoffs via `maybe_auto_handoff`.
+                        if !hub.on_roundtable_wave_reply(
                             &room_clone.id,
                             &valid_chain_id,
                             &agent.handle,
-                            &summary,
-                            &mentions,
-                            Some(&reply_id),
-                        );
+                            &reply_id,
+                        ) {
+                            hub.maybe_auto_handoff(
+                                &room_clone.id,
+                                &valid_chain_id,
+                                &agent.handle,
+                                &summary,
+                                &mentions,
+                                Some(&reply_id),
+                            );
+                        }
 
                         // For remote mesh runs, complete immediately so the cancel watcher and sink release cleanly.
                         if let Some(tid) = remote_task_id.take() {
@@ -2897,6 +2964,7 @@ impl AgoraHub {
                         }
                     }
                     AgentEvent::Error { message } => {
+                        hub.roundtable_waves.lock().unwrap().remove(&chain_id);
                         let is_user_abort = message.contains("中止");
                         if is_user_abort {
                             warn!("@{} 任务已中止：{}", agent.handle, message);
@@ -3016,7 +3084,117 @@ impl AgoraHub {
         });
     }
 
-    /// Auto-route AI-to-AI `@mention` handoffs while respecting configurable `max_auto_hops`.
+    fn clear_roundtable_waves_for_room(&self, room_id: &str) {
+        self.roundtable_waves
+            .lock()
+            .unwrap()
+            .retain(|_, w| w.room_id != room_id);
+    }
+
+    /// Record a Wave 1 roundtable reply. Returns `true` if the chain belonged to an active
+    /// Wave 1 barrier (suppressing premature Wave 1 handoffs and automatically firing Wave 2
+    /// cross-examination as soon as the last participant finishes).
+    fn on_roundtable_wave_reply(
+        self: &Arc<Self>,
+        room_id: &str,
+        chain_id: &str,
+        sender: &str,
+        reply_msg_id: &str,
+    ) -> bool {
+        let finished_wave: Option<RoundtableWave> = {
+            let mut map = self.roundtable_waves.lock().unwrap();
+            let Some(wave) = map.get_mut(chain_id) else {
+                return false;
+            };
+            if !wave
+                .completed
+                .iter()
+                .any(|(h, _)| h.eq_ignore_ascii_case(sender))
+            {
+                wave.completed
+                    .push((sender.to_string(), reply_msg_id.to_string()));
+            }
+            if wave.completed.len() >= wave.participants.len() {
+                map.remove(chain_id)
+            } else {
+                return true;
+            }
+        };
+
+        let Some(wave) = finished_wave else {
+            return true;
+        };
+        let Ok(Some(room)) = self.db.get_room(room_id) else {
+            return true;
+        };
+        if room.collab_mode != CollabMode::Peer || room.max_auto_hops == 0 {
+            self.reconcile_room_status(room_id);
+            return true;
+        }
+        let hops = self.db.increment_chain_hops(chain_id).unwrap_or(1);
+        if room.max_auto_hops > 0 && hops > room.max_auto_hops {
+            self.reconcile_room_status(room_id);
+            return true;
+        }
+
+        let Ok(agents) = self.db.list_agents(room_id) else {
+            return true;
+        };
+        // First participant in room order opens Wave 2 cross-examination after reading all peers'
+        // Wave 1 answers (which are guaranteed unread via monotonic `delivered_seq` cursor!).
+        let opener = wave
+            .participants
+            .iter()
+            .find_map(|h| agents.iter().find(|a| a.handle == *h))
+            .cloned();
+        let Some(opener) = opener else {
+            self.reconcile_room_status(room_id);
+            return true;
+        };
+
+        let peer_handles: Vec<String> = wave
+            .participants
+            .iter()
+            .filter(|h| !h.eq_ignore_ascii_case(&opener.handle))
+            .map(|h| format!("@{h}"))
+            .collect();
+        let trigger_peer_msg_id = wave
+            .completed
+            .iter()
+            .rev()
+            .find(|(h, _)| !h.eq_ignore_ascii_case(&opener.handle))
+            .map(|(_, mid)| mid.clone());
+
+        let cross_prompt = format!(
+            "[圆桌第 2 轮 · 自动交叉互评] 第 1 轮全员独立作答已结束，你刚刚已收到 {} 的完整回复。请只针对**分歧点、方案硬伤、遗漏风险或关键补充**做精炼点评（不重复双方已一致的内容）：\n\
+             - 若存在实质分歧、硬伤指正或需要某成员回应/举证，请在回复末尾直接 `@对方成员名` 触发对方自动回辩；\n\
+             - 若各方观点已基本一致或补充完毕，给出简短收敛结论即可，不要再 `@` 任何人。",
+            peer_handles.join("、")
+        );
+
+        let cap_label = if room.max_auto_hops < 0 {
+            "不限上限".to_string()
+        } else {
+            format!("{hops}/{} 轮", room.max_auto_hops)
+        };
+        info!(
+            "圆桌第 1 轮全员答毕，自动开启第 2 轮交叉互评 -> @{}（{cap_label}）",
+            opener.handle
+        );
+        self.dispatch_to_agent_with_context(
+            &room,
+            opener,
+            chain_id,
+            &cross_prompt,
+            None,
+            trigger_peer_msg_id.as_deref(),
+            None,
+        );
+        true
+    }
+
+    /// Auto-route AI-to-AI `@mention` handoffs while respecting configurable `max_auto_hops`
+    /// (`-1` = unlimited until consensus, `0` = manual approval every hop, `N > 0` = cap at N).
     fn maybe_auto_handoff(
         self: &Arc<Self>,
         room_id: &str,
@@ -3042,7 +3220,7 @@ impl AgoraHub {
         }
 
         let hops = self.db.increment_chain_hops(chain_id).unwrap_or(1);
-        if room.max_auto_hops == 0 || hops > room.max_auto_hops {
+        if room.max_auto_hops == 0 || (room.max_auto_hops > 0 && hops > room.max_auto_hops) {
             let names = next_targets
                 .iter()
                 .map(|a| format!("@{}", a.handle))
@@ -3087,9 +3265,28 @@ impl AgoraHub {
             return;
         }
 
+        let is_roundtable = room.collab_mode == CollabMode::Peer;
+        let cap_label = if room.max_auto_hops < 0 {
+            format!("第 {hops} 轮 · 不限上限")
+        } else {
+            format!("第 {hops}/{} 轮", room.max_auto_hops)
+        };
         for target in next_targets {
-            info!("自动协作转交：@{sender} -> @{}（第 {hops}/{} 轮）", target.handle, room.max_auto_hops);
-            let forwarded = format!("来自 @{sender} 的协作消息：\n{content}");
+            info!(
+                "自动{}：@{sender} -> @{}（{cap_label}）",
+                if is_roundtable { "圆桌互辩" } else { "协作转交" },
+                target.handle
+            );
+            let forwarded = if is_roundtable {
+                format!(
+                    "来自 @{sender} 的圆桌质疑/回应（第 {hops} 轮交锋）：\n{content}\n\n\
+                     [圆桌互辩原则] 请直接针对上述分歧点、硬伤或补充点给出精炼回应（有依据就举证，对方说得对就干脆认账修正，不客套不复读）：\n\
+                     - 若仍有未消解的实质分歧需要 @{sender} 继续回辩，请在文末写 `@{sender}`；\n\
+                     - 若已达成一致、修正完毕或只需交由用户拍板，请给出收敛结论且不要再 `@` 其他成员。"
+                )
+            } else {
+                format!("来自 @{sender} 的协作消息：\n{content}")
+            };
             self.dispatch_to_agent_with_context(
                 &room,
                 target,
@@ -3544,6 +3741,7 @@ impl AgoraHub {
             }
         }
         let dropped_q = self.clear_agent_queue(room_id, &handle_lower);
+        self.clear_roundtable_waves_for_room(room_id);
         {
             let mut inbox = self.mcp_inbox.lock().unwrap();
             if let Some(q) = inbox.get_mut(&handle_lower) {
@@ -3603,6 +3801,7 @@ impl AgoraHub {
             }
         }
         let dropped_q = self.clear_room_queues(room_id);
+        self.clear_roundtable_waves_for_room(room_id);
         // Purge queued MCP inbox payloads targeting this room so stale prompts don't fire later.
         {
             let mut inbox = self.mcp_inbox.lock().unwrap();
@@ -3668,6 +3867,7 @@ impl AgoraHub {
         if count > 0 {
             info!("应用退出：已安全终止 {count} 个运行中任务（待发送队列已持久化保留）");
         }
+        self.acp.shutdown_all();
         count
     }
 
@@ -3676,6 +3876,7 @@ impl AgoraHub {
     /// to prevent stale FK 787 errors or old transcript leakage.
     pub fn clear_room_messages(&self, room_id: &str) -> Result<()> {
         let _ = self.stop_room(room_id);
+        self.acp.evict_room(room_id);
         let prefix = format!("{room_id}:");
         self.active_chains.lock().unwrap().remove(room_id);
         self.agent_chains
@@ -3703,6 +3904,7 @@ impl AgoraHub {
         if let Some(ref ag) = agent {
             let _ = self.stop_agent(room_id, &ag.handle);
         }
+        self.acp.evict_agent(room_id, agent_id);
         if let Ok(Some(room)) = self.db.get_room(room_id) {
             if let Ok(wts) = self.db.list_worktrees(room_id) {
                 for wt in wts.into_iter().filter(|w| w.agent_id == agent_id) {
@@ -3730,6 +3932,7 @@ impl AgoraHub {
     /// clear queues/history file, and remove from DB.
     pub fn delete_room(&self, room_id: &str) -> Result<()> {
         let _ = self.stop_room(room_id);
+        self.acp.evict_room(room_id);
         if let Ok(Some(room)) = self.db.get_room(room_id) {
             if !room.repo_path.trim().is_empty() {
                 if let Ok(wts) = self.db.list_worktrees(room_id) {
@@ -4351,6 +4554,7 @@ impl AgoraHub {
                     }
                     let _ = match req.agent.adapter_type.as_str() {
                         adapter::CLI_HERMES => hub.hermes.run(req, ev_tx, cancel_rx).await,
+                        adapter::CLI_ACP => hub.acp.run(req, ev_tx, cancel_rx).await,
                         adapter::HTTP_OPENAI => hub.http_openai.run(req, ev_tx, cancel_rx).await,
                         _ => hub.generic_cli.run(req, ev_tx, cancel_rx).await,
                     };
@@ -4974,26 +5178,28 @@ impl AgoraHub {
                     room_id: room_id.to_string(),
                     message: msg.clone(),
                 });
-                let handoff_mentions: Vec<String> = mentions
-                    .iter()
-                    .filter(|m| m.as_str() != sender.as_str())
-                    .cloned()
-                    .collect();
-                if handoff_mentions.is_empty() {
-                    self.reconcile_room_status(room_id);
-                } else {
-                    let handoff_cid = match valid_chain_id {
-                        Some(cid) => cid,
-                        None => self.ensure_valid_chain_id(room_id, &msg.id, None),
-                    };
-                    self.maybe_auto_handoff(
-                        room_id,
-                        &handoff_cid,
-                        &sender,
-                        content,
-                        &handoff_mentions,
-                        Some(&msg.id),
-                    );
+                let handoff_cid = match valid_chain_id {
+                    Some(cid) => cid,
+                    None => self.ensure_valid_chain_id(room_id, &msg.id, None),
+                };
+                if !self.on_roundtable_wave_reply(room_id, &handoff_cid, &sender, &msg.id) {
+                    let handoff_mentions: Vec<String> = mentions
+                        .iter()
+                        .filter(|m| m.as_str() != sender.as_str())
+                        .cloned()
+                        .collect();
+                    if handoff_mentions.is_empty() {
+                        self.reconcile_room_status(room_id);
+                    } else {
+                        self.maybe_auto_handoff(
+                            room_id,
+                            &handoff_cid,
+                            &sender,
+                            content,
+                            &handoff_mentions,
+                            Some(&msg.id),
+                        );
+                    }
                 }
                 Ok(json!({ "ok": true, "message_id": msg.id, "mentions": mentions }))
             }
@@ -6807,8 +7013,8 @@ mod tests {
         let p_agy = rx_agy.try_recv().expect("agy must receive roundtable broadcast");
         let p_cur = rx_cur.try_recv().expect("cursor must receive roundtable broadcast");
         assert!(
-            p_agy["prompt"].as_str().unwrap_or("").contains("圆桌讨论提示"),
-            "multi-agent roundtable prompt should include independent-judgment hint"
+            p_agy["prompt"].as_str().unwrap_or("").contains("圆桌第 1 轮"),
+            "multi-agent roundtable prompt should include Wave 1 independent-stance hint"
         );
         assert!(p_cur["prompt"].as_str().unwrap_or("").contains("我们来讨论架构方案"));
         // Offline `workbuddy` must NOT be queued or spammed
@@ -6899,5 +7105,122 @@ mod tests {
         // Permanent delete removes row cleanly
         assert!(hub.delete_message(&room.id, &m.id).unwrap());
         assert!(db.get_message_by_id(&m.id).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn roundtable_wave2_cross_review_and_unlimited_debate_handoff_work() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let hub = AgoraHub::new(Arc::clone(&db));
+        let room = hub.create_room_with_defaults("debate-test", "").unwrap();
+        for existing in db.list_agents(&room.id).unwrap() {
+            db.delete_agent(&existing.id).unwrap();
+        }
+        assert_eq!(room.max_auto_hops, -1, "new rooms must default to unlimited (-1) roundtable hops");
+
+        for h in ["agy", "cursor"] {
+            db.upsert_agent(&Agent {
+                id: new_id(),
+                room_id: room.id.clone(),
+                handle: h.into(),
+                display_name: h.into(),
+                adapter_type: adapter::MCP_CLIENT.into(),
+                model: None,
+                reasoning: None,
+                write_mode: WriteMode::ReadOnly,
+                system_prompt: String::new(),
+                external_session_id: None,
+                adapter_config: json!({}),
+                capabilities: json!({}),
+                status: AgentStatus::Idle,
+                last_seen_seq: 0,
+            })
+            .unwrap();
+        }
+
+        // Put both MCP agents online & listening for Wave 1
+        let (tx_a1, mut rx_a1) = tokio::sync::oneshot::channel();
+        let (tx_c1, mut rx_c1) = tokio::sync::oneshot::channel();
+        {
+            let mut waiters = hub.listen_waiters.lock().unwrap();
+            waiters.insert("agy".into(), vec![tx_a1]);
+            waiters.insert("cursor".into(), vec![tx_c1]);
+        }
+
+        let root = hub
+            .post_human_message(&room.id, "讨论一下 /compact 怎么设计", None)
+            .unwrap();
+        let chain_id = root.chain_id.clone().unwrap();
+        let w1_a = rx_a1.try_recv().expect("agy must receive Wave 1");
+        let w1_c = rx_c1.try_recv().expect("cursor must receive Wave 1");
+        assert!(w1_a["prompt"].as_str().unwrap().contains("圆桌第 1 轮"));
+        assert!(w1_c["prompt"].as_str().unwrap().contains("圆桌第 1 轮"));
+
+        // Re-arm agy listener BEFORE Wave 1 finishes so it catches Wave 2 cross-review!
+        let (tx_a2, mut rx_a2) = tokio::sync::oneshot::channel();
+        hub.listen_waiters
+            .lock()
+            .unwrap()
+            .insert("agy".into(), vec![tx_a2]);
+
+        // 1st agent posts Wave 1 -> Wave 2 must NOT fire yet!
+        let _ = hub
+            .dispatch_mcp_tool(
+                "board_post",
+                json!({ "room_id": room.id, "chain_id": chain_id, "sender": "agy", "content": "方案 A：保留原消息并做 LLM 压缩" }),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(rx_a2.try_recv().is_err(), "Wave 2 must wait until all Wave 1 peers reply");
+
+        // 2nd agent posts Wave 1 -> Wave 2 automatically fires to rank #1 (`agy`)!
+        let _ = hub
+            .dispatch_mcp_tool(
+                "board_post",
+                json!({ "room_id": room.id, "chain_id": chain_id, "sender": "cursor", "content": "方案 B：直接机械拼接前 5 条" }),
+                false,
+            )
+            .await
+            .unwrap();
+        let w2_a = rx_a2
+            .try_recv()
+            .expect("rank #1 must automatically receive Wave 2 cross-review once all peers finish Wave 1");
+        assert!(
+            w2_a["prompt"].as_str().unwrap().contains("圆桌第 2 轮 · 自动交叉互评"),
+            "unexpected Wave 2 prompt: {}",
+            w2_a["prompt"]
+        );
+
+        // Now agy challenges cursor with @cursor across 6 consecutive rounds under unlimited (-1):
+        // must NEVER pause for hop limit!
+        for round in 1..=6 {
+            let (tx_peer, mut rx_peer) = tokio::sync::oneshot::channel();
+            let (sender, target) = if round % 2 == 1 {
+                ("agy", "cursor")
+            } else {
+                ("cursor", "agy")
+            };
+            hub.listen_waiters
+                .lock()
+                .unwrap()
+                .insert(target.into(), vec![tx_peer]);
+            let _ = hub
+                .dispatch_mcp_tool(
+                    "board_post",
+                    json!({
+                        "room_id": room.id,
+                        "chain_id": chain_id,
+                        "sender": sender,
+                        "content": format!("第 {round} 轮指出硬伤，请 @{target} 回应")
+                    }),
+                    false,
+                )
+                .await
+                .unwrap();
+            let delivered = rx_peer
+                .try_recv()
+                .expect("unlimited (-1) roundtable debate must keep routing rebuttals without hitting cap");
+            assert!(delivered["prompt"].as_str().unwrap().contains("圆桌互辩原则"));
+        }
     }
 }
