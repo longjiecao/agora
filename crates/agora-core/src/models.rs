@@ -115,6 +115,14 @@ pub struct Room {
     /// User-pinned room background briefing (never overwritten by auto rolling_summary).
     #[serde(default)]
     pub pinned_context: String,
+    /// Structured `/compact` archive summary (independent of 5-line `rolling_summary`; never overwritten by it).
+    #[serde(default)]
+    pub compact_summary: String,
+    /// SQLite `messages.rowid` waterfall recorded at the moment of the last `/compact`;
+    /// messages with `rowid <= compacted_before_seq` are represented by `compact_summary`
+    /// and are excluded from cold-start / MCP recent context injection.
+    #[serde(default)]
+    pub compacted_before_seq: i64,
     /// Number of recent substantive messages injected ONLY for newly-joined / cold-start agents.
     #[serde(default = "default_cold_start_context_limit")]
     pub cold_start_context_limit: i64,

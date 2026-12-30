@@ -29,6 +29,8 @@ export interface Room {
   roundtable_all?: boolean;
   rolling_summary: string;
   pinned_context?: string;
+  compact_summary?: string;
+  compacted_before_seq?: number;
   cold_start_context_limit?: number;
   run_budget_secs?: number;
   verify_command?: string;

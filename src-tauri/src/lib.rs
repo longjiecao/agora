@@ -433,6 +433,7 @@ fn cmd_update_room_context(
     rolling_summary: String,
     cold_start_context_limit: i64,
     run_budget_secs: Option<u64>,
+    compact_summary: Option<String>,
 ) -> Result<Room, String> {
     let clamped = cold_start_context_limit.clamp(2, 30);
     let clamped_budget = run_budget_secs.map(|v| v.clamp(120, 7200));
@@ -447,6 +448,13 @@ fn cmd_update_room_context(
             clamped_budget,
         )
         .map_err(|e| e.to_string())?;
+    if let Some(compact) = compact_summary.as_deref() {
+        state
+            .hub
+            .db
+            .update_room_compact_summary(&room_id, compact)
+            .map_err(|e| e.to_string())?;
+    }
     info!(
         "已更新房间 {room_id} 背景纪要配置（钉选 {} 字，自动纪要 {} 字，新成员冷启动上下文 {} 条，总超时 {}s）",
         pinned_context.chars().count(),
@@ -463,6 +471,23 @@ fn cmd_update_room_context(
         .get_room(&room_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "room not found".to_string())
+}
+
+#[tauri::command]
+async fn cmd_compact_room(
+    state: State<'_, AppState>,
+    room_id: String,
+    instruction: Option<String>,
+    summarizer_handle: Option<String>,
+) -> Result<agora_core::hub::CompactOutcome, String> {
+    let hub = Arc::clone(&state.hub);
+    hub.compact_room(
+        &room_id,
+        instruction.as_deref(),
+        summarizer_handle.as_deref(),
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2367,6 +2392,7 @@ pub fn run() {
             cmd_list_messages_around,
             cmd_update_room_settings,
             cmd_update_room_context,
+            cmd_compact_room,
             cmd_stop_agent,
             cmd_cancel_queued_message,
             cmd_flush_queued_message,

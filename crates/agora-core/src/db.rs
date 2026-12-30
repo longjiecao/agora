@@ -65,7 +65,8 @@ pub struct QueuedTurnRecord {
 
 // Column lists keep SELECT statements in sync with the row mappers below.
 const ROOM_COLS: &str = "id, name, repo_path, base_branch, collab_mode, lead_agent_id, \
-     max_auto_hops, anti_sycophancy, roundtable_all, rolling_summary, pinned_context, cold_start_context_limit, \
+     max_auto_hops, anti_sycophancy, roundtable_all, rolling_summary, pinned_context, \
+     compact_summary, compacted_before_seq, cold_start_context_limit, \
      run_budget_secs, verify_command, worktree_env_files, local_only, status, created_at";
 const AGENT_COLS: &str = "id, room_id, handle, display_name, adapter_type, model, reasoning, \
      write_mode, system_prompt, external_session_id, adapter_config_json, capabilities_json, status, \
@@ -111,6 +112,10 @@ fn room_from_row(row: &rusqlite::Row) -> rusqlite::Result<Room> {
         roundtable_all: row.get::<_, bool>("roundtable_all").unwrap_or(true),
         rolling_summary: row.get("rolling_summary")?,
         pinned_context: row.get::<_, String>("pinned_context").unwrap_or_default(),
+        compact_summary: row.get::<_, String>("compact_summary").unwrap_or_default(),
+        compacted_before_seq: row
+            .get::<_, i64>("compacted_before_seq")
+            .unwrap_or(0),
         cold_start_context_limit: row.get::<_, i64>("cold_start_context_limit").unwrap_or(8),
         run_budget_secs: row
             .get::<_, i64>("run_budget_secs")
@@ -495,6 +500,18 @@ impl Db {
             "roundtable_all",
             "ALTER TABLE rooms ADD COLUMN roundtable_all INTEGER NOT NULL DEFAULT 1",
         )?;
+        Self::ensure_column(
+            &conn,
+            "rooms",
+            "compact_summary",
+            "ALTER TABLE rooms ADD COLUMN compact_summary TEXT NOT NULL DEFAULT ''",
+        )?;
+        Self::ensure_column(
+            &conn,
+            "rooms",
+            "compacted_before_seq",
+            "ALTER TABLE rooms ADD COLUMN compacted_before_seq INTEGER NOT NULL DEFAULT 0",
+        )?;
 
         // R-14 A+B: remote_nodes extensions + mesh_settings + hashed mesh_peer_tokens
         Self::ensure_column(
@@ -649,9 +666,10 @@ impl Db {
         conn.execute(
             "INSERT INTO rooms (id, name, repo_path, base_branch, collab_mode, lead_agent_id,
                                 max_auto_hops, anti_sycophancy, roundtable_all, rolling_summary, pinned_context,
+                                compact_summary, compacted_before_seq,
                                 cold_start_context_limit, run_budget_secs, verify_command,
                                 worktree_env_files, local_only, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 room.id,
                 room.name,
@@ -664,6 +682,8 @@ impl Db {
                 room.roundtable_all,
                 room.rolling_summary,
                 room.pinned_context,
+                room.compact_summary,
+                room.compacted_before_seq,
                 cold_limit,
                 budget,
                 room.verify_command,
@@ -776,6 +796,43 @@ impl Db {
         Ok(())
     }
 
+    /// Persist a `/compact` result: structured archive summary + rowid waterline.
+    /// Optionally clears the 5-line `rolling_summary` so the old mechanical digest
+    /// is not injected alongside the new compact summary.
+    pub fn set_room_compact(
+        &self,
+        room_id: &str,
+        compact_summary: &str,
+        compacted_before_seq: i64,
+        clear_rolling: bool,
+    ) -> Result<()> {
+        let conn = self.conn()?;
+        if clear_rolling {
+            conn.execute(
+                "UPDATE rooms
+                 SET compact_summary = ?2, compacted_before_seq = ?3, rolling_summary = ''
+                 WHERE id = ?1",
+                params![room_id, compact_summary, compacted_before_seq],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE rooms SET compact_summary = ?2, compacted_before_seq = ?3 WHERE id = ?1",
+                params![room_id, compact_summary, compacted_before_seq],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Manually edit / clear the archived compact summary (keeps the waterline intact).
+    pub fn update_room_compact_summary(&self, room_id: &str, compact_summary: &str) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE rooms SET compact_summary = ?2 WHERE id = ?1",
+            params![room_id, compact_summary],
+        )?;
+        Ok(())
+    }
+
     pub fn update_room_context(
         &self,
         room_id: &str,
@@ -825,7 +882,7 @@ impl Db {
         tx.execute("DELETE FROM turn_chains WHERE room_id = ?1", params![room_id])?;
         tx.execute("DELETE FROM queued_turns WHERE room_id = ?1", params![room_id])?;
         tx.execute(
-            "UPDATE rooms SET rolling_summary = '', status = 'idle' WHERE id = ?1",
+            "UPDATE rooms SET rolling_summary = '', compact_summary = '', compacted_before_seq = 0, status = 'idle' WHERE id = ?1",
             params![room_id],
         )?;
         tx.execute(
@@ -1406,6 +1463,30 @@ impl Db {
         let mut stmt = conn.prepare(&format!(
             "SELECT rowid AS _seq, {MESSAGE_COLS} FROM messages
              WHERE room_id = ?1 AND rowid > ?2 AND msg_type != 'status_capsule'
+             ORDER BY rowid DESC LIMIT ?3"
+        ))?;
+        let mut rows = stmt
+            .query_map(params![room_id, after_seq, limit], |row| {
+                Ok((row.get::<_, i64>("_seq")?, message_from_row(row)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    /// Recent substantive messages strictly after `after_seq` (excluding `status_capsule`
+    /// and `@system` noise) in chronological order. Used by `/compact` and post-compaction
+    /// cold-start / MCP context injection so pre-waterline originals are never re-injected.
+    pub fn list_substantive_messages_after(
+        &self,
+        room_id: &str,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, Message)>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT rowid AS _seq, {MESSAGE_COLS} FROM messages
+             WHERE room_id = ?1 AND rowid > ?2 AND msg_type != 'status_capsule' AND sender_handle != 'system'
              ORDER BY rowid DESC LIMIT ?3"
         ))?;
         let mut rows = stmt
@@ -2386,6 +2467,8 @@ mod tests {
             roundtable_all: true,
             rolling_summary: String::new(),
             pinned_context: String::new(),
+            compact_summary: String::new(),
+            compacted_before_seq: 0,
             cold_start_context_limit: 8,
             run_budget_secs: crate::models::DEFAULT_RUN_BUDGET_SECS,
             verify_command: String::new(),
@@ -2822,6 +2905,8 @@ mod tests {
             roundtable_all: true,
             rolling_summary: String::new(),
             pinned_context: String::new(),
+            compact_summary: String::new(),
+            compacted_before_seq: 0,
             cold_start_context_limit: 8,
             run_budget_secs: crate::models::DEFAULT_RUN_BUDGET_SECS,
             verify_command: String::new(),

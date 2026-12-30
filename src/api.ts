@@ -183,6 +183,7 @@ export const api = {
     rollingSummary: string,
     coldStartContextLimit: number,
     runBudgetSecs?: number,
+    compactSummary?: string | null,
   ) =>
     invokeLogged<Room>(
       "cmd_update_room_context",
@@ -192,6 +193,7 @@ export const api = {
         rollingSummary,
         coldStartContextLimit,
         runBudgetSecs: runBudgetSecs ?? null,
+        compactSummary: compactSummary ?? null,
       },
       {
         label: `更新房间背景与超时配置（冷启动 ${coldStartContextLimit} 条 · 上限 ${Math.round((runBudgetSecs ?? 1800) / 60)} 分钟）`,
@@ -333,6 +335,27 @@ export const api = {
       { roomId },
       {
         label: "清空房间会话与上下文记忆",
+        source: "Hub",
+        roomId,
+      },
+    ),
+  compactRoom: (
+    roomId: string,
+    instruction: string | null = null,
+    summarizerHandle: string | null = null,
+  ) =>
+    invokeLogged<{
+      summary: string;
+      mode: string;
+      compacted_count: number;
+      compacted_before_seq: number;
+      summarizer_handle: string | null;
+      has_online_mcp: boolean;
+    }>(
+      "cmd_compact_room",
+      { roomId, instruction, summarizerHandle },
+      {
+        label: `压缩会话上下文${summarizerHandle ? `（@${summarizerHandle}）` : ""}`,
         source: "Hub",
         roomId,
       },

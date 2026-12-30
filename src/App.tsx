@@ -184,6 +184,7 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [reviewMenuOpen, setReviewMenuOpen] = useState(false);
   const [contextMenuOpen, setContextMenuOpen] = useState(false);
+  const [compactingRoomId, setCompactingRoomId] = useState<string | null>(null);
   const [stopMenuOpen, setStopMenuOpen] = useState(false);
   const [draftPinned, setDraftPinned] = useState("");
   const [draftSummary, setDraftSummary] = useState("");
@@ -1711,8 +1712,67 @@ export default function App() {
     }
   }
 
+  async function handleCompact(rawInstruction: string) {
+    if (!room || compactingRoomId === room.id) return;
+    let instruction: string | null = null;
+    let summarizer: string | null = null;
+    const arg = rawInstruction.trim();
+    if (arg) {
+      const match = arg.match(/^@([a-z0-9_-]+)\s*(.*)$/i);
+      if (match) {
+        summarizer = match[1];
+        instruction = match[2].trim() || null;
+      } else {
+        instruction = arg;
+      }
+    }
+    try {
+      setCompactingRoomId(room.id);
+      const res = await api.compactRoom(room.id, instruction, summarizer);
+      await loadSnapshot(room.id);
+      logUiSuccess(
+        res.has_online_mcp
+          ? `已压缩 ${res.compacted_count} 条历史（${res.mode === "llm" ? "模型摘要" : "规则降级摘要"}）；有在线 MCP 成员，请提醒其在外部 IDE 手动新开对话以同步压缩`
+          : `已压缩 ${res.compacted_count} 条历史（${res.mode === "llm" ? "模型摘要" : "规则降级摘要"}）`,
+        { source: "Hub" },
+      );
+    } catch {
+      // Error logged & toasted by api.compactRoom
+    } finally {
+      setCompactingRoomId(null);
+    }
+  }
+
+  async function handleUpdateCompactSummary(roomId: string, _msgId: string, summary: string) {
+    const r = room && room.id === roomId ? room : null;
+    if (!r) return;
+    try {
+      await api.updateRoomContext(
+        roomId,
+        r.pinned_context ?? "",
+        r.rolling_summary ?? "",
+        r.cold_start_context_limit ?? 8,
+        r.run_budget_secs ?? 1800,
+        summary,
+      );
+      await loadSnapshot(roomId);
+      logUiSuccess("已更新压缩摘要", { source: "Hub" });
+    } catch {
+      // Already logged by api.updateRoomContext
+    }
+  }
+
   async function handleSend() {
-    if (!room || (!input.trim() && pastedImages.length === 0)) return;
+    if (!room) return;
+    const trimmedInput = input.trim();
+    if (/^\/compact(?:\s|$)/i.test(trimmedInput)) {
+      const rest = trimmedInput.replace(/^\/compact/i, "").trim();
+      setInput("");
+      setReplyTarget(null);
+      await handleCompact(rest);
+      return;
+    }
+    if (!input.trim() && pastedImages.length === 0) return;
     const rawInput = input;
     const text = input.trim() || tr("请看附带截图", "Please see attached image(s)");
     const imgs = [...pastedImages];
@@ -2877,6 +2937,18 @@ export default function App() {
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
               {room && (
+                <button
+                  onClick={() => void handleCompact("")}
+                  disabled={compactingRoomId === room.id}
+                  title="将当前对话历史压缩为结构化摘要（不删除历史原文，支持 /compact 指令）"
+                  className="inline-flex items-center px-2 py-0.5 rounded text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--bg)] transition disabled:opacity-50 disabled:cursor-wait"
+                >
+                  {compactingRoomId === room.id
+                    ? tr("压缩中...", "Compacting...")
+                    : tr("压缩", "Compact")}
+                </button>
+              )}
+              {room && (
                 <div className="relative" data-popover>
                   <button
                     onClick={() => {
@@ -3728,28 +3800,41 @@ export default function App() {
                       </button>
                     </div>
                   )}
-                  {displayedMessages.map((m) => (
-                    <div key={m.id} id={`msg-${m.id}`}>
-                      <MessageItem
-                        message={m}
-                        roomId={room.id}
-                        quotedMessage={
-                          m.reply_to_id ? (displayedMessageById.get(m.reply_to_id) ?? null) : null
-                        }
-                        onApprovePlan={handleApprovePlan}
-                        onResolveDecision={handleResolveDecision}
-                        onCopyWakeup={copyIdeWakeupPrompt}
-                        onQuote={handleQuote}
-                        onJumpToMessage={handleJumpToMessage}
-                        onSaveArtifact={handleSaveMessageAsArtifact}
-                        onRecallMessage={handleRecallMessage}
-                        onReeditRecalled={handleReeditRecalled}
-                        onDeleteMessage={handleDeleteMessage}
-                        onRollbackTurn={handleRollbackTurn}
-                        onOpenModelPicker={openModelPopoverByHandle}
-                      />
-                    </div>
-                  ))}
+                  {/* Latest compact divider mirrors the live room.compact_summary after edits */}
+                  {(() => {
+                    let lastCompactingId: string | null = null;
+                    for (const mm of displayedMessages) {
+                      if (mm.detail?.kind === "compact_divider") lastCompactingId = mm.id;
+                    }
+                    return displayedMessages.map((m) => (
+                      <div key={m.id} id={`msg-${m.id}`}>
+                        <MessageItem
+                          message={m}
+                          roomId={room.id}
+                          quotedMessage={
+                            m.reply_to_id ? (displayedMessageById.get(m.reply_to_id) ?? null) : null
+                          }
+                          activeCompactSummary={
+                            m.id === lastCompactingId ? (room.compact_summary ?? "") : undefined
+                          }
+                          onUpdateCompactSummary={
+                            m.id === lastCompactingId ? handleUpdateCompactSummary : undefined
+                          }
+                          onApprovePlan={handleApprovePlan}
+                          onResolveDecision={handleResolveDecision}
+                          onCopyWakeup={copyIdeWakeupPrompt}
+                          onQuote={handleQuote}
+                          onJumpToMessage={handleJumpToMessage}
+                          onSaveArtifact={handleSaveMessageAsArtifact}
+                          onRecallMessage={handleRecallMessage}
+                          onReeditRecalled={handleReeditRecalled}
+                          onDeleteMessage={handleDeleteMessage}
+                          onRollbackTurn={handleRollbackTurn}
+                          onOpenModelPicker={openModelPopoverByHandle}
+                        />
+                      </div>
+                    ));
+                  })()}
 
                   {/* Concurrent Multi-Agent Streaming Preview + Frameless Minimalist Working Rows */}
                   {workingAgents.length > 0 && (

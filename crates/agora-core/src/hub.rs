@@ -33,6 +33,53 @@ const MCP_BRIDGE_WORKING_TTL: std::time::Duration = std::time::Duration::from_se
 /// Maximum user-queued follow-up messages allowed per busy agent.
 pub const MAX_QUEUED_PER_AGENT: usize = 3;
 
+/// Hard wall-clock cap for the read-only `/compact` summarizer side-channel call.
+pub const COMPACT_TIMEOUT_SECS: u64 = 45;
+/// Maximum characters of transcript fed to the summarizer prompt.
+pub const COMPACT_INPUT_CHAR_BUDGET: usize = 24_000;
+/// Maximum characters of the deterministic fallback compact summary.
+pub const COMPACT_FALLBACK_CHAR_LIMIT: usize = 1_500;
+
+/// Outcome of a manual `/compact` call (returned to UI / IPC callers).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactOutcome {
+    pub room: Room,
+    pub summary: String,
+    /// "llm" (read-only CLI/ACP summarizer) | "fallback" (deterministic rule extractor)
+    pub mode: String,
+    pub compacted_count: usize,
+    pub compacted_before_seq: i64,
+    pub summarizer_handle: Option<String>,
+    pub has_online_mcp: bool,
+    pub message: Message,
+}
+
+/// RAII re-entry guard for `AgoraHub::compacting_rooms`.
+struct CompactRoomGuard {
+    hub: Arc<AgoraHub>,
+    room_id: String,
+}
+impl Drop for CompactRoomGuard {
+    fn drop(&mut self) {
+        self.hub
+            .compacting_rooms
+            .lock()
+            .unwrap()
+            .remove(&self.room_id);
+    }
+}
+
+fn push_unique(list: &mut Vec<String>, item: &str, cap: usize) {
+    let t = item.trim();
+    if t.is_empty() || list.len() >= cap {
+        return;
+    }
+    if list.iter().any(|x| x == t) {
+        return;
+    }
+    list.push(t.to_string());
+}
+
 struct ActiveRunHandle {
     run_id: String,
     cancel_tx: watch::Sender<bool>,
@@ -133,6 +180,8 @@ pub struct AgoraHub {
     pending_followups: Mutex<HashMap<String, VecDeque<QueuedTurn>>>,
     /// Active Wave 1 roundtable barriers keyed by `chain_id` (R-21B automatic cross-examination).
     roundtable_waves: Mutex<HashMap<String, RoundtableWave>>,
+    /// Room-level `/compact` re-entry guard (prevents double-click concurrent compactions).
+    compacting_rooms: Mutex<HashSet<String>>,
     /// Daily soft cost cap in USD (configurable via `AGORA_DAILY_COST_LIMIT`).
     pub daily_cost_limit: f64,
 }
@@ -240,6 +289,7 @@ impl AgoraHub {
             agent_chains: Mutex::new(HashMap::new()),
             pending_followups: Mutex::new(HashMap::new()),
             roundtable_waves: Mutex::new(HashMap::new()),
+            compacting_rooms: Mutex::new(HashSet::new()),
             daily_cost_limit: limit,
         });
         hub.restore_persisted_queues();
@@ -350,6 +400,8 @@ impl AgoraHub {
             roundtable_all: true,
             rolling_summary: String::new(),
             pinned_context: String::new(),
+            compact_summary: String::new(),
+            compacted_before_seq: 0,
             cold_start_context_limit: 8,
             run_budget_secs: DEFAULT_RUN_BUDGET_SECS,
             verify_command: String::new(),
@@ -434,8 +486,9 @@ impl AgoraHub {
         };
         self.db
             .update_room_repo_path(room_id, &trimmed, &base_branch)?;
-        // Changing room cwd invalidates existing CLI `--in` sessions; reset cleanly.
-        let _ = self.db.reset_room_agent_sessions(room_id);
+        // Changing room cwd invalidates existing CLI `--in` sessions; reset cleanly
+        // (both DB cursor and in-memory ACP slot pool).
+        let _ = self.reset_room_sessions(room_id);
         let saved = self
             .db
             .get_room(room_id)?
@@ -823,6 +876,11 @@ impl AgoraHub {
             sections.push(format!("【群背景说明（已钉选）】\n{body}"));
         }
 
+        // Compaction waterline: messages with `rowid <= compacted_before_seq` are archived
+        // into `compact_summary` and must never be re-injected as raw originals.
+        let compact_cut = room.compacted_before_seq.max(0);
+        let compact_summary = room.compact_summary.trim();
+
         // 1. Quoted anchor neighborhood window (when user replied to a specific historical message;
         //    excludes `@system` noise so real surrounding conversation isn't crowded out)
         if let Some(rid) = reply_to_id.filter(|s| !s.trim().is_empty()) {
@@ -884,16 +942,22 @@ impl AgoraHub {
         if is_stateful_warm {
             let raw_unread: Vec<(i64, Message)> = self
                 .db
-                .list_messages_after_seq(&room.id, agent.last_seen_seq, 25)
+                .list_messages_after_seq(&room.id, agent.last_seen_seq.max(compact_cut), 25)
                 .unwrap_or_default();
             let raw_unread_hit_cap = raw_unread.len() >= 25;
             // Watermark strictly reflects the highest rowid inspected in this query (plus trigger_seq),
             // immune to concurrent inserts and never skipping faster peers' messages!
+            // The lower bound is pinned to the compaction waterline so a warm cursor can never
+            // rescan pre-compaction originals.
             let max_inspected = raw_unread
                 .last()
                 .map(|(seq, _)| *seq)
                 .unwrap_or(agent.last_seen_seq);
-            delivered_seq = agent.last_seen_seq.max(max_inspected).max(trigger_seq);
+            delivered_seq = agent
+                .last_seen_seq
+                .max(max_inspected)
+                .max(trigger_seq)
+                .max(compact_cut);
 
             let unread: Vec<(i64, Message)> = raw_unread
                 .into_iter()
@@ -967,18 +1031,29 @@ impl AgoraHub {
         } else {
             // Cold-start (newly joined agent) or stateless HTTP/generic CLI:
             // Respect per-room configurable `cold_start_context_limit` (default 8, 2..=30).
+            // 1) Inject the structured `/compact` archive summary first (if any).
+            if !compact_summary.is_empty() {
+                let body = Self::format_tiered_body(compact_summary, 2400);
+                summary_chars += body.chars().count();
+                sections.push(format!("【会话压缩记忆（压缩点之前已归档）】\n{body}"));
+            }
             if !room.rolling_summary.trim().is_empty() {
                 let s = room.rolling_summary.trim();
-                summary_chars = s.chars().count();
+                summary_chars += s.chars().count();
                 sections.push(format!("【房间主线纪要】\n{s}"));
             }
             let cold_limit = room.cold_start_context_limit.clamp(2, 30) as usize;
+            // 2) Only inject substantive messages strictly AFTER the compaction waterline.
             let raw_recent: Vec<(i64, Message)> = self
                 .db
-                .list_recent_substantive_messages(&room.id, cold_limit + 2)
+                .list_substantive_messages_after(&room.id, compact_cut, cold_limit + 2)
                 .unwrap_or_default();
             let max_inspected = raw_recent.last().map(|(seq, _)| *seq).unwrap_or(0);
-            delivered_seq = agent.last_seen_seq.max(max_inspected).max(trigger_seq);
+            delivered_seq = agent
+                .last_seen_seq
+                .max(max_inspected)
+                .max(trigger_seq)
+                .max(compact_cut);
 
             let filtered: Vec<(i64, Message)> = raw_recent
                 .into_iter()
@@ -2075,9 +2150,10 @@ impl AgoraHub {
     ) {
         if agent.adapter_type == adapter::MCP_CLIENT {
             let cold_limit = room.cold_start_context_limit.clamp(2, 30) as usize;
+            let compact_cut = room.compacted_before_seq.max(0);
             let recent_raw = self
                 .db
-                .list_recent_substantive_messages(&room.id, cold_limit + 2)
+                .list_substantive_messages_after(&room.id, compact_cut, cold_limit + 2)
                 .unwrap_or_default();
             let recent = recent_raw
                 .into_iter()
@@ -2143,6 +2219,8 @@ impl AgoraHub {
                 "collab_mode": room.collab_mode.as_str(),
                 "anti_sycophancy": room.anti_sycophancy,
                 "pinned_context": room.pinned_context,
+                "compact_summary": room.compact_summary,
+                "compacted_before_seq": room.compacted_before_seq,
                 "rolling_summary": room.rolling_summary,
                 "history_hint": "若上述背景不足以准确作答，可调用 board_read(room_id, limit) 按需查阅更早群聊记录。",
                 "prompt": prompt,
@@ -3922,6 +4000,605 @@ impl AgoraHub {
             room_id: room_id.to_string(),
         });
         Ok(())
+    }
+
+    /// Unified session reset primitive: clear DB cursors/external sessions AND evict
+    /// in-memory ACP resident slots so a reset never leaves a stale CLI/ACP process behind.
+    pub fn reset_room_sessions(&self, room_id: &str) -> Result<()> {
+        self.acp.evict_room(room_id);
+        self.db.reset_room_agent_sessions(room_id)
+    }
+
+    /// Detect whether a room has in-flight work that would race with `/compact`
+    /// (active cancels / Working&Thinking members / unresolved decision or dispatch plans /
+    /// queued follow-ups).
+    fn room_busy_reason(&self, room_id: &str) -> Option<String> {
+        let prefix = format!("{room_id}:");
+        if self
+            .cancels
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|k| k.starts_with(&prefix))
+        {
+            return Some("仍有任务正在执行".into());
+        }
+        if self
+            .pending_followups
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|k| k.starts_with(&prefix))
+        {
+            return Some("仍有待续跑队列未清空".into());
+        }
+        if let Ok(queued) = self.db.list_all_queued_turns() {
+            if queued.iter().any(|q| q.room_id == room_id) {
+                return Some("仍有排队中的后续消息".into());
+            }
+        }
+        if let Ok(agents) = self.db.list_agents(room_id) {
+            if agents
+                .iter()
+                .any(|a| matches!(a.status, AgentStatus::Working | AgentStatus::Thinking))
+            {
+                return Some("仍有成员处于工作/思考状态".into());
+            }
+        }
+        if let Ok(pending) = self.db.list_pending_decisions(Some(room_id)) {
+            if !pending.is_empty() {
+                return Some("存在未决决策卡/派发计划".into());
+            }
+        }
+        None
+    }
+
+    /// Manually-triggered `/compact`: archive pre-waterline messages into a structured
+    /// summary using a read-only side-channel call to a hosted CLI/ACP member (or a
+    /// deterministic rule extractor when none is available / it fails / times out).
+    ///
+    /// Invariants:
+    /// - NEVER deletes history messages, never touches `chat_history.md` or `pinned_context`.
+    /// - The summarizer call uses a pre-built prompt from the REAL room data, then runs with
+    ///   an isolated `RunRequest.room_id = "__compact__:{room_id}"` (never `build_agent_context`),
+    ///   and the isolated ACP/CLI slot is evicted immediately afterwards on every outcome.
+    /// - The summarizer's own session/cursor is never written back (agent cloned, read-only).
+    pub async fn compact_room(
+        self: &Arc<Self>,
+        room_id: &str,
+        instruction: Option<&str>,
+        summarizer_handle: Option<&str>,
+    ) -> Result<CompactOutcome> {
+        let room = self
+            .db
+            .get_room(room_id)?
+            .ok_or_else(|| anyhow!("房间不存在"))?;
+        {
+            let mut set = self.compacting_rooms.lock().unwrap();
+            if !set.insert(room_id.to_string()) {
+                anyhow::bail!("该房间正在压缩中，请勿重复触发");
+            }
+        }
+        let _compact_guard = CompactRoomGuard {
+            hub: Arc::clone(self),
+            room_id: room_id.to_string(),
+        };
+        if let Some(reason) = self.room_busy_reason(room_id) {
+            anyhow::bail!(
+                "房间当前正在运行（{}），/compact 需在房间空闲时触发，请先等待任务结束或停止后再试",
+                reason
+            );
+        }
+        let watermark = self.db.latest_room_message_seq(room_id)?;
+        let after = room.compacted_before_seq.max(0);
+        let messages = self
+            .db
+            .list_substantive_messages_after(room_id, after, 500)?;
+        if messages.is_empty() {
+            anyhow::bail!("自上次压缩以来没有可压缩的新消息");
+        }
+        let instruction = instruction.map(str::trim).filter(|s| !s.is_empty());
+        let prompt = Self::build_compact_prompt(&room, &messages, instruction);
+
+        let (summary, mode, used_handle) = match self
+            .run_compact_summary(&room, &prompt, summarizer_handle)
+            .await?
+        {
+            Some((text, handle)) => (text, "llm".to_string(), Some(handle)),
+            None => (
+                Self::deterministic_compact_summary(&room.compact_summary, instruction, &messages),
+                "fallback".to_string(),
+                None,
+            ),
+        };
+
+        // Re-check after the up-to-45s await: a new run may have started in the meantime.
+        // Never clobber an in-flight task's session/cursor.
+        if let Some(reason) = self.room_busy_reason(room_id) {
+            anyhow::bail!(
+                "压缩期间房间启动了新任务（{}），已中止写入以保护在途任务，请等待空闲后重试",
+                reason
+            );
+        }
+
+        let compacted_count = messages.len();
+        self.db
+            .set_room_compact(room_id, &summary, watermark, true)?;
+        self.reset_room_sessions(room_id)?;
+
+        let has_online_mcp = self.db.list_agents(room_id)?.iter().any(|a| {
+            a.adapter_type == adapter::MCP_CLIENT
+                && (self.has_live_mcp_listener(&a.handle)
+                    || self.has_live_mcp_bridge(&a.handle)
+                    || self
+                        .mcp_presence
+                        .lock()
+                        .unwrap()
+                        .get(&a.handle.trim().to_ascii_lowercase())
+                        .map(|t| t.elapsed() < std::time::Duration::from_secs(35))
+                        .unwrap_or(false))
+        });
+
+        let capsule = Message {
+            id: new_id(),
+            room_id: room_id.to_string(),
+            chain_id: None,
+            reply_to_id: None,
+            sender_handle: SENDER_SYSTEM.to_string(),
+            msg_type: MsgType::StatusCapsule,
+            mentions: Vec::new(),
+            summary_text: format!(
+                "已压缩 {compacted_count} 条历史消息（{}），历史原文完整保留 · 展开可查看/编辑摘要",
+                if mode == "llm" { "模型摘要" } else { "规则降级摘要" }
+            ),
+            detail: Some(json!({
+                "kind": "compact_divider",
+                "mode": mode,
+                "summary": summary,
+                "compacted_before_seq": watermark,
+                "compacted_count": compacted_count,
+                "summarizer_handle": used_handle,
+                "has_online_mcp": has_online_mcp
+            })),
+            is_resolved: true,
+            created_at: now_ms(),
+        };
+        if let Err(e) = self.db.insert_message(&capsule) {
+            warn!("插入 /compact 分隔胶囊失败: {e}");
+        }
+        self.emit(HubEvent::MessageAdded {
+            room_id: room_id.to_string(),
+            message: capsule.clone(),
+        });
+        self.emit(HubEvent::RoomUpdated {
+            room_id: room_id.to_string(),
+        });
+        info!(
+            "房间 {room_id} 已完成 /compact：压缩 {compacted_count} 条消息（mode={mode}，水位线 seq={watermark}）"
+        );
+
+        let updated_room = self
+            .db
+            .get_room(room_id)?
+            .ok_or_else(|| anyhow!("房间不存在"))?;
+        Ok(CompactOutcome {
+            room: updated_room,
+            summary,
+            mode,
+            compacted_count,
+            compacted_before_seq: watermark,
+            summarizer_handle: used_handle,
+            has_online_mcp,
+            message: capsule,
+        })
+    }
+
+    /// Pick candidate summarizer members: hosted CLI/ACP/HTTP agents only (excludes
+    /// `mcp_client` external IDE hosts and remote mesh workers). An explicit handle
+    /// that is missing, MCP-only, remote or not a supported adapter is a hard error.
+    /// Auto ordering: http_openai > non-MCP lead > cli_generic/cli_hermes > cli_acp.
+    fn compact_candidates(
+        &self,
+        room: &Room,
+        requested: Option<&str>,
+    ) -> Result<Vec<Agent>> {
+        let agents = self.db.list_agents(&room.id)?;
+        let supported = |a: &Agent| {
+            matches!(
+                a.adapter_type.as_str(),
+                adapter::HTTP_OPENAI
+                    | adapter::CLI_HERMES
+                    | adapter::CLI_GENERIC
+                    | adapter::CLI_ACP
+            )
+        };
+        let is_remote = |a: &Agent| {
+            a.adapter_config
+                .get("node_id")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+        };
+        if let Some(req) = requested
+            .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            let Some(agent) = agents
+                .into_iter()
+                .find(|a| a.handle.eq_ignore_ascii_case(&req))
+            else {
+                anyhow::bail!("指定的摘要成员 @{req} 不存在");
+            };
+            if agent.adapter_type == adapter::MCP_CLIENT {
+                anyhow::bail!(
+                    "@{} 是外部 MCP 成员，无法作为只读摘要器；请改用本机托管的 CLI/ACP 成员",
+                    agent.handle
+                );
+            }
+            if is_remote(&agent) {
+                anyhow::bail!("@{} 是远端节点成员，/compact 摘要器仅支持本机托管成员", agent.handle);
+            }
+            if !supported(&agent) {
+                anyhow::bail!("@{} 的适配器类型 {} 不支持作为摘要器", agent.handle, agent.adapter_type);
+            }
+            return Ok(vec![agent]);
+        }
+        let mut candidates: Vec<Agent> = agents
+            .into_iter()
+            .filter(|a| supported(a) && !is_remote(a))
+            .collect();
+        let lead_id = room.lead_agent_id.clone();
+        let rank = |a: &Agent| -> u8 {
+            if a.adapter_type == adapter::HTTP_OPENAI {
+                0
+            } else if lead_id.as_deref() == Some(a.id.as_str()) {
+                1
+            } else if matches!(
+                a.adapter_type.as_str(),
+                adapter::CLI_GENERIC | adapter::CLI_HERMES
+            ) {
+                2
+            } else {
+                3
+            }
+        };
+        candidates.sort_by_key(rank);
+        Ok(candidates)
+    }
+
+    /// Execute one isolated read-only summarizer call. Returns `(summary, handle)` on success.
+    async fn run_compact_summary(
+        &self,
+        room: &Room,
+        prompt: &str,
+        requested: Option<&str>,
+    ) -> Result<Option<(String, String)>> {
+        let candidates = self.compact_candidates(room, requested)?;
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let sandbox = Self::room_sandbox_dir(&room.id);
+        let _ = std::fs::create_dir_all(&sandbox);
+        let compact_key = format!("__compact__:{}", room.id);
+        let deadline = std::time::Duration::from_secs(COMPACT_TIMEOUT_SECS);
+        for agent in candidates {
+            let mut isolated = agent.clone();
+            isolated.external_session_id = None;
+            isolated.last_seen_seq = 0;
+            isolated.write_mode = WriteMode::ReadOnly;
+            if let Some(obj) = isolated.adapter_config.as_object_mut() {
+                obj.remove("node_id");
+                obj.remove("remote_cwd");
+            }
+            let req = RunRequest {
+                agent: isolated,
+                room_id: compact_key.clone(),
+                chain_id: compact_key.clone(),
+                cwd: sandbox.clone(),
+                prompt: prompt.to_string(),
+                image_path: None,
+                max_turns: 1,
+                run_budget_secs: COMPACT_TIMEOUT_SECS,
+                idle_timeout_secs: COMPACT_TIMEOUT_SECS,
+                anti_sycophancy: false,
+                cold_start_fallback_prompt: None,
+            };
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let run_handle = match agent.adapter_type.as_str() {
+                adapter::HTTP_OPENAI => {
+                    let r = self.http_openai.clone();
+                    tokio::spawn(async move { r.run(req, ev_tx, cancel_rx).await })
+                }
+                adapter::CLI_GENERIC => {
+                    let r = self.generic_cli.clone();
+                    tokio::spawn(async move { r.run(req, ev_tx, cancel_rx).await })
+                }
+                adapter::CLI_ACP => {
+                    let r = self.acp.clone();
+                    tokio::spawn(async move { r.run(req, ev_tx, cancel_rx).await })
+                }
+                _ => {
+                    let r = self.hermes.clone();
+                    tokio::spawn(async move { r.run(req, ev_tx, cancel_rx).await })
+                }
+            };
+            let collected = tokio::time::timeout(deadline, async {
+                let mut streamed = String::new();
+                let mut final_text: Option<String> = None;
+                while let Some(ev) = ev_rx.recv().await {
+                    match ev {
+                        AgentEvent::TextDelta { text } => streamed.push_str(&text),
+                        AgentEvent::FinalReply { summary, .. } => {
+                            if !summary.trim().is_empty() {
+                                final_text = Some(summary);
+                            }
+                        }
+                        AgentEvent::Error { message } => return Err(message),
+                        _ => {}
+                    }
+                }
+                Ok(final_text.unwrap_or(streamed))
+            })
+            .await;
+            // Stop the child regardless of outcome: give it a 500ms graceful cancel
+            // window so CLI subprocess cleanup runs, then force-abort; ALWAYS evict slot.
+            let _ = cancel_tx.send(true);
+            let mut run_handle = run_handle;
+            if tokio::time::timeout(std::time::Duration::from_millis(500), &mut run_handle)
+                .await
+                .is_err()
+            {
+                run_handle.abort();
+                let _ = run_handle.await;
+            }
+            self.acp.evict_room(&compact_key);
+
+            if let Ok(Ok(raw)) = collected {
+                let cleaned = Self::clean_compact_summary_output(&raw);
+                if cleaned.chars().count() >= 10 {
+                    return Ok(Some((cleaned, agent.handle)));
+                }
+            }
+        }
+        self.acp.evict_room(&compact_key);
+        Ok(None)
+    }
+
+    fn clean_compact_summary_output(raw: &str) -> String {
+        let mut text = raw.trim().to_string();
+        if text.starts_with("```") {
+            if let Some(nl) = text.find('\n') {
+                text = text[nl + 1..].to_string();
+            }
+        }
+        if let Some(stripped) = text.trim_end().strip_suffix("```") {
+            text = stripped.trim_end().to_string();
+        }
+        let text = text.trim().to_string();
+        Self::truncate_chars(&text, 4000)
+    }
+
+    fn truncate_chars(s: &str, max: usize) -> String {
+        if s.chars().count() <= max {
+            return s.to_string();
+        }
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+
+    fn build_compact_prompt(
+        room: &Room,
+        messages: &[(i64, Message)],
+        instruction: Option<&str>,
+    ) -> String {
+        let mut input = String::new();
+        if !room.compact_summary.trim().is_empty() {
+            input.push_str("【上轮压缩摘要（须继承其中仍有效的目标、结论与待办）】\n");
+            input.push_str(&Self::format_tiered_body(room.compact_summary.trim(), 6000));
+            input.push_str("\n\n");
+        }
+        input.push_str("【待压缩的本段群聊记录】\n");
+        for (seq, m) in messages {
+            input.push_str(&format!(
+                "[#{seq}] @{}: {}\n",
+                m.sender_handle,
+                Self::format_tiered_body(&m.summary_text, 1500)
+            ));
+        }
+        if input.chars().count() > COMPACT_INPUT_CHAR_BUDGET {
+            input = Self::format_tiered_body(&input, COMPACT_INPUT_CHAR_BUDGET);
+        }
+        let focus = instruction
+            .map(|s| format!("\n本次压缩用户补充焦点：{s}\n"))
+            .unwrap_or_default();
+        format!(
+            "你是一次只读的会话压缩器。请根据下面的群聊记录输出一份供后续成员冷启动使用的结构化压缩摘要。\n\
+严格要求：\n\
+1. 只输出摘要正文，不要调用任何工具、不要读写文件、不要复述本指令。\n\
+2. 必须严格包含以下 5 个二级标题（可保留 Markdown 标题与要点列表）：\n\
+## 当前目标\n## 已拍板结论\n## 涉及文件与改动\n## 已否决方案与避坑\n## 待办与未决问题\n\
+3. 逐条列出关键事实、决策、文件路径、被否方案与未决问题，信息密度优先，不要空话。\n\
+4. 若存在「上轮压缩摘要」，必须继承其中仍有效的结论，不得丢失早期决策。\n\
+5. 全文不超过 1500 字。\n{focus}\n{input}"
+        )
+    }
+
+    /// Deterministic zero-LLM fallback extractor: inherits the previous compact summary
+    /// and extracts key points from the current message batch into the same 5 sections.
+    fn deterministic_compact_summary(
+        prev_summary: &str,
+        instruction: Option<&str>,
+        messages: &[(i64, Message)],
+    ) -> String {
+        let mut goals: Vec<String> = Vec::new();
+        let mut decisions: Vec<String> = Vec::new();
+        let mut files: Vec<String> = Vec::new();
+        let mut rejected: Vec<String> = Vec::new();
+        let mut todos: Vec<String> = Vec::new();
+
+        if let Some(ins) = instruction {
+            goals.push(ins.to_string());
+        }
+
+        let mut first_human_seen = false;
+        let mut last_human_line = String::new();
+        for (_, m) in messages {
+            for raw_line in m.summary_text.lines() {
+                let line = raw_line.trim();
+                if line.is_empty() || is_boilerplate_line(line) {
+                    continue;
+                }
+                let lower = line.to_ascii_lowercase();
+                if line.contains("决定")
+                    || line.contains("锁定")
+                    || line.contains("拍板")
+                    || line.contains("确认")
+                    || line.contains("采用")
+                    || line.contains("同意")
+                    || line.contains("结论")
+                    || line.contains("继承")
+                {
+                    push_unique(&mut decisions, line, 8);
+                }
+                if line.contains("不要")
+                    || line.contains("不能")
+                    || line.contains("禁止")
+                    || line.contains("否决")
+                    || line.contains("驳回")
+                    || line.contains("避免")
+                    || line.contains("风险")
+                    || line.contains("反对")
+                    || line.contains("不可")
+                    || line.contains("排查")
+                {
+                    push_unique(&mut rejected, line, 6);
+                }
+                if line.contains("待定")
+                    || line.contains("未决")
+                    || line.contains("下一步")
+                    || line.contains("待办")
+                    || line.contains("后续")
+                    || line.contains("待确认")
+                    || line.contains("todo")
+                    || lower.contains("todo")
+                    || line.contains("暂未")
+                    || lower.contains("next")
+                {
+                    push_unique(&mut todos, line, 6);
+                }
+                for f in Self::extract_file_refs(line) {
+                    push_unique(&mut files, &f, 8);
+                }
+                if m.sender_handle == SENDER_HUMAN {
+                    if !first_human_seen {
+                        first_human_seen = true;
+                        goals.push(line.to_string());
+                    }
+                    last_human_line = line.to_string();
+                }
+            }
+        }
+        if goals.is_empty() && !last_human_line.is_empty() {
+            goals.push(last_human_line);
+        }
+
+        let section = |lines: &[String], budget: usize| -> String {
+            if lines.is_empty() {
+                return "- （暂无）".to_string();
+            }
+            let mut out = String::new();
+            for l in lines {
+                let item = format!("- {}", Self::truncate_chars(l, 95));
+                if out.chars().count() + item.chars().count() + 1 > budget {
+                    break;
+                }
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&item);
+            }
+            if out.is_empty() {
+                out.push_str("- （暂无）");
+            }
+            out
+        };
+
+        let mut out = String::new();
+        let prev = prev_summary.trim();
+        if !prev.is_empty() {
+            out.push_str("（继承上轮压缩摘要）\n");
+            out.push_str(&Self::truncate_chars(prev, 340));
+            out.push_str("\n\n");
+        }
+        let budget = 190usize;
+        out.push_str(&format!("## 当前目标\n{}\n\n", section(&goals, budget)));
+        out.push_str(&format!("## 已拍板结论\n{}\n\n", section(&decisions, budget)));
+        out.push_str(&format!(
+            "## 涉及文件与改动\n{}\n\n",
+            section(&files, budget)
+        ));
+        out.push_str(&format!(
+            "## 已否决方案与避坑\n{}\n\n",
+            section(&rejected, budget)
+        ));
+        out.push_str(&format!(
+            "## 待办与未决问题\n{}\n",
+            section(&todos, budget)
+        ));
+        Self::truncate_chars(out.trim(), COMPACT_FALLBACK_CHAR_LIMIT)
+    }
+
+    /// Extract looking-like-file-path tokens (paths with `/` or `\`, or dotted filenames).
+    fn extract_file_refs(line: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut token = String::new();
+        let flush = |tok: &mut String, out: &mut Vec<String>| {
+            let t = tok.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '.' | ',' | ';' | ':' | '，' | '。' | '；' | '：' | '(' | ')' | '（' | '）' | '`'
+                        | '"' | '\'' | '、' | '<' | '>' | '[' | ']'
+                )
+            });
+            let lower = t.to_ascii_lowercase();
+            let looks_like_path = t.len() >= 3
+                && t.len() <= 120
+                && !lower.starts_with("http")
+                && !t.contains('@')
+                && ((t.contains('/') && !t.chars().all(|c| c == '/' || c.is_ascii_digit()))
+                    || (t.contains('\\') && t.contains('.'))
+                    || (t.contains('.')
+                        && t.rsplit_once('.').map(|(a, b)| {
+                            !a.is_empty()
+                                && (1..=5).contains(&b.len())
+                                && b.chars().all(|c| c.is_ascii_alphanumeric())
+                        }).unwrap_or(false)));
+            if looks_like_path {
+                out.push(t.to_string());
+            }
+            tok.clear();
+        };
+        for ch in line.chars() {
+            if ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '，' | '。' | '；' | '：' | '、' | '(' | ')' | '（' | '）' | '`' | '"' | '\''
+                        | '<' | '>' | '[' | ']' | '|'
+                )
+            {
+                if !token.is_empty() {
+                    flush(&mut token, &mut out);
+                }
+            } else {
+                token.push(ch);
+            }
+        }
+        if !token.is_empty() {
+            flush(&mut token, &mut out);
+        }
+        out
     }
 
     /// Safely remove an agent from a room: stop its in-flight run, clear queued follow-ups
@@ -7260,5 +7937,320 @@ mod tests {
                 .expect("unlimited (-1) roundtable debate must keep routing rebuttals without hitting cap");
             assert!(delivered["prompt"].as_str().unwrap().contains("圆桌互辩原则"));
         }
+    }
+}
+
+
+#[cfg(test)]
+mod compact_tests {
+    use super::*;
+
+    fn make_agent(room_id: &str, handle: &str, adapter_type: &str) -> Agent {
+        Agent {
+            id: new_id(),
+            room_id: room_id.to_string(),
+            handle: handle.to_string(),
+            display_name: handle.to_string(),
+            adapter_type: adapter_type.to_string(),
+            model: None,
+            reasoning: None,
+            write_mode: WriteMode::ReadOnly,
+            system_prompt: String::new(),
+            external_session_id: None,
+            adapter_config: json!({}),
+            capabilities: json!({}),
+            status: AgentStatus::Idle,
+            last_seen_seq: 0,
+        }
+    }
+
+    fn mk_msg(room_id: &str, sender: &str, text: &str) -> Message {
+        Message {
+            id: new_id(),
+            room_id: room_id.to_string(),
+            chain_id: None,
+            reply_to_id: None,
+            sender_handle: sender.to_string(),
+            msg_type: MsgType::Chat,
+            mentions: vec![],
+            summary_text: text.to_string(),
+            detail: None,
+            is_resolved: false,
+            created_at: now_ms(),
+        }
+    }
+
+    fn fresh_room(hub: &Arc<AgoraHub>, name: &str) -> Room {
+        let room = hub.create_room_with_defaults(name, "").unwrap();
+        for a in hub.db.list_agents(&room.id).unwrap() {
+            hub.db.delete_agent(&a.id).unwrap();
+        }
+        room
+    }
+
+    #[tokio::test]
+    async fn compact_invariants_fallback_and_mcp_payload_filter_work() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let hub = AgoraHub::new(db);
+        let room = fresh_room(&hub, "compact-inv");
+        hub.db.update_room_summary(&room.id, "旧自动纪要").unwrap();
+        hub.db
+            .insert_message(&mk_msg(
+                &room.id,
+                SENDER_HUMAN,
+                "UNIQUE_OLD_ORIGINAL_XYZ 请实现 /compact，涉及 crates/agora-core/src/hub.rs",
+            ))
+            .unwrap();
+        hub.db
+            .insert_message(&mk_msg(
+                &room.id,
+                "hermes-coder",
+                "已拍板：采用独立 compact_summary 字段。风险：不要回退旧原文，避免 5x110 截断。待办：补齐单测。",
+            ))
+            .unwrap();
+        let before_count = hub.db.list_messages(&room.id, 100, None).unwrap().len();
+        let watermark = hub.db.latest_room_message_seq(&room.id).unwrap();
+
+        let out = hub
+            .compact_room(&room.id, Some("聚焦口径"), None)
+            .await
+            .unwrap();
+        assert_eq!(out.mode, "fallback");
+        assert_eq!(out.compacted_count, 2);
+        assert_eq!(out.compacted_before_seq, watermark);
+        assert!(out.summary.chars().count() <= 1500);
+        for h in [
+            "## 当前目标",
+            "## 已拍板结论",
+            "## 涉及文件与改动",
+            "## 已否决方案与避坑",
+            "## 待办与未决问题",
+        ] {
+            assert!(out.summary.contains(h), "missing {h} in {}", out.summary);
+        }
+        let r2 = hub.db.get_room(&room.id).unwrap().unwrap();
+        assert_eq!(r2.compact_summary, out.summary);
+        assert_eq!(r2.compacted_before_seq, watermark);
+        assert_eq!(r2.rolling_summary, "");
+        let after = hub.db.list_messages(&room.id, 100, None).unwrap();
+        assert_eq!(after.len(), before_count + 1);
+        let capsule = after.last().unwrap();
+        assert_eq!(capsule.msg_type, MsgType::StatusCapsule);
+        assert_eq!(capsule.detail.as_ref().unwrap()["kind"], "compact_divider");
+        assert!(hub.compacting_rooms.lock().unwrap().is_empty());
+
+        // Post-compaction MCP payload: recent_context filtered past waterline + compact_summary attached.
+        hub.db
+            .insert_message(&mk_msg(&room.id, SENDER_HUMAN, "AFTER_CUT_NEW_MSG"))
+            .unwrap();
+        let mcp = make_agent(&room.id, "agy", adapter::MCP_CLIENT);
+        hub.db.upsert_agent(&mcp).unwrap();
+        let room_now = hub.db.get_room(&room.id).unwrap().unwrap();
+        hub.dispatch_to_agent_with_context(&room_now, mcp.clone(), &new_id(), "hi", None, None, None);
+        let inbox = hub.mcp_inbox.lock().unwrap();
+        let payload = inbox.get("agy").unwrap().last().unwrap().clone();
+        assert_eq!(
+            payload["compact_summary"],
+            serde_json::Value::String(out.summary.clone())
+        );
+        let recent = payload["recent_context"].as_array().unwrap();
+        assert!(recent
+            .iter()
+            .all(|m| !m["text"].as_str().unwrap_or("").contains("UNIQUE_OLD_ORIGINAL_XYZ")));
+        assert!(recent
+            .iter()
+            .any(|m| m["text"].as_str().unwrap_or("").contains("AFTER_CUT_NEW_MSG")));
+    }
+
+    #[tokio::test]
+    async fn cold_start_skips_pre_waterline_warm_cursor_never_rescans_and_sessions_reset() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let hub = AgoraHub::new(db);
+        let room = fresh_room(&hub, "compact-cold");
+        hub.db
+            .insert_message(&mk_msg(
+                &room.id,
+                SENDER_HUMAN,
+                "旧原文标题
+UNIQUE_OLD_RAW_BODY_XYZ 仅原文出现的正文",
+            ))
+            .unwrap();
+        let mut coder = make_agent(&room.id, "hermes-coder", adapter::CLI_HERMES);
+        coder.external_session_id = Some("old-sess".into());
+        coder.last_seen_seq = 7;
+        coder.adapter_config = json!({
+            "bin_path": "definitely-missing-agora-binary-xyz",
+            "session_source": "tool"
+        });
+        hub.db.upsert_agent(&coder).unwrap();
+
+        let out = hub.compact_room(&room.id, None, None).await.unwrap();
+        let reloaded = hub.db.list_agents(&room.id).unwrap().into_iter().find(|a| a.handle == "hermes-coder").unwrap();
+        assert!(reloaded.external_session_id.is_none());
+        assert_eq!(reloaded.last_seen_seq, 0);
+
+        hub.db
+            .insert_message(&mk_msg(&room.id, SENDER_HUMAN, "AFTER_WATERLINE_MSG"))
+            .unwrap();
+        let r = hub.db.get_room(&room.id).unwrap().unwrap();
+        let cold = make_agent(&room.id, "cold-cli", adapter::CLI_GENERIC);
+        let (ctx, _seq, stats) = hub.build_agent_context_with_stats(&r, &cold, None, None, "任务");
+        assert!(ctx.contains("会话压缩记忆"));
+        assert!(ctx.contains(&out.summary));
+        assert!(!ctx.contains("UNIQUE_OLD_RAW_BODY_XYZ"));
+        assert!(ctx.contains("AFTER_WATERLINE_MSG"));
+        assert!(stats.delivered_seq >= r.compacted_before_seq);
+
+        let mut warm = make_agent(&room.id, "warm-cli", adapter::CLI_HERMES);
+        warm.external_session_id = Some("sess-1".into());
+        warm.last_seen_seq = 1;
+        let (ctx2, seq2, stats2) =
+            hub.build_agent_context_with_stats(&r, &warm, None, None, "任务");
+        assert_eq!(stats2.mode, "热游标");
+        assert!(!ctx2.contains("UNIQUE_OLD_RAW_BODY_XYZ"));
+        assert!(seq2 >= r.compacted_before_seq);
+    }
+
+    #[tokio::test]
+    async fn six_messages_after_compact_do_not_clobber_compact_summary() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let hub = AgoraHub::new(db);
+        let room = fresh_room(&hub, "compact-rolling");
+        hub.db
+            .insert_message(&mk_msg(&room.id, SENDER_HUMAN, "需要压缩的需求"))
+            .unwrap();
+        let out = hub.compact_room(&room.id, None, None).await.unwrap();
+        for i in 0..6 {
+            let text = format!("后续普通消息 {i}");
+            hub.db
+                .insert_message(&mk_msg(&room.id, SENDER_HUMAN, &text))
+                .unwrap();
+            let prev = hub.db.get_room(&room.id).unwrap().unwrap().rolling_summary;
+            let next = update_rolling_summary_text(&prev, SENDER_HUMAN, &text);
+            hub.db.update_room_summary(&room.id, &next).unwrap();
+        }
+        let r = hub.db.get_room(&room.id).unwrap().unwrap();
+        assert_eq!(r.compact_summary, out.summary);
+        assert!(!r.rolling_summary.is_empty());
+    }
+
+    #[tokio::test]
+    async fn second_compaction_inherits_previous_summary() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let hub = AgoraHub::new(db);
+        let room = fresh_room(&hub, "compact-twice");
+        hub.db
+            .insert_message(&mk_msg(
+                &room.id,
+                SENDER_HUMAN,
+                "UNIQUE_OLD_ORIGINAL_XYZ 第一轮目标",
+            ))
+            .unwrap();
+        let out1 = hub.compact_room(&room.id, None, None).await.unwrap();
+        hub.db
+            .insert_message(&mk_msg(
+                &room.id,
+                SENDER_HUMAN,
+                "第二轮新决策：决定继续推进 src/App.tsx",
+            ))
+            .unwrap();
+        let out2 = hub.compact_room(&room.id, None, None).await.unwrap();
+        assert!(out2.summary.contains("继承上轮压缩摘要"));
+        assert!(out2.summary.contains("UNIQUE_OLD_ORIGINAL_XYZ"));
+        assert!(out2.compacted_before_seq > out1.compacted_before_seq);
+    }
+
+    #[tokio::test]
+    async fn running_room_and_reentry_are_rejected_without_side_effects() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let hub = AgoraHub::new(db);
+        let room = fresh_room(&hub, "compact-busy");
+        hub.db
+            .insert_message(&mk_msg(&room.id, SENDER_HUMAN, "忙碌时的消息"))
+            .unwrap();
+        let mut coder = make_agent(&room.id, "coder", adapter::CLI_HERMES);
+        coder.status = AgentStatus::Working;
+        hub.db.upsert_agent(&coder).unwrap();
+        let err = hub
+            .compact_room(&room.id, None, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("正在运行"), "{err}");
+        assert_eq!(
+            hub.db.get_room(&room.id).unwrap().unwrap().compact_summary,
+            ""
+        );
+        hub.db
+            .update_agent_status(&coder.id, AgentStatus::Idle)
+            .unwrap();
+
+        hub.compacting_rooms.lock().unwrap().insert(room.id.clone());
+        let err2 = hub
+            .compact_room(&room.id, None, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err2.contains("正在压缩中"), "{err2}");
+        hub.compacting_rooms.lock().unwrap().remove(&room.id);
+        assert_eq!(
+            hub.db.get_room(&room.id).unwrap().unwrap().compacted_before_seq,
+            0
+        );
+        assert!(hub.compacting_rooms.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn explicit_mcp_or_missing_summarizer_errors_and_bypass_is_isolated() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let hub = AgoraHub::new(db);
+        let room = fresh_room(&hub, "compact-explicit");
+        hub.db
+            .insert_message(&mk_msg(&room.id, SENDER_HUMAN, "压缩测试消息"))
+            .unwrap();
+        let mcp = make_agent(&room.id, "agy", adapter::MCP_CLIENT);
+        hub.db.upsert_agent(&mcp).unwrap();
+        let err = hub
+            .compact_room(&room.id, None, Some("agy"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("MCP"), "{err}");
+        let err2 = hub
+            .compact_room(&room.id, None, Some("ghost"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err2.contains("不存在"), "{err2}");
+        assert_eq!(
+            hub.db.get_room(&room.id).unwrap().unwrap().compacted_before_seq,
+            0
+        );
+
+        let mut fake = make_agent(&room.id, "fake-cli", adapter::CLI_GENERIC);
+        fake.external_session_id = Some("keep-sess".into());
+        fake.adapter_config = json!({
+            "preset": "definitely-missing-preset",
+            "bin_path": "definitely-missing-agora-binary-xyz"
+        });
+        hub.db.upsert_agent(&fake).unwrap();
+        hub.db.advance_agent_seen_seq(&fake.id, 42).unwrap();
+        let r = hub.db.get_room(&room.id).unwrap().unwrap();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            hub.run_compact_summary(&r, "prompt", None),
+        )
+        .await
+        .expect("summarizer should fail fast")
+        .unwrap();
+        assert!(res.is_none());
+        let reloaded = hub
+            .db
+            .get_agent_by_handle(&room.id, "fake-cli")
+            .unwrap()
+            .unwrap();
+        assert_eq!(reloaded.external_session_id.as_deref(), Some("keep-sess"));
+        assert_eq!(reloaded.last_seen_seq, 42);
+        assert!(hub.compacting_rooms.lock().unwrap().is_empty());
     }
 }

@@ -345,6 +345,9 @@ interface MessageItemProps {
   onQuote: (message: Message) => void;
   onJumpToMessage: (msgId: string) => void;
   onSaveArtifact?: (message: Message) => void;
+  /** When set, used as the live compact summary for the latest compact divider capsule. */
+  activeCompactSummary?: string;
+  onUpdateCompactSummary?: (roomId: string, msgId: string, summary: string) => void | Promise<void>;
   onRecallMessage?: (roomId: string, msgId: string) => void | Promise<void>;
   onReeditRecalled?: (text: string, images: string[], replyToId: string | null) => void;
   onDeleteMessage?: (roomId: string, msgId: string) => void | Promise<void>;
@@ -367,6 +370,8 @@ export const MessageItem = React.memo(function MessageItem({
   onQuote,
   onJumpToMessage,
   onSaveArtifact,
+  activeCompactSummary,
+  onUpdateCompactSummary,
   onRecallMessage,
   onReeditRecalled,
   onDeleteMessage,
@@ -376,6 +381,9 @@ export const MessageItem = React.memo(function MessageItem({
   const { tr } = useI18n();
   // Local expanded state so clicking "执行日志" re-renders ONLY this single card (< 0.5ms)
   const [traceOpen, setTraceOpen] = useState(false);
+  const [compactOpen, setCompactOpen] = useState(false);
+  const [compactDraft, setCompactDraft] = useState<string | null>(null);
+  const [compactSaving, setCompactSaving] = useState(false);
   const [msgCopied, setMsgCopied] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [turnDiffOpen, setTurnDiffOpen] = useState(false);
@@ -469,6 +477,93 @@ export const MessageItem = React.memo(function MessageItem({
           >
             <Trash2 className="w-3 h-3" />
           </button>
+        )}
+      </div>
+    );
+  }
+
+  // `/compact` divider capsule: expandable, editable structured archive summary
+  if (m.msg_type === "status_capsule" && m.detail?.kind === "compact_divider") {
+    const detailSummary =
+      typeof m.detail?.summary === "string" ? (m.detail.summary as string) : "";
+    const displaySummary =
+      activeCompactSummary !== undefined ? activeCompactSummary : detailSummary;
+    const modeLabel =
+      m.detail?.mode === "llm"
+        ? tr("模型摘要", "Model summary")
+        : tr("规则降级摘要", "Rule fallback");
+    const hasOnlineMcp = m.detail?.has_online_mcp === true;
+    const draft = compactDraft ?? displaySummary;
+    return (
+      <div className="rounded-xl border border-[var(--border)] bg-[var(--card)]/60 px-3 py-2 text-xs space-y-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setCompactOpen((v) => !v)}
+            className="inline-flex items-center gap-1.5 min-w-0 text-[var(--muted)] hover:text-[var(--fg)] text-left"
+          >
+            <span className="text-[var(--primary)] shrink-0">▬</span>
+            <span className="font-medium truncate">{m.summary_text}</span>
+            <span className="text-[10px] opacity-70 shrink-0">· {modeLabel}</span>
+            <ChevronDown
+              className={`w-3 h-3 shrink-0 transition-transform ${compactOpen ? "rotate-180" : ""}`}
+            />
+          </button>
+          <button
+            type="button"
+            onClick={() => setCompactOpen((v) => !v)}
+            className="text-[10px] text-[var(--primary)] hover:underline shrink-0"
+          >
+            {compactOpen
+              ? tr("收起", "Collapse")
+              : onUpdateCompactSummary
+                ? tr("展开 / 编辑摘要", "Expand / Edit")
+                : tr("查看历史摘要", "View archived summary")}
+          </button>
+        </div>
+        {hasOnlineMcp && (
+          <div className="text-[10px] text-[#eab308] leading-relaxed">
+            {tr(
+              "有在线 MCP / 外部 IDE 成员：Agora 无法远程清空其 IDE 内对话上下文，请在对应 IDE 中手动新开对话或压缩以同步。",
+              "Online MCP / external IDE members cannot be remotely reset; please start a new chat or compact manually inside that IDE.",
+            )}
+          </div>
+        )}
+        {compactOpen && (
+          <div className="space-y-1.5 pt-1.5 border-t border-[var(--border)]/60">
+            {onUpdateCompactSummary ? (
+              <>
+                <textarea
+                  value={draft}
+                  onChange={(e) => setCompactDraft(e.target.value)}
+                  rows={8}
+                  className="w-full px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] text-[11px] font-mono leading-relaxed resize-y focus:outline-none focus:border-[var(--primary)]"
+                />
+                <div className="flex justify-end gap-1.5">
+                  <button
+                    type="button"
+                    disabled={compactSaving || draft === displaySummary}
+                    onClick={async () => {
+                      setCompactSaving(true);
+                      try {
+                        await onUpdateCompactSummary(roomId, m.id, draft);
+                        setCompactDraft(null);
+                      } finally {
+                        setCompactSaving(false);
+                      }
+                    }}
+                    className="px-2.5 py-1 rounded-md bg-[var(--primary)] text-white font-medium disabled:opacity-50"
+                  >
+                    {compactSaving ? tr("保存中...", "Saving...") : tr("保存摘要", "Save")}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <pre className="whitespace-pre-wrap text-[11px] font-mono text-[var(--fg)]">
+                {displaySummary}
+              </pre>
+            )}
+          </div>
         )}
       </div>
     );
