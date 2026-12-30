@@ -1,5 +1,7 @@
 import React, { useEffect, useId, useMemo, useState } from "react";
 import {
+  AlertTriangle,
+  ArrowRight,
   BookMarked,
   Check,
   ChevronDown,
@@ -7,7 +9,10 @@ import {
   CornerUpLeft,
   GitCompare,
   Image as ImageIcon,
+  Pin,
+  RefreshCw,
   RotateCcw,
+  Settings,
   SlidersHorizontal,
   Trash2,
   Undo2,
@@ -357,7 +362,20 @@ interface MessageItemProps {
     beforeRef: string,
     agentHandle: string,
   ) => void | Promise<void>;
-  onOpenModelPicker?: (agentHandle: string) => void;
+  onOpenModelPicker?: (agentHandle: string, fromErrorCard?: boolean) => void;
+  /** Other runnable agent handles in this room for 1-click failure transfer. */
+  transferPeerHandles?: string[];
+  /** Whether the agent for this message currently has an active parked failed turn. */
+  hasActivePendingTurn?: boolean;
+  onRetryPendingTurn?: (roomId: string, agentHandle: string) => void | Promise<void>;
+  onTransferPendingTurn?: (
+    roomId: string,
+    fromHandle: string,
+    toHandle: string,
+  ) => void | Promise<void>;
+  onPromoteFallbackModel?: (agentHandle: string, modelId: string) => void | Promise<void>;
+  onOpenCollabSettings?: () => void;
+  onPinIronRule?: (roomId: string, ruleText: string) => void | Promise<void>;
 }
 
 export const MessageItem = React.memo(function MessageItem({
@@ -377,6 +395,13 @@ export const MessageItem = React.memo(function MessageItem({
   onDeleteMessage,
   onRollbackTurn,
   onOpenModelPicker,
+  transferPeerHandles = [],
+  hasActivePendingTurn = false,
+  onRetryPendingTurn,
+  onTransferPendingTurn,
+  onPromoteFallbackModel,
+  onOpenCollabSettings,
+  onPinIronRule,
 }: MessageItemProps) {
   const { tr } = useI18n();
   // Local expanded state so clicking "执行日志" re-renders ONLY this single card (< 0.5ms)
@@ -390,6 +415,10 @@ export const MessageItem = React.memo(function MessageItem({
   const [turnDiffLoading, setTurnDiffLoading] = useState(false);
   const [turnDiff, setTurnDiff] = useState<WorktreeDiff | null>(null);
   const [turnDiffErr, setTurnDiffErr] = useState<string | null>(null);
+  const [pinRuleDraft, setPinRuleDraft] = useState<string | null>(null);
+  const [dismissedProposals, setDismissedProposals] = useState<Record<string, boolean>>({});
+  const [adoptedProposals, setAdoptedProposals] = useState<Record<string, boolean>>({});
+  const [editingProposal, setEditingProposal] = useState<{ orig: string; draft: string } | null>(null);
 
   useEffect(() => {
     setSubmitting(false);
@@ -401,9 +430,50 @@ export const MessageItem = React.memo(function MessageItem({
     setTurnDiffErr(null);
   }, [m.id]);
 
+  const turnOutcome =
+    typeof m.detail?.turn_outcome === "string" ? m.detail.turn_outcome : null;
+  const isInvalidTurn =
+    turnOutcome === "transient_error" ||
+    turnOutcome === "model_invalid" ||
+    turnOutcome === "account_error" ||
+    turnOutcome === "timeout";
+  const failedTargetHandle =
+    typeof m.detail?.target_handle === "string" && m.detail.target_handle
+      ? m.detail.target_handle
+      : m.sender_handle !== "human" && m.sender_handle !== "system"
+        ? m.sender_handle
+        : null;
+  const failedRoleLabel =
+    typeof m.detail?.role_label === "string" ? m.detail.role_label : "";
+  const fallbackUsed = useMemo(() => {
+    const raw = m.detail?.fallback_used as
+      | {
+          from_model?: string | null;
+          to_model?: string;
+          primary_invalid?: boolean;
+          promoted_primary?: boolean;
+          target_handle?: string;
+        }
+      | undefined;
+    if (!raw || typeof raw.to_model !== "string" || !raw.to_model) return null;
+    return {
+      fromModel: typeof raw.from_model === "string" ? raw.from_model : null,
+      toModel: raw.to_model,
+      primaryInvalid: raw.primary_invalid === true,
+      promotedPrimary: raw.promoted_primary === true,
+      targetHandle:
+        typeof raw.target_handle === "string" && raw.target_handle
+          ? raw.target_handle
+          : m.sender_handle,
+    };
+  }, [m.detail, m.sender_handle]);
+
   const rateLimitTargetHandle = useMemo(() => {
+    // Never false-positive on valid classified replies (fixes valid review discussing 429)!
+    if (turnOutcome === "valid" || isInvalidTurn) return null;
     if (m.sender_handle === "human") return null;
     const text = m.summary_text || "";
+    if (text.length > 900 || text.includes("```")) return null;
     const looksRateLimited =
       /\b429\b|rate[- ]?limit|too many requests|model busy|模型繁忙|请换模型|switch models|quota exceeded|overloaded/i.test(
         text,
@@ -414,7 +484,7 @@ export const MessageItem = React.memo(function MessageItem({
     }
     const matched = text.match(/@([a-z0-9_-]{1,32})/i);
     return matched ? matched[1] : null;
-  }, [m.sender_handle, m.summary_text]);
+  }, [turnOutcome, isInvalidTurn, m.sender_handle, m.summary_text]);
 
   const turnCheckpoint = useMemo(() => {
     const raw = m.detail?.checkpoint as
@@ -759,6 +829,14 @@ export const MessageItem = React.memo(function MessageItem({
                 {tr("已中断", "Interrupted")}
               </span>
             )}
+            {m.detail?.review_budget_refreshed === true && (
+              <span
+                title={tr("复检者确认有实质推进，已动态刷新本周期复检预算", "Reviewer refreshed review cycle budget on real progress")}
+                className="px-1.5 py-0 rounded border border-[var(--primary)]/35 bg-[var(--primary)]/10 text-[var(--primary)] text-[10px] font-medium leading-[16px] shrink-0"
+              >
+                {tr("已刷新复检预算", "Budget Refreshed")}
+              </span>
+            )}
             <span className="text-[10px] text-[var(--muted)]/75 tabular-nums">
               {formatMsgTime(m.created_at)}
             </span>
@@ -803,6 +881,24 @@ export const MessageItem = React.memo(function MessageItem({
                     className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[10px] text-[var(--muted)] hover:text-[var(--primary)] hover:border-[var(--primary)]"
                   >
                     <BookMarked className="w-3 h-3" /> {tr("收为产物", "Artifact")}
+                  </button>
+                )}
+                {onPinIronRule && m.sender_handle !== "system" && !isInvalidTurn && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const firstLine =
+                        m.summary_text
+                          .split("\n")
+                          .map((l) => l.trim().replace(/^[-*#\d.]+\s*/, ""))
+                          .find((l) => l.length >= 6 && !l.startsWith("```")) ??
+                        m.summary_text.trim().slice(0, 140);
+                      setPinRuleDraft(firstLine.slice(0, 180));
+                    }}
+                    title={tr("提取关键结论钉入「房间铁律」（跨压缩长期保留）", "Pin key takeaway to Room Iron Rules")}
+                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[10px] text-[var(--muted)] hover:text-[var(--primary)] hover:border-[var(--primary)]"
+                  >
+                    <Pin className="w-3 h-3" /> {tr("钉入铁律", "Pin Rule")}
                   </button>
                 )}
                 {onDeleteMessage && (
@@ -993,6 +1089,285 @@ export const MessageItem = React.memo(function MessageItem({
             )}
           </div>
         )}
+        {pinRuleDraft !== null && onPinIronRule && (
+          <div className="pt-1.5 mt-1 border-t border-[var(--border)]/60 flex items-center gap-1.5 text-[11px]">
+            <Pin className="w-3.5 h-3.5 text-[var(--primary)] shrink-0" />
+            <input
+              autoFocus
+              value={pinRuleDraft}
+              onChange={(e) => setPinRuleDraft(e.target.value)}
+              onKeyDown={async (e) => {
+                if (e.key === "Enter" && pinRuleDraft.trim()) {
+                  e.preventDefault();
+                  const val = pinRuleDraft.trim();
+                  setPinRuleDraft(null);
+                  await onPinIronRule(roomId, val);
+                } else if (e.key === "Escape") {
+                  setPinRuleDraft(null);
+                }
+              }}
+              placeholder={tr("编辑要钉入的房间铁律...", "Edit iron rule to pin...")}
+              className="flex-1 px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg)] text-[11px] focus:outline-none focus:border-[var(--primary)]"
+            />
+            <button
+              type="button"
+              disabled={!pinRuleDraft.trim()}
+              onClick={async () => {
+                const val = pinRuleDraft.trim();
+                if (!val) return;
+                setPinRuleDraft(null);
+                await onPinIronRule(roomId, val);
+              }}
+              className="px-2 py-1 rounded bg-[var(--primary)] text-white text-[10.5px] font-medium disabled:opacity-40"
+            >
+              {tr("钉入", "Pin")}
+            </button>
+            <button
+              type="button"
+              onClick={() => setPinRuleDraft(null)}
+              className="px-1.5 py-1 rounded border border-[var(--border)] text-[10.5px] text-[var(--muted)] hover:text-[var(--fg)]"
+            >
+              {tr("取消", "Cancel")}
+            </button>
+          </div>
+        )}
+        {Array.isArray(m.detail?.proposed_rules) &&
+          onPinIronRule &&
+          (m.detail.proposed_rules as unknown[])
+            .filter((r): r is string => typeof r === "string" && r.trim().length > 0)
+            .filter((r) => !dismissedProposals[r])
+            .map((rule) => {
+              const isEditingThis = editingProposal?.orig === rule;
+              return (
+                <div
+                  key={rule}
+                  className="pt-1.5 mt-1 border-t border-[var(--primary)]/25 flex flex-wrap items-center justify-between gap-2 text-[11px] bg-[var(--primary)]/6 -mx-1 px-2 py-1.5 rounded-lg"
+                >
+                  {isEditingThis ? (
+                    <div className="flex items-center gap-1.5 flex-1 min-w-0">
+                      <Pin className="w-3.5 h-3.5 text-[var(--primary)] shrink-0" />
+                      <input
+                        autoFocus
+                        value={editingProposal.draft}
+                        onChange={(e) =>
+                          setEditingProposal({ orig: rule, draft: e.target.value })
+                        }
+                        onKeyDown={async (e) => {
+                          if (e.key === "Enter" && editingProposal.draft.trim()) {
+                            e.preventDefault();
+                            const val = editingProposal.draft.trim();
+                            setEditingProposal(null);
+                            await onPinIronRule(roomId, val);
+                            setAdoptedProposals((prev) => ({ ...prev, [rule]: true }));
+                          } else if (e.key === "Escape") {
+                            setEditingProposal(null);
+                          }
+                        }}
+                        className="flex-1 px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[11px] focus:outline-none focus:border-[var(--primary)]"
+                      />
+                      <button
+                        type="button"
+                        disabled={!editingProposal.draft.trim()}
+                        onClick={async () => {
+                          const val = editingProposal.draft.trim();
+                          if (!val) return;
+                          setEditingProposal(null);
+                          await onPinIronRule(roomId, val);
+                          setAdoptedProposals((prev) => ({ ...prev, [rule]: true }));
+                        }}
+                        className="px-2 py-0.5 rounded bg-[var(--primary)] text-white text-[10.5px] font-medium disabled:opacity-40"
+                      >
+                        {tr("确认钉入", "Pin")}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingProposal(null)}
+                        className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[10.5px] text-[var(--muted)]"
+                      >
+                        {tr("取消", "Cancel")}
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                        <Pin className="w-3.5 h-3.5 text-[var(--primary)] shrink-0" />
+                        <span className="text-[var(--fg)]/90 truncate" title={rule}>
+                          {tr("建议写入房间铁律：", "Suggested Iron Rule: ")}
+                          <strong className="font-medium">{rule}</strong>
+                        </span>
+                      </div>
+                      {adoptedProposals[rule] ? (
+                        <span className="inline-flex items-center gap-1 text-[10.5px] text-[#22c55e] font-medium shrink-0">
+                          <Check className="w-3 h-3" />
+                          {tr("已钉入", "Pinned")}
+                        </span>
+                      ) : (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await onPinIronRule(roomId, rule);
+                              setAdoptedProposals((prev) => ({ ...prev, [rule]: true }));
+                            }}
+                            className="px-2 py-0.5 rounded bg-[var(--primary)] text-white text-[10.5px] font-medium hover:opacity-90"
+                          >
+                            {tr("采纳钉入", "Pin Rule")}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingProposal({ orig: rule, draft: rule })}
+                            className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[10.5px] text-[var(--muted)] hover:text-[var(--fg)]"
+                          >
+                            {tr("微调", "Edit")}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDismissedProposals((prev) => ({ ...prev, [rule]: true }))
+                            }
+                            className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[10.5px] text-[var(--muted)] hover:text-[var(--fg)]"
+                          >
+                            {tr("忽略", "Ignore")}
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              );
+            })}
+        {fallbackUsed && (
+          <div className="pt-1.5 mt-1 border-t border-[var(--border)]/60 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <span className="inline-flex items-center gap-1.5 text-[var(--muted)]">
+              <span className="px-1.5 py-0.5 rounded bg-[var(--primary)]/12 text-[var(--primary)] font-mono text-[10px] font-medium">
+                {fallbackUsed.promotedPrimary
+                  ? tr("已永久切为主模型", "Promoted to Primary")
+                  : tr("备用模型", "Fallback")}{" "}
+                · {fallbackUsed.toModel}
+              </span>
+              {fallbackUsed.promotedPrimary && fallbackUsed.fromModel ? (
+                <span>
+                  {tr(`原主模型：${fallbackUsed.fromModel}`, `Previous: ${fallbackUsed.fromModel}`)}
+                </span>
+              ) : (
+                fallbackUsed.primaryInvalid && (
+                  <span>
+                    {tr(
+                      `主模型${fallbackUsed.fromModel ? ` (${fallbackUsed.fromModel})` : ""} 疑似失效`,
+                      `Primary${fallbackUsed.fromModel ? ` (${fallbackUsed.fromModel})` : ""} appears invalid`,
+                    )}
+                  </span>
+                )
+              )}
+            </span>
+            {fallbackUsed.promotedPrimary && fallbackUsed.fromModel && onPromoteFallbackModel ? (
+              <button
+                type="button"
+                onClick={() =>
+                  void onPromoteFallbackModel(
+                    fallbackUsed.targetHandle,
+                    fallbackUsed.fromModel as string,
+                  )
+                }
+                className="px-2 py-0.5 rounded-md border border-[var(--border)] bg-[var(--bg)] text-[var(--muted)] hover:text-[var(--primary)] hover:border-[var(--primary)] font-medium transition"
+              >
+                {tr("撤回切回原主模型", "Revert to Previous Primary")}
+              </button>
+            ) : (
+              !fallbackUsed.promotedPrimary &&
+              fallbackUsed.primaryInvalid &&
+              onPromoteFallbackModel && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void onPromoteFallbackModel(fallbackUsed.targetHandle, fallbackUsed.toModel)
+                  }
+                  className="px-2 py-0.5 rounded-md border border-[var(--primary)]/40 bg-[var(--primary)]/10 text-[var(--primary)] hover:bg-[var(--primary)]/20 font-medium transition"
+                >
+                  {tr("设为当前主模型", "Set as Primary")}
+                </button>
+              )
+            )}
+          </div>
+        )}
+        {isInvalidTurn && failedTargetHandle && (
+          <div className="pt-2 mt-1.5 border-t border-[#f59e0b]/35 space-y-2 text-[11px]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[#d97706] font-medium">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  {turnOutcome === "account_error"
+                    ? tr("本轮无效 · API 密钥或认证失效（已停止重试）", "Invalid turn · Auth / API Key error")
+                    : turnOutcome === "model_invalid"
+                      ? tr("本轮无效 · 模型失效或额度不足", "Invalid turn · Model unavailable")
+                      : turnOutcome === "timeout"
+                        ? tr("本轮无效 · 执行超时熔断", "Invalid turn · Timed out")
+                        : tr("本轮无效 · 模型繁忙或临时异常", "Invalid turn · Model busy / transient error")}
+                </span>
+                {failedRoleLabel && (
+                  <span className="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--border)] text-[10px] text-[var(--muted)] font-normal">
+                    {failedRoleLabel}
+                  </span>
+                )}
+              </div>
+              {onOpenCollabSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenCollabSettings}
+                  className="inline-flex items-center gap-1 text-[10.5px] text-[var(--muted)] hover:text-[var(--primary)] transition"
+                >
+                  <Settings className="w-3 h-3" />
+                  <span>{tr("容错设置", "Resilience")}</span>
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {hasActivePendingTurn && onRetryPendingTurn && (
+                <button
+                  type="button"
+                  onClick={() => void onRetryPendingTurn(roomId, failedTargetHandle)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[var(--primary)] text-white hover:opacity-90 font-medium transition"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>{tr("重试本轮", "Retry Turn")}</span>
+                </button>
+              )}
+              {onOpenModelPicker && (
+                <button
+                  type="button"
+                  onClick={() => onOpenModelPicker(failedTargetHandle, true)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[var(--primary)]/45 bg-[var(--primary)]/10 text-[var(--primary)] hover:bg-[var(--primary)]/20 font-medium transition"
+                >
+                  <SlidersHorizontal className="w-3 h-3" />
+                  <span>
+                    {hasActivePendingTurn
+                      ? tr("换模型续跑", "Switch Model & Resume")
+                      : tr(`切换 @${failedTargetHandle} 模型`, `Switch @${failedTargetHandle} Model`)}
+                  </span>
+                </button>
+              )}
+              {hasActivePendingTurn &&
+                onTransferPendingTurn &&
+                transferPeerHandles.slice(0, 2).map((peer) => (
+                  <button
+                    key={peer}
+                    type="button"
+                    onClick={() => void onTransferPendingTurn(roomId, failedTargetHandle, peer)}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[var(--border)] bg-[var(--bg)] text-[var(--fg)] hover:border-[var(--primary)] transition"
+                  >
+                    <ArrowRight className="w-3 h-3 text-[var(--primary)]" />
+                    <span>{tr(`转交 @${peer} 接手`, `Hand off to @${peer}`)}</span>
+                  </button>
+                ))}
+            </div>
+            <div className="text-[10px] text-[var(--muted)]">
+              {tr(
+                "已自动隔离本轮失败记录（未推进上下文游标、未污染纪要与后续对话）。",
+                "Isolated from context cursor, rolling summary, and future turns.",
+              )}
+            </div>
+          </div>
+        )}
         {rateLimitTargetHandle && onOpenModelPicker && (
           <div className="pt-1.5 mt-1 border-t border-[var(--border)]/60 flex items-center justify-between gap-2 text-[11px]">
             <span className="text-[var(--muted)]">
@@ -1000,7 +1375,7 @@ export const MessageItem = React.memo(function MessageItem({
             </span>
             <button
               type="button"
-              onClick={() => onOpenModelPicker(rateLimitTargetHandle)}
+              onClick={() => onOpenModelPicker(rateLimitTargetHandle, true)}
               className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-[var(--primary)]/40 bg-[var(--primary)]/10 text-[var(--primary)] hover:bg-[var(--primary)]/20 font-medium transition"
             >
               <SlidersHorizontal className="w-3 h-3" />

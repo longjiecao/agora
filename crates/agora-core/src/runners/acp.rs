@@ -37,8 +37,11 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
 
 const FALLBACK_COST_PER_1K: f64 = 0.001;
-const INIT_TIMEOUT: Duration = Duration::from_secs(30);
-const SESSION_OP_TIMEOUT: Duration = Duration::from_secs(30);
+const INIT_TIMEOUT: Duration = Duration::from_secs(45);
+/// Generous ceiling for `session/new` / `session/load` / `session/resume` so ACP servers that
+/// auto-start a local daemon and discover MCP tools on first boot (e.g. `hermes acp` booting
+/// `hermes gateway`) do not trip a premature 30s kill loop; warm sessions still finish in ~2-3s.
+const SESSION_OP_TIMEOUT: Duration = Duration::from_secs(90);
 const CANCEL_GRACE_TIMEOUT: Duration = Duration::from_secs(5);
 const TIMEOUT_CANCEL_GRACE: Duration = Duration::from_millis(1500);
 const MAX_STDERR_TAIL_BYTES: usize = 8192;
@@ -61,6 +64,13 @@ pub const ACP_PRESETS: &[AcpPreset] = &[
         args: &["acp"],
         display_name: "Antigravity (ACP)",
         resume_method: "resume",
+    },
+    AcpPreset {
+        id: "hermes-acp",
+        bin: "hermes",
+        args: &["acp"],
+        display_name: "Hermes (ACP)",
+        resume_method: "load",
     },
     AcpPreset {
         id: "claude-acp",
@@ -210,6 +220,7 @@ struct ActiveTurnSink {
     tool_steps: usize,
     last_activity: Instant,
     last_activity_label: Option<String>,
+    in_tool_call: bool,
     usage: TurnUsage,
     emitted_thinking: bool,
     current_mode_out: Option<String>,
@@ -224,6 +235,7 @@ impl ActiveTurnSink {
             tool_steps: 0,
             last_activity: Instant::now(),
             last_activity_label: None,
+            in_tool_call: false,
             usage: TurnUsage::default(),
             emitted_thinking: false,
             current_mode_out: None,
@@ -349,7 +361,27 @@ impl AcpConnection {
             }
             Err(_) => {
                 self.pending_rpc.lock().unwrap().remove(&id);
-                Err(anyhow!("{method} 超时 ({}s)", timeout.as_secs()))
+                let tail = self.stderr_snapshot();
+                let tail_hint: String = tail
+                    .lines()
+                    .rev()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+                    .chars()
+                    .take(220)
+                    .collect();
+                if tail_hint.is_empty() {
+                    Err(anyhow!("{method} 超时 ({}s)", timeout.as_secs()))
+                } else {
+                    Err(anyhow!(
+                        "{method} 超时 ({}s；最近日志: {tail_hint})",
+                        timeout.as_secs()
+                    ))
+                }
             }
         }
     }
@@ -519,6 +551,7 @@ fn handle_session_update(params: &Value, sink_lock: &Mutex<Option<ActiveTurnSink
 
     match kind {
         "agent_message_chunk" => {
+            sink.in_tool_call = false;
             let chunk = extract_acp_text(update.get("content"));
             if !chunk.is_empty() {
                 sink.reply_text.push_str(&chunk);
@@ -527,6 +560,7 @@ fn handle_session_update(params: &Value, sink_lock: &Mutex<Option<ActiveTurnSink
             }
         }
         "agent_thought_chunk" => {
+            sink.in_tool_call = false;
             sink.last_activity_label = Some("模型深度思考中".into());
             if !sink.emitted_thinking {
                 sink.emitted_thinking = true;
@@ -559,6 +593,7 @@ fn handle_session_update(params: &Value, sink_lock: &Mutex<Option<ActiveTurnSink
                         .collect()
                 });
             sink.tool_steps += 1;
+            sink.in_tool_call = true;
             sink.last_activity_label = Some(format!("工具 {tool}: {title}"));
             let _ = sink.tx.send(AgentEvent::ToolUse {
                 tool: tool.clone(),
@@ -576,6 +611,18 @@ fn handle_session_update(params: &Value, sink_lock: &Mutex<Option<ActiveTurnSink
                 .and_then(|v| v.as_str())
                 .or_else(|| update.get("title").and_then(|v| v.as_str()))
                 .unwrap_or("tool");
+            let status_lower = status.to_ascii_lowercase();
+            if matches!(
+                status_lower.as_str(),
+                "completed" | "failed" | "cancelled" | "canceled" | "error" | "done"
+            ) {
+                sink.in_tool_call = false;
+            } else if matches!(
+                status_lower.as_str(),
+                "in_progress" | "running" | "pending" | "started"
+            ) {
+                sink.in_tool_call = true;
+            }
             if !status.is_empty() {
                 sink.last_activity_label = Some(format!("工具 {tool} ({status})"));
             }
@@ -1525,7 +1572,14 @@ impl AgentRunner for AcpRunner {
 
             let turn_start = Instant::now();
             let budget_secs = req.run_budget_secs.max(30);
-            let idle_secs = req.idle_timeout_secs.max(30);
+            let idle_secs = req.idle_timeout_secs.max(30).min(budget_secs);
+            let tool_idle_secs = if req.tool_idle_timeout_secs == 0 {
+                crate::models::DEFAULT_TOOL_IDLE_TIMEOUT_SECS
+            } else {
+                req.tool_idle_timeout_secs
+            }
+            .max(idle_secs)
+            .min(budget_secs);
             let budget_deadline = tokio::time::sleep(Duration::from_secs(budget_secs));
             tokio::pin!(budget_deadline);
 
@@ -1537,7 +1591,7 @@ impl AgentRunner for AcpRunner {
                 RpcDropped,
                 Cancelled,
                 BudgetTimeout,
-                IdleTimeout(u64),
+                IdleTimeout(u64, u64),
             }
 
             let outcome = loop {
@@ -1556,15 +1610,18 @@ impl AgentRunner for AcpRunner {
                         break TurnOutcome::BudgetTimeout;
                     }
                     _ = idle_tick.tick() => {
-                        let silent_secs = conn
+                        let (silent_secs, active_limit) = conn
                             .active_turn
                             .lock()
                             .unwrap()
                             .as_ref()
-                            .map(|s| s.last_activity.elapsed().as_secs())
-                            .unwrap_or(0);
-                        if silent_secs >= idle_secs {
-                            break TurnOutcome::IdleTimeout(silent_secs);
+                            .map(|s| {
+                                let lim = if s.in_tool_call { tool_idle_secs } else { idle_secs };
+                                (s.last_activity.elapsed().as_secs(), lim)
+                            })
+                            .unwrap_or((0, idle_secs));
+                        if silent_secs >= active_limit {
+                            break TurnOutcome::IdleTimeout(silent_secs, active_limit);
                         }
                     }
                 }
@@ -1608,17 +1665,19 @@ impl AgentRunner for AcpRunner {
                         }
                     }
                 }
-                TurnOutcome::BudgetTimeout | TurnOutcome::IdleTimeout(_) => {
-                    let is_idle = matches!(outcome, TurnOutcome::IdleTimeout(_));
-                    let silent_secs = match outcome {
-                        TurnOutcome::IdleTimeout(s) => s,
-                        _ => conn
-                            .active_turn
-                            .lock()
-                            .unwrap()
-                            .as_ref()
-                            .map(|s| s.last_activity.elapsed().as_secs())
-                            .unwrap_or(0),
+                TurnOutcome::BudgetTimeout | TurnOutcome::IdleTimeout(_, _) => {
+                    let is_idle = matches!(outcome, TurnOutcome::IdleTimeout(_, _));
+                    let (silent_secs, limit) = match outcome {
+                        TurnOutcome::IdleTimeout(s, lim) => (s, lim),
+                        _ => (
+                            conn.active_turn
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .map(|s| s.last_activity.elapsed().as_secs())
+                                .unwrap_or(0),
+                            budget_secs,
+                        ),
                     };
                     let (steps, last_label) = conn
                         .active_turn
@@ -1638,7 +1697,6 @@ impl AgentRunner for AcpRunner {
                         conn.pending_rpc.lock().unwrap().remove(&prompt_id);
                         let _ = slot_guard.take();
                     }
-                    let limit = if is_idle { idle_secs } else { budget_secs };
                     let msg = format_timeout_error(
                         is_idle,
                         limit,
@@ -1811,6 +1869,11 @@ mod tests {
         assert!(bin2.to_ascii_lowercase().contains("gemini"));
         assert_eq!(args2, vec!["--experimental-acp"]);
         assert_eq!(resume2, "load");
+
+        let (bin_h, args_h, resume_h) = resolve_acp_command(&json!({ "preset": "hermes-acp" }));
+        assert!(bin_h.to_ascii_lowercase().contains("hermes"));
+        assert_eq!(args_h, vec!["acp"]);
+        assert_eq!(resume_h, "load");
 
         let (bin3, args3, _) = resolve_acp_command(&json!({
             "preset": "custom-acp",
@@ -2002,6 +2065,7 @@ for line in sys.stdin:
                 capabilities: json!({}),
                 status: AgentStatus::Idle,
                 last_seen_seq: 0,
+                fallback_models: None,
             },
             room_id: "rm-1".into(),
             chain_id: "ch-1".into(),
@@ -2011,6 +2075,7 @@ for line in sys.stdin:
             max_turns: 4,
             run_budget_secs: 60,
             idle_timeout_secs: 30,
+            tool_idle_timeout_secs: 60,
             anti_sycophancy: false,
             cold_start_fallback_prompt: None,
         };
@@ -2141,6 +2206,7 @@ for line in sys.stdin:
                 capabilities: json!({}),
                 status: AgentStatus::Idle,
                 last_seen_seq: 0,
+                fallback_models: None,
             },
             room_id: "live-rm-1".into(),
             chain_id: "live-ch-1".into(),
@@ -2150,6 +2216,7 @@ for line in sys.stdin:
             max_turns: 4,
             run_budget_secs: 60,
             idle_timeout_secs: 45,
+            tool_idle_timeout_secs: 60,
             anti_sycophancy: false,
             cold_start_fallback_prompt: None,
         };

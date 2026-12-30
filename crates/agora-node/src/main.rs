@@ -561,6 +561,7 @@ async fn main() {
                                     max_turns,
                                     run_budget_secs,
                                     idle_timeout_secs,
+                                    tool_idle_timeout_secs: agora_core::models::DEFAULT_TOOL_IDLE_TIMEOUT_SECS,
                                     anti_sycophancy,
                                     cold_start_fallback_prompt: None,
                                 };

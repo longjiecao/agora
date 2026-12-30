@@ -79,16 +79,50 @@ pub fn default_agy_mcp_config() -> Option<PathBuf> {
         })
 }
 
+/// Resolve Hermes home directory in priority order:
+/// 1. `HERMES_HOME` environment variable (e.g. `G:\Hermes`)
+/// 2. Parent of detected `hermes` binary (`<dir>/bin/hermes(.exe)` -> `<dir>`)
+/// 3. Fallback `~/.hermes`
+pub fn default_hermes_home_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("HERMES_HOME") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_dir() {
+                return p;
+            }
+        }
+    }
+    if let Some(bin) = crate::runners::generic_cli::find_on_path("hermes") {
+        let p = PathBuf::from(bin);
+        if let Some(parent) = p.parent() {
+            let candidate = if parent
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.eq_ignore_ascii_case("bin"))
+                .unwrap_or(false)
+            {
+                parent.parent().unwrap_or(parent)
+            } else {
+                parent
+            };
+            if candidate.join("config.yaml").is_file() || candidate.join("skills").is_dir() {
+                return candidate.to_path_buf();
+            }
+        }
+    }
+    home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".hermes")
+}
+
 pub fn default_hermes_skills_dir() -> PathBuf {
     if let Ok(v) = std::env::var("HERMES_SKILLS_DIR") {
         if !v.trim().is_empty() {
             return PathBuf::from(v);
         }
     }
-    home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".hermes")
-        .join("skills")
+    default_hermes_home_dir().join("skills")
 }
 
 pub fn default_shared_skills_dir() -> PathBuf {
@@ -395,21 +429,28 @@ pub fn save_distilled_skill(name: &str, scope: &str, markdown: &str) -> Result<S
 
 /// Idempotently ensure Agora's `shared-skills` directory is listed under
 /// `skills.external_dirs` in Hermes's `config.yaml` so Hermes sees shared skills
-/// with zero file duplication.
+/// with zero file duplication (supports `HERMES_CONFIG_YAML`, `HERMES_HOME`, and `~/.hermes`).
 pub fn ensure_hermes_external_dir() -> Result<bool> {
-    let cfg_path = std::env::var("HERMES_CONFIG_YAML")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            home_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(".hermes")
-                .join("config.yaml")
-        });
-    if !cfg_path.is_file() {
-        return Ok(false);
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(v) = std::env::var("HERMES_CONFIG_YAML") {
+        if !v.trim().is_empty() {
+            candidates.push(PathBuf::from(v));
+        }
     }
+    let home_cfg = default_hermes_home_dir().join("config.yaml");
+    if !candidates.contains(&home_cfg) {
+        candidates.push(home_cfg);
+    }
+    let dot_cfg = home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".hermes")
+        .join("config.yaml");
+    if !candidates.contains(&dot_cfg) {
+        candidates.push(dot_cfg);
+    }
+    let Some(cfg_path) = candidates.into_iter().find(|p| p.is_file()) else {
+        return Ok(false);
+    };
     let shared_str = default_shared_skills_dir()
         .to_string_lossy()
         .replace('\\', "/");
@@ -450,6 +491,46 @@ pub fn ensure_hermes_external_dir() -> Result<bool> {
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Build a compact read-only catalog index of Agora's `shared-skills` directory (name + 1-line
+/// description + SKILL.md path) so CLI/ACP/HTTP agents without native external-dir mounting
+/// can still discover and read shared skills on demand (R-33).
+pub fn build_shared_skills_catalog_hint(limit: usize) -> Option<String> {
+    let mut shared = Vec::new();
+    scan_skill_dir(&default_shared_skills_dir(), "shared", 2, &mut shared);
+    if shared.is_empty() {
+        return None;
+    }
+    shared.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut lines = Vec::new();
+    for s in shared.into_iter().take(limit.max(1)) {
+        let desc: String = s
+            .description
+            .replace('\n', " ")
+            .trim()
+            .chars()
+            .take(90)
+            .collect();
+        let skill_md = PathBuf::from(&s.canonical_path).join("SKILL.md");
+        if desc.is_empty() {
+            lines.push(format!("- `{}` ({})", s.name, skill_md.to_string_lossy()));
+        } else {
+            lines.push(format!(
+                "- `{}`: {} ({})",
+                s.name,
+                desc,
+                skill_md.to_string_lossy()
+            ));
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "【本机全员共享 Skill 清单（按需读取对应 SKILL.md）】\n{}",
+        lines.join("\n")
+    ))
 }
 
 /// Deterministic 128-bit FNV-1a hex hash of `SKILL.md` content with `\r\n` normalized

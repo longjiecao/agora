@@ -17,6 +17,71 @@ export type MsgType =
   | "verify_report"
   | "merge_result";
 
+export type OnModelSwitchResume = "error_card_only" | "always_auto" | "manual_only";
+export type FallbackPersistence = "turn_only" | "update_primary";
+
+export interface CollabPolicy {
+  on_model_switch_resume: OnModelSwitchResume;
+  fallback_persistence: FallbackPersistence;
+  transient_retry_count: number;
+  auto_review_enabled: boolean;
+  auto_review_rounds: number;
+  auto_review_allow_refresh: boolean;
+  idle_timeout_secs: number;
+  tool_idle_timeout_secs: number;
+  auto_summary_enabled: boolean;
+  auto_summary_agent_handle?: string | null;
+  engine_fallback_models: Record<string, string[]>;
+}
+
+export interface RoomPolicyOverrides {
+  on_model_switch_resume?: OnModelSwitchResume | null;
+  fallback_persistence?: FallbackPersistence | null;
+  transient_retry_count?: number | null;
+  auto_review_enabled?: boolean | null;
+  auto_review_rounds?: number | null;
+  auto_review_allow_refresh?: boolean | null;
+  idle_timeout_secs?: number | null;
+  tool_idle_timeout_secs?: number | null;
+  auto_summary_enabled?: boolean | null;
+  auto_summary_agent_handle?: string | null;
+}
+
+export interface PendingTurnInfo {
+  id: string;
+  room_id: string;
+  agent_handle: string;
+  chain_id: string;
+  outcome: "transient_error" | "model_invalid" | "account_error" | "timeout" | string;
+  error_message: string;
+  failed_model: string | null;
+  role_label: string;
+  created_at: number;
+}
+
+export interface SetAgentModelResult {
+  resumed: boolean;
+  has_pending_turn: boolean;
+}
+
+export interface ContextSummaryOutcome {
+  room: Room;
+  summary: string;
+  mode: "llm" | "fallback" | string;
+  summarizer_handle: string | null;
+  summarizer_model: string | null;
+  message_count: number;
+}
+
+export interface DistillSkillOutcome {
+  name: string;
+  markdown: string;
+  mode: "llm" | "fallback" | string;
+  summarizer_handle: string | null;
+  summarizer_model: string | null;
+  message_count: number;
+}
+
 export interface Room {
   id: string;
   name: string;
@@ -36,6 +101,7 @@ export interface Room {
   verify_command?: string;
   worktree_env_files: string[];
   local_only: boolean;
+  policy_overrides?: RoomPolicyOverrides;
   status: RoomStatus;
   created_at: number;
 }
@@ -55,6 +121,7 @@ export interface Agent {
   capabilities: Record<string, unknown>;
   status: AgentStatus;
   last_seen_seq?: number;
+  fallback_models?: string[] | null;
 }
 
 export interface WorktreeRecord {
@@ -137,6 +204,8 @@ export interface RoomSnapshot {
   online_mcp_handles?: string[];
   mcp_states?: Record<string, "listening" | "working" | "connected" | "offline" | string>;
   queued_messages?: QueuedMessageInfo[];
+  pending_turns?: PendingTurnInfo[];
+  resolved_policy?: CollabPolicy;
 }
 
 export interface CheckpointInfo {

@@ -3,7 +3,7 @@
 //! Hermes CLI workers, Git Worktree lifecycle, and real-time UI broadcasts.
 
 use crate::assets;
-use crate::db::{Db, McpServerRecord, QueuedTurnRecord, SkillRecord};
+use crate::db::{Db, McpServerRecord, PendingTurnRecord, QueuedTurnRecord, SkillRecord};
 use crate::mesh::{MeshFrame, MeshRegistry};
 use crate::models::*;
 use crate::proc::hidden_tokio_command;
@@ -12,13 +12,14 @@ use crate::runners::acp::AcpRunner;
 use crate::runners::generic_cli::GenericCliRunner;
 use crate::runners::hermes::HermesCliRunner;
 use crate::runners::http_openai::HttpOpenAiRunner;
+use crate::turn_classifier::{self, TurnClassification};
 use crate::worktree::{self, CheckpointInfo, MergeOutcome, MergePrecheck, MergeStrategy, WorktreeDiff};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tracing::{error, info, warn};
@@ -39,6 +40,45 @@ pub const COMPACT_TIMEOUT_SECS: u64 = 45;
 pub const COMPACT_INPUT_CHAR_BUDGET: usize = 24_000;
 /// Maximum characters of the deterministic fallback compact summary.
 pub const COMPACT_FALLBACK_CHAR_LIMIT: usize = 1_500;
+
+/// Outcome of an AI-driven public Skill distillation from multi-turn room chat (R-33).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DistillSkillOutcome {
+    pub name: String,
+    pub markdown: String,
+    /// "llm" (sidebar rank #1 runnable CLI/ACP/HTTP) | "fallback" (deterministic template)
+    pub mode: String,
+    pub summarizer_handle: Option<String>,
+    pub summarizer_model: Option<String>,
+    pub message_count: usize,
+}
+
+/// Outcome of an AI-driven room rolling-context summarization (R-32).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextSummaryOutcome {
+    pub room: Room,
+    pub summary: String,
+    /// "llm" (sidebar rank #1 runnable CLI/ACP/HTTP) | "fallback" (deterministic rule extractor)
+    pub mode: String,
+    pub summarizer_handle: Option<String>,
+    pub summarizer_model: Option<String>,
+    pub message_count: usize,
+}
+
+/// RAII re-entry guard for `AgoraHub::summarizing_rooms`.
+struct SummarizeRoomGuard {
+    hub: Arc<AgoraHub>,
+    room_id: String,
+}
+impl Drop for SummarizeRoomGuard {
+    fn drop(&mut self) {
+        self.hub
+            .summarizing_rooms
+            .lock()
+            .unwrap()
+            .remove(&self.room_id);
+    }
+}
 
 /// Outcome of a manual `/compact` call (returned to UI / IPC callers).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,6 +189,56 @@ struct RoundtableWave {
     completed: Vec<(String, String, String)>,
 }
 
+/// Metadata attached when a turn runs via an automatic fallback model (R-31).
+#[derive(Debug, Clone)]
+struct FallbackUsedMeta {
+    from_model: Option<String>,
+    to_model: String,
+    primary_invalid: bool,
+    promoted_primary: bool,
+}
+
+/// Execution continuity metadata carried across auto-retries and fallback model switches (R-31).
+#[derive(Debug, Clone, Default)]
+struct DispatchMeta {
+    retry_attempt: u8,
+    tried_models: Vec<String>,
+    fallback_used: Option<FallbackUsedMeta>,
+    role_label: Option<String>,
+}
+
+/// Parked failed turn awaiting manual Retry, Model Switch, or Peer Transfer (R-31).
+#[derive(Debug, Clone)]
+struct PendingTurn {
+    id: String,
+    room_id: String,
+    agent_handle: String,
+    chain_id: String,
+    prompt: String,
+    image_path: Option<String>,
+    trigger_msg_id: Option<String>,
+    reply_to_id: Option<String>,
+    role_label: String,
+    outcome: TurnOutcome,
+    error_message: String,
+    failed_model: Option<String>,
+    created_at: i64,
+}
+
+/// Tracks continuous Worker-Reviewer auto-review cycles per chain (R-31).
+#[derive(Debug, Clone)]
+struct ReviewLoopState {
+    room_id: String,
+    worker_handle: String,
+    reviewer_handle: String,
+    rounds_in_cycle: u8,
+    total_rounds: u8,
+    last_diff_sig: Option<String>,
+    no_progress_streak: u8,
+}
+
+const REVIEW_HARD_CEILING_ROUNDS: u8 = 12;
+
 pub struct AgoraHub {
     pub db: Arc<Db>,
     pub hermes: Arc<HermesCliRunner>,
@@ -180,8 +270,22 @@ pub struct AgoraHub {
     pending_followups: Mutex<HashMap<String, VecDeque<QueuedTurn>>>,
     /// Active Wave 1 roundtable barriers keyed by `chain_id` (R-21B automatic cross-examination).
     roundtable_waves: Mutex<HashMap<String, RoundtableWave>>,
+    /// Parked failed turns keyed by `"{room_id}:{agent_handle_lower}"` (R-31 failure continuity).
+    pending_turns: Mutex<HashMap<String, PendingTurn>>,
+    /// In-flight backoff retry sleep cancellers keyed by `"{room_id}:{agent_handle_lower}"` with generation token.
+    retry_timers: Mutex<HashMap<String, (u64, watch::Sender<bool>)>>,
+    /// Monotonic generation counter preventing stale cancelled timers from clobbering newer runs.
+    retry_timer_gen: AtomicU64,
+    /// Active Worker-Reviewer auto-review loops keyed by `chain_id` (R-31).
+    review_loops: Mutex<HashMap<String, ReviewLoopState>>,
+    /// Remembers who last reviewed/delegated to `"{room_id}:{worker_handle_lower}"` -> `reviewer_handle_lower`.
+    delegator_by_turn: Mutex<HashMap<String, String>>,
     /// Room-level `/compact` re-entry guard (prevents double-click concurrent compactions).
     compacting_rooms: Mutex<HashSet<String>>,
+    /// Room-level AI rolling-summary re-entry guard (R-32).
+    summarizing_rooms: Mutex<HashSet<String>>,
+    /// Count of valid substantive messages since the last AI rolling summary per room (R-32).
+    substantive_since_summary: Mutex<HashMap<String, usize>>,
     /// Daily soft cost cap in USD (configurable via `AGORA_DAILY_COST_LIMIT`).
     pub daily_cost_limit: f64,
 }
@@ -218,6 +322,60 @@ fn is_boilerplate_line(line: &str) -> bool {
         clean,
         "好的" | "收到" | "明白" | "了解" | "排查完了" | "检查完了" | "开始排查" | "我来看看" | "OK" | "ok"
     )
+}
+
+/// Returns true if `summary` looks like an AI-generated structured summary so 0-token line
+/// slicing won't clobber it while `auto_summary_enabled` is on.
+fn is_ai_structured_summary(summary: &str) -> bool {
+    let t = summary.trim();
+    t.starts_with("### ") || t.starts_with("## ") || t.starts_with("【") || t.contains("【当前目标】")
+}
+
+/// Parse `[propose_rule: ...]` directives from an agent reply, returning `(cleaned_text, rules)`.
+pub fn extract_proposed_rules(text: &str) -> (String, Vec<String>) {
+    let mut rules: Vec<String> = Vec::new();
+    let mut kept_lines: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let rest_opt = if lower.starts_with("[propose_rule:") && trimmed.ends_with(']') {
+            Some(&trimmed[14..trimmed.len() - 1])
+        } else if lower.starts_with("[propose_rule：") && trimmed.ends_with(']') {
+            // `：` is 3 bytes in UTF-8, `[propose_rule` is 13 bytes
+            Some(&trimmed[16..trimmed.len() - 1])
+        } else {
+            None
+        };
+        if let Some(raw_rule) = rest_opt {
+            let clean = raw_rule.trim();
+            if !clean.is_empty() && rules.len() < 3 && !rules.iter().any(|r| r == clean) {
+                rules.push(clean.to_string());
+            }
+            continue;
+        }
+        kept_lines.push(line);
+    }
+    if rules.is_empty() {
+        return (text.to_string(), rules);
+    }
+    (kept_lines.join("\n").trim().to_string(), rules)
+}
+
+/// Parse `[refresh_review_budget]` standalone directive lines and strip them from displayed text.
+pub fn extract_refresh_review_budget(text: &str) -> (String, bool) {
+    let mut found = false;
+    let mut kept: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        if line.trim().eq_ignore_ascii_case("[refresh_review_budget]") {
+            found = true;
+            continue;
+        }
+        kept.push(line);
+    }
+    if !found {
+        return (text.to_string(), false);
+    }
+    (kept.join("\n").trim().to_string(), true)
 }
 
 /// Compact a new human goal or agent reply into a bounded 5-entry room rolling summary (0 extra LLM tokens).
@@ -289,11 +447,73 @@ impl AgoraHub {
             agent_chains: Mutex::new(HashMap::new()),
             pending_followups: Mutex::new(HashMap::new()),
             roundtable_waves: Mutex::new(HashMap::new()),
+            pending_turns: Mutex::new(HashMap::new()),
+            retry_timers: Mutex::new(HashMap::new()),
+            retry_timer_gen: AtomicU64::new(1),
+            review_loops: Mutex::new(HashMap::new()),
+            delegator_by_turn: Mutex::new(HashMap::new()),
             compacting_rooms: Mutex::new(HashSet::new()),
+            summarizing_rooms: Mutex::new(HashSet::new()),
+            substantive_since_summary: Mutex::new(HashMap::new()),
             daily_cost_limit: limit,
         });
         hub.restore_persisted_queues();
+        hub.restore_persisted_pending_turns();
         hub
+    }
+
+    /// Restore persisted failed-turn rescue records on startup so Retry / Switch / Transfer buttons
+    /// remain live across desktop restarts (P1 #6).
+    fn restore_persisted_pending_turns(&self) {
+        let rows = match self.db.list_all_pending_turns() {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("读取持久化挂起失败轮次失败: {e}");
+                return;
+            }
+        };
+        if rows.is_empty() {
+            return;
+        }
+        let mut map = self.pending_turns.lock().unwrap();
+        let count = rows.len();
+        for r in rows {
+            let key = format!("{}:{}", r.room_id, r.agent_handle.to_ascii_lowercase());
+            map.insert(
+                key,
+                PendingTurn {
+                    id: r.id,
+                    room_id: r.room_id,
+                    agent_handle: r.agent_handle,
+                    chain_id: r.chain_id,
+                    prompt: r.prompt,
+                    image_path: r.image_path,
+                    trigger_msg_id: r.trigger_msg_id,
+                    reply_to_id: r.reply_to_id,
+                    role_label: r.role_label,
+                    outcome: TurnOutcome::parse(&r.outcome),
+                    error_message: r.error_message,
+                    failed_model: r.failed_model,
+                    created_at: r.created_at,
+                },
+            );
+        }
+        info!("已恢复 {count} 条挂起失败轮次（跨重启可继续重试或转交）");
+    }
+
+    /// Single guarded helper for mechanical 0-token rolling summary updates (P0 #1).
+    /// NEVER overwrites an AI-structured summary regardless of `auto_summary_enabled`!
+    fn maybe_update_mechanical_summary(&self, room_id: &str, sender: &str, body: &str) {
+        let Ok(Some(cur_room)) = self.db.get_room(room_id) else {
+            return;
+        };
+        if !cur_room.rolling_summary.trim().is_empty()
+            && is_ai_structured_summary(&cur_room.rolling_summary)
+        {
+            return;
+        }
+        let next_sum = update_rolling_summary_text(&cur_room.rolling_summary, sender, body);
+        let _ = self.db.update_room_summary(room_id, &next_sum);
     }
 
     /// Rebuild the in-memory follow-up queue from persisted rows on startup so a crash or
@@ -407,6 +627,7 @@ impl AgoraHub {
             verify_command: String::new(),
             worktree_env_files: vec![".env".to_string(), ".env.local".to_string()],
             local_only: false,
+            policy_overrides: RoomPolicyOverrides::default(),
             status: RoomStatus::Idle,
             created_at: now_ms(),
         };
@@ -454,6 +675,7 @@ impl AgoraHub {
                 capabilities: json!({ "kind": "cli", "harness": h.id }),
                 status: AgentStatus::Idle,
                 last_seen_seq: 0,
+                fallback_models: None,
             });
         }
 
@@ -869,11 +1091,11 @@ impl AgoraHub {
         let mut quoted_count = 0usize;
         let mut history_file_hint = false;
 
-        // 0. User-pinned room background briefing (always respected, never clobbered)
+        // 0. User-pinned room iron rules / hard constraints (always respected, never clobbered)
         if !room.pinned_context.trim().is_empty() {
             let body = Self::format_tiered_body(room.pinned_context.trim(), 1600);
             pinned_chars = body.chars().count();
-            sections.push(format!("【群背景说明（已钉选）】\n{body}"));
+            sections.push(format!("【房间铁律与硬约束（长期有效，严禁违反）】\n{body}"));
         }
 
         // Compaction waterline: messages with `rowid <= compacted_before_seq` are archived
@@ -1110,6 +1332,37 @@ impl AgoraHub {
                         hist_path.to_string_lossy()
                     ));
                 }
+            }
+            // R-33: Expose compact Shared Skills catalog index to local cold-start agents
+            // so even engines without external-dir mounting can discover & read shared skills.
+            if !is_remote {
+                if let Some(catalog) = assets::build_shared_skills_catalog_hint(12) {
+                    sections.push(catalog);
+                }
+            }
+        }
+
+        // R-32 Lightweight Attribution Nudge (scoped strictly AFTER `compacted_before_seq`, P1 #9):
+        // when recent post-compaction substantive messages contain advice from another peer,
+        // add a ~25-char soft reminder encouraging empirical peer-correction.
+        if agent.adapter_type != adapter::MCP_CLIENT {
+            let has_other_peer_history = self
+                .db
+                .list_substantive_messages_after(&room.id, compact_cut, 8)
+                .ok()
+                .map(|recent| {
+                    recent.into_iter().any(|(_, m)| {
+                        m.sender_handle != SENDER_HUMAN
+                            && m.sender_handle != SENDER_SYSTEM
+                            && !m.sender_handle.eq_ignore_ascii_case(&agent.handle)
+                    })
+                })
+                .unwrap_or(false);
+            if has_other_peer_history {
+                sections.push(
+                    "（提示：若本轮实测或查证结果与此前同伴的建议有出入，请在回复末尾顺手 @对应同伴 同步修正。）"
+                        .to_string(),
+                );
             }
         }
 
@@ -1630,9 +1883,7 @@ impl AgoraHub {
                     return;
                 }
                 self.append_room_history(room_id, &msg);
-                let next_sum =
-                    update_rolling_summary_text(&room.rolling_summary, SENDER_HUMAN, &turn.shared.text);
-                let _ = self.db.update_room_summary(room_id, &next_sum);
+                self.maybe_update_mechanical_summary(room_id, SENDER_HUMAN, &turn.shared.text);
                 let _ = self.db.update_room_status(room_id, RoomStatus::Running);
                 self.emit(HubEvent::MessageAdded {
                     room_id: room_id.to_string(),
@@ -1971,8 +2222,7 @@ impl AgoraHub {
         };
         self.db.insert_message(&msg)?;
         self.append_room_history(room_id, &msg);
-        let next_sum = update_rolling_summary_text(&room.rolling_summary, SENDER_HUMAN, text);
-        let _ = self.db.update_room_summary(room_id, &next_sum);
+        self.maybe_update_mechanical_summary(room_id, SENDER_HUMAN, text);
         let fresh_room = self.db.get_room(room_id).ok().flatten().unwrap_or(room);
 
         if idle_targets.is_empty() && busy_targets.is_empty() {
@@ -2124,7 +2374,7 @@ impl AgoraHub {
         trigger_msg_id: Option<&str>,
         reply_to_id: Option<&str>,
     ) {
-        self.dispatch_to_agent_inner(
+        self.dispatch_to_agent_with_meta(
             room,
             agent,
             chain_id,
@@ -2133,6 +2383,7 @@ impl AgoraHub {
             trigger_msg_id,
             reply_to_id,
             false,
+            DispatchMeta::default(),
         );
     }
 
@@ -2147,6 +2398,32 @@ impl AgoraHub {
         trigger_msg_id: Option<&str>,
         reply_to_id: Option<&str>,
         force_preempt: bool,
+    ) {
+        self.dispatch_to_agent_with_meta(
+            room,
+            agent,
+            chain_id,
+            prompt,
+            image_path,
+            trigger_msg_id,
+            reply_to_id,
+            force_preempt,
+            DispatchMeta::default(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_to_agent_with_meta(
+        self: &Arc<Self>,
+        room: &Room,
+        agent: Agent,
+        chain_id: &str,
+        prompt: &str,
+        image_path: Option<String>,
+        trigger_msg_id: Option<&str>,
+        reply_to_id: Option<&str>,
+        force_preempt: bool,
+        meta: DispatchMeta,
     ) {
         if agent.adapter_type == adapter::MCP_CLIENT {
             let cold_limit = room.cold_start_context_limit.clamp(2, 30) as usize;
@@ -2461,6 +2738,14 @@ impl AgoraHub {
             }
         }
 
+        // Clear any previously parked failure or pending retry timer for this agent when a new turn starts.
+        let pt_key = format!("{}:{}", room.id, agent.handle.to_ascii_lowercase());
+        self.pending_turns.lock().unwrap().remove(&pt_key);
+        let _ = self.db.delete_pending_turn(&room.id, &agent.handle);
+        if let Some((_, timer_tx)) = self.retry_timers.lock().unwrap().remove(&pt_key) {
+            let _ = timer_tx.send(true);
+        }
+
         // CLI / Remote / HTTP runner
         let hub = Arc::clone(self);
         let room_clone = room.clone();
@@ -2469,6 +2754,17 @@ impl AgoraHub {
         let trigger_id_owned = trigger_msg_id.map(|s| s.to_string());
         let reply_id_owned = reply_to_id.map(|s| s.to_string());
         let run_id = new_id();
+        let role_label = meta.role_label.clone().unwrap_or_else(|| {
+            if self.roundtable_waves.lock().unwrap().contains_key(&chain_id) {
+                "圆桌第 1 轮".to_string()
+            } else if prompt.starts_with("[圆桌第 2 轮") {
+                "圆桌互评".to_string()
+            } else if prompt.starts_with("[改后自动复检") {
+                "代码复检".to_string()
+            } else {
+                "对话执行".to_string()
+            }
+        });
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let my_steered = Arc::new(AtomicBool::new(false));
         // Register cancel handle & agent-chain synchronously before spawning so an immediate
@@ -2649,6 +2945,7 @@ impl AgoraHub {
                 None
             };
 
+            let resolved_policy = hub.db.resolve_room_policy(&room_clone.id);
             let effective_budget_secs = if room_clone.run_budget_secs == 0 {
                 DEFAULT_RUN_BUDGET_SECS
             } else {
@@ -2660,10 +2957,11 @@ impl AgoraHub {
                 chain_id: chain_id.clone(),
                 cwd: cwd.clone(),
                 prompt: context_prompt,
-                image_path,
+                image_path: image_path.clone(),
                 max_turns: 24,
                 run_budget_secs: effective_budget_secs,
-                idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
+                idle_timeout_secs: resolved_policy.idle_timeout_secs,
+                tool_idle_timeout_secs: resolved_policy.tool_idle_timeout_secs,
                 anti_sycophancy: strict_for_agent,
                 cold_start_fallback_prompt,
             };
@@ -2818,6 +3116,7 @@ impl AgoraHub {
             let mut trace_items: Vec<Value> = Vec::new();
             let mut streamed_text = String::new();
             let mut finished_normally = false;
+            let mut deferred_invalid_turn: Option<TurnClassification> = None;
             let is_current_owner = || {
                 hub.cancels
                     .lock()
@@ -2925,9 +3224,32 @@ impl AgoraHub {
                             }
                             continue;
                         }
+                        // R-31 Turn Validity Classification: catch `exit 0` vendor error dumps
+                        // (e.g. Hermes HTTP 429 / model_not_found) so invalid turns NEVER advance
+                        // `last_seen_seq`, pollute context/summary, or falsely close waves/reviews!
+                        if let Some(cls) = turn_classifier::classify_final_reply_text(&summary) {
+                            warn!(
+                                "@{} 返回内容被识别为无效轮次 ({:?})：{}",
+                                agent.handle,
+                                cls.outcome,
+                                cls.reason.chars().take(160).collect::<String>()
+                            );
+                            deferred_invalid_turn = Some(cls);
+                            if let Some(tid) = remote_task_id.take() {
+                                hub.mesh.remove_task_sink(&tid);
+                            }
+                            if let Some(tx) = remote_done_tx.take() {
+                                let _ = tx.send(());
+                            }
+                            break;
+                        }
+
                         finished_normally = true;
                         // Universal Git-Ref Checkpoint AFTER agent finishes modifying main repo or worktree
                         let mut checkpoint_meta: Option<Value> = None;
+                        let mut changed_files_count: usize = 0;
+                        let mut before_ref_for_review: Option<String> = None;
+                        let mut after_ref_for_review: Option<String> = None;
                         if let Some(ref cp_key) = active_checkpoint_key {
                             let after_ref = worktree::create_checkpoint(
                                 &cwd,
@@ -2939,26 +3261,31 @@ impl AgoraHub {
                             if let (Some(ref b_ref), Some(ref a_ref)) =
                                 (&before_checkpoint_ref, &after_ref)
                             {
-                                let changed_files = worktree::diff_between_refs(&cwd, b_ref, a_ref)
+                                changed_files_count = worktree::diff_between_refs(&cwd, b_ref, a_ref)
                                     .map(|d| d.files.len())
                                     .unwrap_or(0);
+                                before_ref_for_review = Some(b_ref.clone());
+                                after_ref_for_review = Some(a_ref.clone());
                                 checkpoint_meta = Some(json!({
                                     "key": cp_key,
                                     "before_ref": b_ref,
                                     "after_ref": a_ref,
-                                    "changed_files": changed_files,
+                                    "changed_files": changed_files_count,
                                 }));
                             }
                         }
-                        // Auto-update rolling summary for compact cold-start context
-                        if let Ok(Some(cur_room)) = hub.db.get_room(&room_clone.id) {
-                            let next_sum = update_rolling_summary_text(
-                                &cur_room.rolling_summary,
-                                &agent.handle,
-                                &summary,
-                            );
-                            let _ = hub.db.update_room_summary(&room_clone.id, &next_sum);
-                        }
+                        // Extract optional `[propose_rule: ...]` and standalone `[refresh_review_budget]`
+                        // directives cleanly before storing so internal markers never pollute chat bubbles.
+                        let (no_rule_summary, proposed_rules) = extract_proposed_rules(&summary);
+                        let (cleaned_summary, refresh_budget_requested) =
+                            extract_refresh_review_budget(&no_rule_summary);
+                        let summary = if cleaned_summary.is_empty() {
+                            summary
+                        } else {
+                            cleaned_summary
+                        };
+
+                        hub.maybe_update_mechanical_summary(&room_clone.id, &agent.handle, &summary);
 
                         let reply_id = new_id();
                         let valid_chain_id = hub.ensure_valid_chain_id(
@@ -2967,11 +3294,30 @@ impl AgoraHub {
                             Some(chain_id.clone()),
                         );
                         let mut detail_obj = serde_json::Map::new();
+                        detail_obj.insert("turn_outcome".to_string(), json!("valid"));
+                        if !proposed_rules.is_empty() {
+                            detail_obj.insert("proposed_rules".to_string(), json!(proposed_rules));
+                        }
+                        if refresh_budget_requested {
+                            detail_obj.insert("review_budget_refreshed".to_string(), json!(true));
+                        }
                         if !trace_items.is_empty() {
                             detail_obj.insert("trace".to_string(), json!(trace_items));
                         }
                         if let Some(cp_val) = checkpoint_meta {
                             detail_obj.insert("checkpoint".to_string(), cp_val);
+                        }
+                        if let Some(ref fb_meta) = meta.fallback_used {
+                            detail_obj.insert(
+                                "fallback_used".to_string(),
+                                json!({
+                                    "from_model": fb_meta.from_model,
+                                    "to_model": fb_meta.to_model,
+                                    "primary_invalid": fb_meta.primary_invalid,
+                                    "promoted_primary": fb_meta.promoted_primary,
+                                    "target_handle": agent.handle,
+                                }),
+                            );
                         }
                         let msg = Message {
                             id: reply_id.clone(),
@@ -2982,11 +3328,7 @@ impl AgoraHub {
                             msg_type: MsgType::Chat,
                             mentions: mentions.clone(),
                             summary_text: summary.clone(),
-                            detail: if detail_obj.is_empty() {
-                                None
-                            } else {
-                                Some(Value::Object(detail_obj))
-                            },
+                            detail: Some(Value::Object(detail_obj)),
                             is_resolved: false,
                             created_at: now_ms(),
                         };
@@ -3014,10 +3356,12 @@ impl AgoraHub {
                         hub.emit(HubEvent::WorktreeUpdated {
                             room_id: room_clone.id.clone(),
                         });
+                        hub.maybe_trigger_milestone_summary(&room_clone.id);
 
                         // R-21B: If this reply belongs to a Wave 1 roundtable barrier, wait until all
                         // participants finish, then automatically open Wave 2 cross-examination.
-                        // Otherwise route explicit `@mention` debate handoffs via `maybe_auto_handoff`.
+                        // Otherwise check R-31 Autonomous-First Post-Edit Auto-Review Hook before
+                        // routing explicit `@mention` debate handoffs via `maybe_auto_handoff`.
                         if !hub.on_roundtable_wave_reply(
                             &room_clone.id,
                             &valid_chain_id,
@@ -3025,14 +3369,29 @@ impl AgoraHub {
                             &reply_id,
                             &summary,
                         ) {
-                            hub.maybe_auto_handoff(
+                            let handled_by_review = hub.maybe_auto_review_after_edit(
                                 &room_clone.id,
                                 &valid_chain_id,
                                 &agent.handle,
                                 &summary,
                                 &mentions,
                                 Some(&reply_id),
+                                &cwd,
+                                changed_files_count,
+                                before_ref_for_review.as_deref(),
+                                after_ref_for_review.as_deref(),
+                                refresh_budget_requested,
                             );
+                            if !handled_by_review {
+                                hub.maybe_auto_handoff(
+                                    &room_clone.id,
+                                    &valid_chain_id,
+                                    &agent.handle,
+                                    &summary,
+                                    &mentions,
+                                    Some(&reply_id),
+                                );
+                            }
                         }
 
                         // For remote mesh runs, complete immediately so the cancel watcher and sink release cleanly.
@@ -3045,12 +3404,13 @@ impl AgoraHub {
                         }
                     }
                     AgentEvent::Error { message } => {
-                        hub.roundtable_waves.lock().unwrap().remove(&chain_id);
-                        let is_user_abort = message.contains("中止");
+                        let cls = turn_classifier::classify_error_message(&message);
+                        let is_user_abort = cls.outcome == TurnOutcome::Cancelled;
                         if is_user_abort {
+                            hub.roundtable_waves.lock().unwrap().remove(&chain_id);
                             warn!("@{} 任务已中止：{}", agent.handle, message);
                         } else {
-                            error!("@{} 执行异常：{}", agent.handle, message);
+                            error!("@{} 执行异常 ({:?})：{}", agent.handle, cls.outcome, message);
                         }
                         let owning = is_current_owner();
                         // Killing/timing out a Hermes CLI run leaves its local SQLite session in `paused`
@@ -3065,9 +3425,9 @@ impl AgoraHub {
                         // Suppress noisy `[异常] 任务已被用户中止` when cleanly superseded by mid-task steering!
                         if !my_steered.load(Ordering::SeqCst) {
                             let partial = streamed_text.trim();
-                            if !partial.is_empty() {
+                            if !partial.is_empty() && is_user_abort {
                                 // Preserve partial streamed output as a formal message with `interrupted: true`
-                                // so content is NEVER lost when user clicks Stop or on timeout!
+                                // when user explicitly clicks Stop.
                                 let partial_msg = Message {
                                     id: new_id(),
                                     room_id: room_clone.id.clone(),
@@ -3082,21 +3442,23 @@ impl AgoraHub {
                                         "partial": true,
                                         "interrupted": true,
                                         "interrupt_reason": message,
+                                        "turn_outcome": "cancelled",
                                     })),
                                     is_resolved: false,
                                     created_at: now_ms(),
                                 };
                                 let _ = hub.db.insert_message(&partial_msg);
                                 hub.append_room_history(&room_clone.id, &partial_msg);
-                                if owning {
-                                    let _ = hub.db.advance_agent_seen_seq(&agent.id, delivered_seq);
-                                }
                                 hub.emit(HubEvent::MessageAdded {
                                     room_id: room_clone.id.clone(),
                                     message: partial_msg,
                                 });
-                            } else if owning || is_user_abort {
+                            } else if is_user_abort {
                                 let _ = hub.record_system_error(&room_clone.id, &chain_id, &message);
+                            } else if owning {
+                                // Non-abort errors (429 / model invalid / timeout / crash): route into
+                                // R-31 Failure Continuity AFTER cleanup_if_owner releases the active handle!
+                                deferred_invalid_turn = Some(cls);
                             }
                         }
                         if let Some(tid) = remote_task_id.take() {
@@ -3134,10 +3496,24 @@ impl AgoraHub {
                 &agent.handle,
                 finished_normally,
             );
-            // Only the owning run may drain or clear the agent's follow-up queue; a superseded or
-            // already-stopped dying run must NEVER wipe a freshly-started run's queue!
+            // Only the owning run may execute failure recovery or drain the follow-up queue!
             if is_owner {
-                if let Some(turn) = next_turn {
+                if let Some(cls) = deferred_invalid_turn {
+                    hub.handle_invalid_turn_recovery(
+                        &room_clone,
+                        &agent,
+                        &chain_id,
+                        &prompt,
+                        image_path.clone(),
+                        trigger_id_owned.as_deref(),
+                        reply_id_owned.as_deref(),
+                        &role_label,
+                        &meta,
+                        cls,
+                        trace_items,
+                        streamed_text.trim().to_string(),
+                    );
+                } else if let Some(turn) = next_turn {
                     let _ = hub
                         .db
                         .delete_queued_turn(&turn.shared.id, &turn.target_handle);
@@ -3170,6 +3546,865 @@ impl AgoraHub {
             .lock()
             .unwrap()
             .retain(|_, w| w.room_id != room_id);
+    }
+
+    fn clear_review_loops_for_room(&self, room_id: &str) {
+        self.review_loops
+            .lock()
+            .unwrap()
+            .retain(|_, r| r.room_id != room_id);
+        let prefix = format!("{room_id}:");
+        self.delegator_by_turn
+            .lock()
+            .unwrap()
+            .retain(|k, _| !k.starts_with(&prefix));
+    }
+
+    /// List all currently parked failed turns in `room_id` (for RoomSnapshot & UI rescue bars).
+    pub fn list_pending_turns(&self, room_id: &str) -> Vec<PendingTurnInfo> {
+        let mut out: Vec<PendingTurnInfo> = self
+            .pending_turns
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|p| p.room_id == room_id)
+            .map(|p| PendingTurnInfo {
+                id: p.id.clone(),
+                room_id: p.room_id.clone(),
+                agent_handle: p.agent_handle.clone(),
+                chain_id: p.chain_id.clone(),
+                outcome: p.outcome.as_str().to_string(),
+                error_message: p.error_message.clone(),
+                failed_model: p.failed_model.clone(),
+                role_label: p.role_label.clone(),
+                created_at: p.created_at,
+            })
+            .collect();
+        out.sort_by_key(|p| p.created_at);
+        out
+    }
+
+    /// Returns true if `agent_handle` currently has a parked failed turn in `room_id`.
+    pub fn has_pending_turn(&self, room_id: &str, agent_handle: &str) -> bool {
+        let key = format!("{room_id}:{}", agent_handle.trim().to_ascii_lowercase());
+        self.pending_turns.lock().unwrap().contains_key(&key)
+    }
+
+    /// Retry a parked failed turn for `agent_handle` using its latest DB model/config.
+    pub fn retry_pending_turn(
+        self: &Arc<Self>,
+        room_id: &str,
+        agent_handle: &str,
+    ) -> Result<bool> {
+        let key = format!("{room_id}:{}", agent_handle.trim().to_ascii_lowercase());
+        let Some(pt) = self.pending_turns.lock().unwrap().remove(&key) else {
+            return Ok(false);
+        };
+        let _ = self.db.delete_pending_turn(room_id, &pt.agent_handle);
+        let room = self
+            .db
+            .get_room(room_id)?
+            .ok_or_else(|| anyhow!("room not found"))?;
+        let agent = self
+            .db
+            .get_agent_by_handle(room_id, &pt.agent_handle)?
+            .ok_or_else(|| anyhow!("成员 @{} 不存在", pt.agent_handle))?;
+        let _ = self.db.update_room_status(room_id, RoomStatus::Running);
+        self.emit(HubEvent::RoomUpdated {
+            room_id: room_id.to_string(),
+        });
+        info!(
+            "重试挂起轮次 -> @{}（角色：{}，模型：{:?}）",
+            agent.handle, pt.role_label, agent.model
+        );
+        self.dispatch_to_agent_with_meta(
+            &room,
+            agent,
+            &pt.chain_id,
+            &pt.prompt,
+            pt.image_path,
+            pt.trigger_msg_id.as_deref(),
+            pt.reply_to_id.as_deref(),
+            false,
+            DispatchMeta {
+                retry_attempt: 0,
+                tried_models: Vec::new(),
+                fallback_used: None,
+                role_label: Some(pt.role_label),
+            },
+        );
+        Ok(true)
+    }
+
+    /// Transfer a parked failed turn from `from_handle` to another room member `to_handle`.
+    /// Swaps Wave 1 participation seamlessly if the failed turn belonged to an active Roundtable wave.
+    pub fn transfer_pending_turn(
+        self: &Arc<Self>,
+        room_id: &str,
+        from_handle: &str,
+        to_handle: &str,
+    ) -> Result<bool> {
+        let from_lower = from_handle.trim().to_ascii_lowercase();
+        let to_lower = to_handle.trim().to_ascii_lowercase();
+        if from_lower == to_lower {
+            return self.retry_pending_turn(room_id, &from_lower);
+        }
+        let key = format!("{room_id}:{from_lower}");
+        let Some(pt) = self.pending_turns.lock().unwrap().remove(&key) else {
+            return Ok(false);
+        };
+        let _ = self.db.delete_pending_turn(room_id, &pt.agent_handle);
+        let room = self
+            .db
+            .get_room(room_id)?
+            .ok_or_else(|| anyhow!("room not found"))?;
+        let target = self
+            .db
+            .get_agent_by_handle(room_id, &to_lower)?
+            .ok_or_else(|| anyhow!("目标成员 @{to_lower} 不存在"))?;
+
+        // If `from_handle` was part of an active Wave 1 roundtable barrier, swap it cleanly.
+        {
+            let mut waves = self.roundtable_waves.lock().unwrap();
+            if let Some(wave) = waves.get_mut(&pt.chain_id) {
+                let to_already_in = wave
+                    .participants
+                    .iter()
+                    .any(|h| h.eq_ignore_ascii_case(&to_lower));
+                if to_already_in {
+                    wave.participants
+                        .retain(|h| !h.eq_ignore_ascii_case(&from_lower));
+                } else if let Some(slot) = wave
+                    .participants
+                    .iter_mut()
+                    .find(|h| h.eq_ignore_ascii_case(&from_lower))
+                {
+                    *slot = target.handle.clone();
+                }
+            }
+        }
+
+        let _ = self.db.update_room_status(room_id, RoomStatus::Running);
+        let handoff_prompt = format!(
+            "[任务转交接手]\n原执行成员 @{} 因模型异常未能完成本轮（角色：{}），现由你接手处理同一任务：\n\n{}",
+            pt.agent_handle, pt.role_label, pt.prompt
+        );
+        info!(
+            "将 @{} 的挂起轮次转交由 @{} 接手（角色：{}）",
+            pt.agent_handle, target.handle, pt.role_label
+        );
+        self.emit(HubEvent::RoomUpdated {
+            room_id: room_id.to_string(),
+        });
+        self.dispatch_to_agent_with_meta(
+            &room,
+            target,
+            &pt.chain_id,
+            &handoff_prompt,
+            pt.image_path,
+            pt.trigger_msg_id.as_deref(),
+            pt.reply_to_id.as_deref(),
+            false,
+            DispatchMeta {
+                retry_attempt: 0,
+                tried_models: Vec::new(),
+                fallback_used: None,
+                role_label: Some(pt.role_label),
+            },
+        );
+        Ok(true)
+    }
+
+    /// Discard a parked failed turn (and unblock any waiting Wave 1 roundtable barrier).
+    pub fn dismiss_pending_turn(&self, room_id: &str, agent_handle: &str) -> Result<bool> {
+        let lower = agent_handle.trim().to_ascii_lowercase();
+        let key = format!("{room_id}:{lower}");
+        let removed = self.pending_turns.lock().unwrap().remove(&key);
+        let _ = self.db.delete_pending_turn(room_id, &lower);
+        if let Some(pt) = removed {
+            let mut waves = self.roundtable_waves.lock().unwrap();
+            if let Some(wave) = waves.get_mut(&pt.chain_id) {
+                wave.participants
+                    .retain(|h| !h.eq_ignore_ascii_case(&lower));
+                if wave.participants.len() < 2 {
+                    waves.remove(&pt.chain_id);
+                }
+            }
+            self.emit(HubEvent::RoomUpdated {
+                room_id: room_id.to_string(),
+            });
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// R-31 Failure Continuity Pipeline: runs AFTER `cleanup_if_owner` releases the active run
+    /// handle so auto-retry and fallback model takeover never race against `cancels`.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_invalid_turn_recovery(
+        self: &Arc<Self>,
+        room: &Room,
+        agent: &Agent,
+        chain_id: &str,
+        prompt: &str,
+        image_path: Option<String>,
+        trigger_msg_id: Option<&str>,
+        reply_to_id: Option<&str>,
+        role_label: &str,
+        meta: &DispatchMeta,
+        cls: TurnClassification,
+        trace_items: Vec<Value>,
+        partial_text: String,
+    ) {
+        let policy = self.db.resolve_room_policy(&room.id);
+        let latest_agent = self
+            .db
+            .get_agent_by_handle(&room.id, &agent.handle)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| agent.clone());
+        let current_model = agent
+            .model
+            .clone()
+            .or_else(|| latest_agent.model.clone());
+
+        // Branch 1: Automatic backoff retry for transient errors (429 / 503 / network jitter).
+        // `ModelInvalid` skips pointless retries and falls directly to Branch 2 (fallback pool).
+        if cls.outcome == TurnOutcome::TransientError
+            && meta.retry_attempt < policy.transient_retry_count
+        {
+            let next_attempt = meta.retry_attempt + 1;
+            let delay_secs = cls
+                .retry_after_secs
+                .map(|s| s.min(15))
+                .unwrap_or_else(|| if meta.retry_attempt == 0 { 3 } else { 10 });
+            let pt_key = format!("{}:{}", room.id, agent.handle.to_ascii_lowercase());
+            let my_gen = self.retry_timer_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            let (timer_tx, mut timer_rx) = watch::channel(false);
+            if let Some((_, old)) = self
+                .retry_timers
+                .lock()
+                .unwrap()
+                .insert(pt_key.clone(), (my_gen, timer_tx))
+            {
+                let _ = old.send(true);
+            }
+            let _ = self
+                .db
+                .update_agent_status(&agent.id, AgentStatus::Thinking);
+            let _ = self.db.update_room_status(&room.id, RoomStatus::Running);
+            self.emit(HubEvent::AgentStatusChanged {
+                room_id: room.id.clone(),
+                agent_handle: agent.handle.clone(),
+                status: AgentStatus::Thinking,
+                label: format!(
+                    "模型繁忙/异常，{delay_secs}s 后自动重试 ({next_attempt}/{})...",
+                    policy.transient_retry_count
+                ),
+            });
+            warn!(
+                "@{} 遇到瞬时异常，将在 {delay_secs}s 后自动退避重试 ({next_attempt}/{})",
+                agent.handle, policy.transient_retry_count
+            );
+
+            let hub = Arc::clone(self);
+            let room_id = room.id.clone();
+            let handle = agent.handle.clone();
+            let agent_id = agent.id.clone();
+            let chain_owned = chain_id.to_string();
+            let prompt_owned = prompt.to_string();
+            let trigger_owned = trigger_msg_id.map(str::to_string);
+            let reply_owned = reply_to_id.map(str::to_string);
+            let mut next_meta = meta.clone();
+            next_meta.retry_attempt = next_attempt;
+            next_meta.role_label = Some(role_label.to_string());
+            let model_override = agent.model.clone();
+            let cancel_key_check = format!("{}:{}", room.id, agent.handle);
+
+            tokio::spawn(async move {
+                let cancelled = tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(delay_secs)) => false,
+                    _ = timer_rx.changed() => true,
+                };
+                // Generation guard (P0 #3): only remove & flip Idle if WE are still the active timer
+                // and no brand-new run has already started for this agent!
+                let still_owner = {
+                    let mut timers = hub.retry_timers.lock().unwrap();
+                    if timers.get(&pt_key).map(|(g, _)| *g) == Some(my_gen) {
+                        timers.remove(&pt_key);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if cancelled || !still_owner {
+                    if still_owner
+                        && !hub.cancels.lock().unwrap().contains_key(&cancel_key_check)
+                    {
+                        let _ = hub.db.update_agent_status(&agent_id, AgentStatus::Idle);
+                        hub.reconcile_room_status(&room_id);
+                    }
+                    return;
+                }
+                let Ok(Some(fresh_room)) = hub.db.get_room(&room_id) else {
+                    return;
+                };
+                let Ok(Some(mut fresh_agent)) = hub.db.get_agent_by_handle(&room_id, &handle) else {
+                    return;
+                };
+                if next_meta.fallback_used.is_some() {
+                    fresh_agent.model = model_override;
+                }
+                hub.dispatch_to_agent_with_meta(
+                    &fresh_room,
+                    fresh_agent,
+                    &chain_owned,
+                    &prompt_owned,
+                    image_path,
+                    trigger_owned.as_deref(),
+                    reply_owned.as_deref(),
+                    false,
+                    next_meta,
+                );
+            });
+            return;
+        }
+
+        // Branch 2: Automatic fallback model pool takeover (per-room agent override > global engine default).
+        // `AccountError` (401 / invalid API key) intentionally skips this branch and parks immediately!
+        if matches!(
+            cls.outcome,
+            TurnOutcome::TransientError | TurnOutcome::ModelInvalid
+        ) {
+            let mut tried = meta.tried_models.clone();
+            if let Some(ref cm) = current_model {
+                if !tried.iter().any(|x| x == cm) {
+                    tried.push(cm.clone());
+                }
+            }
+            let candidates = self.db.resolve_agent_fallbacks(&latest_agent);
+            if let Some(next_model) = candidates
+                .into_iter()
+                .find(|c| !tried.iter().any(|t| t == c))
+            {
+                let original_primary = meta
+                    .fallback_used
+                    .as_ref()
+                    .and_then(|f| f.from_model.clone())
+                    .or_else(|| latest_agent.model.clone());
+                let primary_invalid = meta
+                    .fallback_used
+                    .as_ref()
+                    .map(|f| f.primary_invalid)
+                    .unwrap_or(cls.outcome == TurnOutcome::ModelInvalid);
+
+                let promoted_primary =
+                    policy.fallback_persistence == FallbackPersistence::UpdatePrimary;
+                if promoted_primary {
+                    let _ = self.db.update_agent_model(
+                        &room.id,
+                        &latest_agent.id,
+                        Some(&next_model),
+                        latest_agent.reasoning.as_deref(),
+                    );
+                }
+
+                let mut next_agent = latest_agent.clone();
+                next_agent.model = Some(next_model.clone());
+                tried.push(next_model.clone());
+
+                warn!(
+                    "@{} 模型不可用（{:?}），自动切换备用模型 `{next_model}` 续跑（策略：{:?}）",
+                    agent.handle, cls.outcome, policy.fallback_persistence
+                );
+                self.emit(HubEvent::AgentStatusChanged {
+                    room_id: room.id.clone(),
+                    agent_handle: agent.handle.clone(),
+                    status: AgentStatus::Thinking,
+                    label: format!("已自动切换备用模型 {next_model} 续跑..."),
+                });
+                self.emit(HubEvent::RoomUpdated {
+                    room_id: room.id.clone(),
+                });
+
+                let fresh_room = self
+                    .db
+                    .get_room(&room.id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| room.clone());
+                self.dispatch_to_agent_with_meta(
+                    &fresh_room,
+                    next_agent,
+                    chain_id,
+                    prompt,
+                    image_path,
+                    trigger_msg_id,
+                    reply_to_id,
+                    false,
+                    DispatchMeta {
+                        retry_attempt: 0,
+                        tried_models: tried,
+                        fallback_used: Some(FallbackUsedMeta {
+                            from_model: original_primary,
+                            to_model: next_model,
+                            primary_invalid,
+                            promoted_primary,
+                        }),
+                        role_label: Some(role_label.to_string()),
+                    },
+                );
+                return;
+            }
+        }
+
+        // Branch 3: Park `PendingTurn` (persisted in SQLite so buttons survive restart!)
+        let pt_id = new_id();
+        let pt_created = now_ms();
+        let pt_key = format!("{}:{}", room.id, agent.handle.to_ascii_lowercase());
+        let pt = PendingTurn {
+            id: pt_id.clone(),
+            room_id: room.id.clone(),
+            agent_handle: agent.handle.clone(),
+            chain_id: chain_id.to_string(),
+            prompt: prompt.to_string(),
+            image_path: image_path.clone(),
+            trigger_msg_id: trigger_msg_id.map(str::to_string),
+            reply_to_id: reply_to_id.map(str::to_string),
+            role_label: role_label.to_string(),
+            outcome: cls.outcome,
+            error_message: cls.reason.clone(),
+            failed_model: current_model.clone(),
+            created_at: pt_created,
+        };
+        let _ = self.db.upsert_pending_turn(&PendingTurnRecord {
+            id: pt.id.clone(),
+            room_id: pt.room_id.clone(),
+            agent_handle: pt.agent_handle.clone(),
+            chain_id: pt.chain_id.clone(),
+            prompt: pt.prompt.clone(),
+            image_path: pt.image_path.clone(),
+            trigger_msg_id: pt.trigger_msg_id.clone(),
+            reply_to_id: pt.reply_to_id.clone(),
+            role_label: pt.role_label.clone(),
+            outcome: pt.outcome.as_str().to_string(),
+            error_message: pt.error_message.clone(),
+            failed_model: pt.failed_model.clone(),
+            created_at: pt.created_at,
+        });
+        self.pending_turns.lock().unwrap().insert(pt_key, pt);
+
+        let headline = match cls.outcome {
+            TurnOutcome::AccountError => "API 密钥或账户认证失效，本轮未完成（已停止重试）",
+            TurnOutcome::ModelInvalid => "模型失效或额度不足，本轮未完成",
+            TurnOutcome::Timeout => "执行超时熔断，本轮未完成",
+            _ => "模型繁忙或临时异常，本轮未完成",
+        };
+        let summary_text = if partial_text.is_empty() {
+            format!("[{headline}] {}", cls.reason)
+        } else {
+            format!(
+                "{partial_text}\n\n---\n[{headline}] {}",
+                cls.reason
+            )
+        };
+        let valid_chain_id =
+            self.resolve_valid_chain_id(&room.id, Some(chain_id.to_string()));
+        let fail_msg = Message {
+            id: new_id(),
+            room_id: room.id.clone(),
+            chain_id: valid_chain_id,
+            reply_to_id: None,
+            sender_handle: agent.handle.clone(),
+            msg_type: MsgType::Chat,
+            mentions: vec![],
+            summary_text,
+            detail: Some(json!({
+                "turn_outcome": cls.outcome.as_str(),
+                "error_message": cls.reason,
+                "failed_model": current_model,
+                "pending_turn_id": pt_id,
+                "target_handle": agent.handle,
+                "role_label": role_label,
+                "retry_attempts_used": meta.retry_attempt,
+                "tried_models": meta.tried_models,
+                "trace": trace_items,
+                "partial": !partial_text.is_empty(),
+            })),
+            is_resolved: false,
+            created_at: now_ms(),
+        };
+        if let Err(e) = self.db.insert_message(&fail_msg) {
+            error!("写入 @{} 失败续跑卡片失败: {e}", agent.handle);
+        }
+        self.emit(HubEvent::MessageAdded {
+            room_id: room.id.clone(),
+            message: fail_msg,
+        });
+        self.emit(HubEvent::RoomUpdated {
+            room_id: room.id.clone(),
+        });
+    }
+
+    /// R-31 Autonomous-First Post-Edit Auto-Review Hook (fused into Roundtable mode).
+    ///
+    /// Rules:
+    /// 1. If the sender is the active Reviewer on `chain_id`, process `[refresh_review_budget]`
+    ///    and close or maintain `review_loops` cleanly, then return `false` so normal `@mention` runs.
+    /// 2. If the sender modified files (`changed_files > 0`) AND ALREADY `@mentioned` another
+    ///    runnable room peer, **back off completely** (autonomy first!) and return `false`.
+    /// 3. ONLY when `changed_files > 0` AND no peer was `@mentioned` AND `policy.auto_review_enabled`
+    ///    AND Roundtable mode AND git repo: deterministically select an independent Reviewer and
+    ///    dispatch the Diff + 0-Token pre-check (with reviewer-refreshable cycle budget & 12-round hard cap).
+    #[allow(clippy::too_many_arguments)]
+    fn maybe_auto_review_after_edit(
+        self: &Arc<Self>,
+        room_id: &str,
+        chain_id: &str,
+        sender: &str,
+        _summary: &str,
+        mentions: &[String],
+        source_msg_id: Option<&str>,
+        cwd: &str,
+        changed_files: usize,
+        before_ref: Option<&str>,
+        after_ref: Option<&str>,
+        refresh_budget_requested: bool,
+    ) -> bool {
+        let Ok(Some(room)) = self.db.get_room(room_id) else {
+            return false;
+        };
+        let Ok(agents) = self.db.list_agents(room_id) else {
+            return false;
+        };
+        let policy = self.db.resolve_room_policy(room_id);
+        let sender_lower = sender.to_ascii_lowercase();
+
+        let is_runnable_peer = |a: &Agent| -> bool {
+            if a.handle.eq_ignore_ascii_case(&sender_lower) {
+                return false;
+            }
+            if a.adapter_type == adapter::MCP_CLIENT {
+                self.has_live_mcp_listener(&a.handle) || self.is_mcp_busy_online(a)
+            } else {
+                true
+            }
+        };
+
+        // Case A: Sender is currently acting as Reviewer for this chain.
+        let is_active_reviewer = {
+            let mut loops = self.review_loops.lock().unwrap();
+            if let Some(st) = loops.get_mut(chain_id) {
+                if st.reviewer_handle.eq_ignore_ascii_case(&sender_lower) {
+                    if policy.auto_review_allow_refresh && refresh_budget_requested {
+                        st.rounds_in_cycle = 0;
+                        info!(
+                            "复检者 @{} 确认有实质推进，已动态刷新改-审轮次预算（累计 {}/{} 轮）",
+                            sender, st.total_rounds, REVIEW_HARD_CEILING_ROUNDS
+                        );
+                    }
+                    let mentions_other_peer = mentions.iter().any(|m| {
+                        agents
+                            .iter()
+                            .any(|a| a.handle.eq_ignore_ascii_case(m) && is_runnable_peer(a))
+                    });
+                    if mentions_other_peer {
+                        // Record reviewer as delegator for the worker it just requested fixes from.
+                        let worker_key = format!("{room_id}:{}", st.worker_handle.to_ascii_lowercase());
+                        self.delegator_by_turn
+                            .lock()
+                            .unwrap()
+                            .insert(worker_key, sender_lower.clone());
+                    } else {
+                        // Reviewer converged / approved without further `@mention` -> close review loop!
+                        loops.remove(chain_id);
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if is_active_reviewer {
+            return false;
+        }
+
+        // Record delegator whenever any peer explicitly `@mentions` another peer in conversation.
+        let explicit_peers: Vec<&Agent> = agents
+            .iter()
+            .filter(|a| {
+                is_runnable_peer(a)
+                    && mentions.iter().any(|m| m.eq_ignore_ascii_case(&a.handle))
+            })
+            .collect();
+        for peer in &explicit_peers {
+            let k = format!("{room_id}:{}", peer.handle.to_ascii_lowercase());
+            self.delegator_by_turn
+                .lock()
+                .unwrap()
+                .insert(k, sender_lower.clone());
+        }
+
+        // Only engage safety-net hook when actual code files changed.
+        if changed_files == 0 {
+            return false;
+        }
+
+        // Autonomous-First Guard: if Worker ALREADY `@mentioned` a peer to inspect/sync, back off!
+        if !explicit_peers.is_empty() {
+            return false;
+        }
+
+        if !policy.auto_review_enabled
+            || room.collab_mode != CollabMode::Peer
+            || room.repo_path.trim().is_empty()
+        {
+            return false;
+        }
+
+        // Deterministic Reviewer Selection:
+        // 1) Active review loop reviewer -> 2) `delegator_by_turn[worker]` -> 3) Recent peer in chain -> 4) Sidebar rank #1 other runnable agent.
+        let preferred_handle: Option<String> = {
+            let from_loop = self
+                .review_loops
+                .lock()
+                .unwrap()
+                .get(chain_id)
+                .map(|s| s.reviewer_handle.clone());
+            let from_delegator = self
+                .delegator_by_turn
+                .lock()
+                .unwrap()
+                .get(&format!("{room_id}:{sender_lower}"))
+                .cloned();
+            from_loop.or(from_delegator)
+        };
+
+        let reviewer = preferred_handle
+            .as_deref()
+            .and_then(|h| {
+                agents
+                    .iter()
+                    .find(|a| a.handle.eq_ignore_ascii_case(h) && is_runnable_peer(a))
+            })
+            .or_else(|| {
+                // Recent substantive peer who spoke in this chain
+                self.db
+                    .list_recent_substantive_messages(room_id, 12)
+                    .ok()
+                    .and_then(|msgs| {
+                        msgs.into_iter().rev().find_map(|(_, m)| {
+                            if m.chain_id.as_deref() == Some(chain_id)
+                                && m.sender_handle != SENDER_HUMAN
+                                && !m.sender_handle.eq_ignore_ascii_case(&sender_lower)
+                            {
+                                agents.iter().find(|a| {
+                                    a.handle.eq_ignore_ascii_case(&m.sender_handle)
+                                        && is_runnable_peer(a)
+                                })
+                            } else {
+                                None
+                            }
+                        })
+                    })
+            })
+            .or_else(|| agents.iter().find(|a| is_runnable_peer(a)))
+            .cloned();
+
+        let Some(reviewer) = reviewer else {
+            return false;
+        };
+
+        // Compute 0-Token mechanical diff pre-check & real content hash between `before_ref` and `after_ref` (P0 #2).
+        let diff_res = match (before_ref, after_ref) {
+            (Some(b), Some(a)) => worktree::diff_between_refs(cwd, b, a).ok(),
+            _ => None,
+        };
+        let (file_list, diff_excerpt, diff_sig) = if let Some(ref d) = diff_res {
+            let files: Vec<String> = d
+                .files
+                .iter()
+                .take(20)
+                .map(|f| format!("- {} (+{} / -{})", f.path, f.additions, f.deletions))
+                .collect();
+            let mut sorted_paths: Vec<&str> = d.files.iter().map(|f| f.path.as_str()).collect();
+            sorted_paths.sort_unstable();
+            let sig_input = format!("{}\n{}", sorted_paths.join("|"), d.unified_diff);
+            let sig = assets::compute_skill_hash(&sig_input)[..16].to_string();
+            let excerpt: String = d.unified_diff.chars().take(3600).collect();
+            (files.join("\n"), excerpt, sig)
+        } else {
+            (format!("- 本轮共改动 {changed_files} 个文件"), String::new(), format!("count:{changed_files}"))
+        };
+
+        // Budget & non-progress guard
+        enum BudgetGate {
+            Proceed { cycle_round: u8, total_round: u8 },
+            CycleCap { cycle_cap: u8, total_round: u8 },
+            HardStop { reason: String },
+        }
+
+        let gate = {
+            let mut loops = self.review_loops.lock().unwrap();
+            let st = loops.entry(chain_id.to_string()).or_insert_with(|| ReviewLoopState {
+                room_id: room_id.to_string(),
+                worker_handle: sender.to_string(),
+                reviewer_handle: reviewer.handle.clone(),
+                rounds_in_cycle: 0,
+                total_rounds: 0,
+                last_diff_sig: None,
+                no_progress_streak: 0,
+            });
+            st.worker_handle = sender.to_string();
+            st.reviewer_handle = reviewer.handle.clone();
+            if st.last_diff_sig.as_deref() == Some(diff_sig.as_str()) {
+                st.no_progress_streak += 1;
+            } else {
+                st.no_progress_streak = 0;
+                st.last_diff_sig = Some(diff_sig.clone());
+            }
+
+            if st.total_rounds >= REVIEW_HARD_CEILING_ROUNDS {
+                BudgetGate::HardStop {
+                    reason: format!(
+                        "改后自动复检已达硬上限（累计 {REVIEW_HARD_CEILING_ROUNDS} 轮），为防止死循环已暂停交由人工裁定。"
+                    ),
+                }
+            } else if st.no_progress_streak >= 2 {
+                BudgetGate::HardStop {
+                    reason: format!(
+                        "检测到 @{} 连续 2 轮代码改动量无明显推进（{}），已暂停自动复检交由人工拍板。",
+                        sender, diff_sig
+                    ),
+                }
+            } else if st.rounds_in_cycle >= policy.auto_review_rounds {
+                BudgetGate::CycleCap {
+                    cycle_cap: policy.auto_review_rounds,
+                    total_round: st.total_rounds,
+                }
+            } else {
+                st.rounds_in_cycle += 1;
+                st.total_rounds += 1;
+                BudgetGate::Proceed {
+                    cycle_round: st.rounds_in_cycle,
+                    total_round: st.total_rounds,
+                }
+            }
+        };
+
+        let review_prompt = format!(
+            "[改后自动复检 · 保底闭环]\n\
+             @{} 刚刚修改了 {changed_files} 个文件并提交回复（未主动指定复检人，引擎按规则自动邀请你做独立复检）。\n\n\
+             【本轮改动清单（0-Token 机械预检）】\n{}\n{}\n\
+             【复检要求】\n\
+             1. 请直接对照改动 Diff / 源码核查是否存在逻辑漏洞、回归风险、漏改项或未验证点；\n\
+             2. 若发现硬伤或必须修复的问题，请在文末明确 `@{}` 要求修复{}；\n\
+             3. 若确认无问题可直接收口，请给出简短通过结论且**不要 `@` 任何人**，讨论将自动结束。",
+            sender,
+            file_list,
+            if diff_excerpt.is_empty() {
+                String::new()
+            } else {
+                format!("\n【Diff 摘录】\n```diff\n{diff_excerpt}\n```\n")
+            },
+            sender,
+            if policy.auto_review_allow_refresh {
+                "（如你确认本轮有实质推进但还需额外改-审轮次，可在回复中附上 `[refresh_review_budget]` 刷新本周期 3 轮预算）"
+            } else {
+                ""
+            }
+        );
+
+        match gate {
+            BudgetGate::Proceed {
+                cycle_round,
+                total_round,
+            } => {
+                info!(
+                    "改后自动复检保底触发：@{} 修改 {} 个文件未 @ 同伴 -> 自动派发 @{} 复检（周期 {}/{} · 累计 {}/{}）",
+                    sender,
+                    changed_files,
+                    reviewer.handle,
+                    cycle_round,
+                    policy.auto_review_rounds,
+                    total_round,
+                    REVIEW_HARD_CEILING_ROUNDS
+                );
+                self.dispatch_to_agent_with_meta(
+                    &room,
+                    reviewer,
+                    chain_id,
+                    &review_prompt,
+                    None,
+                    source_msg_id,
+                    None,
+                    false,
+                    DispatchMeta {
+                        retry_attempt: 0,
+                        tried_models: Vec::new(),
+                        fallback_used: None,
+                        role_label: Some(format!("代码复检 ({cycle_round}/{})", policy.auto_review_rounds)),
+                    },
+                );
+                true
+            }
+            BudgetGate::CycleCap {
+                cycle_cap,
+                total_round,
+            } => {
+                let _ = self.post_decision_card_with_extra(
+                    room_id,
+                    chain_id,
+                    SENDER_SYSTEM,
+                    &format!(
+                        "本周期已连续完成 {cycle_cap} 轮改-审（累计 {total_round}/{REVIEW_HARD_CEILING_ROUNDS} 轮），@{} 仍有新的代码改动（{changed_files} 个文件），是否继续交由 @{} 复检？",
+                        sender, reviewer.handle
+                    ),
+                    vec![
+                        DecisionOption {
+                            id: "extend_review_3".into(),
+                            label: "再续 3 轮复检".into(),
+                            detail: format!("重置本周期计数，立即请 @{} 复检本次改动", reviewer.handle),
+                            recommended: true,
+                        },
+                        DecisionOption {
+                            id: "stop_chain".into(),
+                            label: "到此收口（人工接管）".into(),
+                            detail: "停止自动复检，由人工审阅 Diff 决定下一步".into(),
+                            recommended: false,
+                        },
+                    ],
+                    Some(json!({
+                        "pending_review": {
+                            "reviewer_handle": reviewer.handle,
+                            "prompt": review_prompt,
+                            "source_msg_id": source_msg_id,
+                        }
+                    })),
+                );
+                true
+            }
+            BudgetGate::HardStop { reason } => {
+                let _ = self.post_decision_card_with_extra(
+                    room_id,
+                    chain_id,
+                    SENDER_SYSTEM,
+                    &reason,
+                    vec![
+                        DecisionOption {
+                            id: "stop_chain".into(),
+                            label: "已知晓，人工接管".into(),
+                            detail: "结束当前自动复检循环".into(),
+                            recommended: true,
+                        },
+                    ],
+                    None,
+                );
+                true
+            }
+        }
     }
 
     /// Record a Wave 1 roundtable reply. Returns `true` if the chain belonged to an active
@@ -3678,6 +4913,51 @@ impl AgoraHub {
             self.emit(HubEvent::RoomUpdated {
                 room_id: room_id.to_string(),
             });
+        } else if choice_id == "extend_review_3" {
+            if let Some(st) = self.review_loops.lock().unwrap().get_mut(&orig_chain_id) {
+                st.rounds_in_cycle = 0;
+                st.no_progress_streak = 0;
+            }
+            let _ = self
+                .db
+                .update_chain_status(&orig_chain_id, ChainStatus::Active);
+            if let Some(pr) = orig_msg
+                .as_ref()
+                .and_then(|m| m.detail.as_ref())
+                .and_then(|d| d.get("pending_review"))
+            {
+                let rev_handle = pr
+                    .get("reviewer_handle")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let rev_prompt = pr.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+                let src_id = pr.get("source_msg_id").and_then(|v| v.as_str());
+                if let Ok(Some(reviewer)) = self.db.get_agent_by_handle(room_id, rev_handle) {
+                    let _ = self.db.update_room_status(room_id, RoomStatus::Running);
+                    self.emit(HubEvent::RoomUpdated {
+                        room_id: room_id.to_string(),
+                    });
+                    self.dispatch_to_agent_with_meta(
+                        &room,
+                        reviewer,
+                        &orig_chain_id,
+                        rev_prompt,
+                        None,
+                        src_id,
+                        None,
+                        false,
+                        DispatchMeta {
+                            retry_attempt: 0,
+                            tried_models: Vec::new(),
+                            fallback_used: None,
+                            role_label: Some("代码复检".to_string()),
+                        },
+                    );
+                    return Ok(());
+                }
+            }
+            self.reconcile_room_status(room_id);
+            return Ok(());
         } else if choice_id == "stop_chain" {
             let _ = self
                 .db
@@ -3851,6 +5131,13 @@ impl AgoraHub {
         }
         let dropped_q = self.clear_agent_queue(room_id, &handle_lower);
         self.clear_roundtable_waves_for_room(room_id);
+        let pt_key = format!("{room_id}:{handle_lower}");
+        self.pending_turns.lock().unwrap().remove(&pt_key);
+        let _ = self.db.delete_pending_turn(room_id, &handle_lower);
+        if let Some((_, timer_tx)) = self.retry_timers.lock().unwrap().remove(&pt_key) {
+            let _ = timer_tx.send(true);
+            stopped = true;
+        }
         {
             let mut inbox = self.mcp_inbox.lock().unwrap();
             if let Some(q) = inbox.get_mut(&handle_lower) {
@@ -3911,6 +5198,26 @@ impl AgoraHub {
         }
         let dropped_q = self.clear_room_queues(room_id);
         self.clear_roundtable_waves_for_room(room_id);
+        self.clear_review_loops_for_room(room_id);
+        self.pending_turns
+            .lock()
+            .unwrap()
+            .retain(|k, _| !k.starts_with(&prefix));
+        let _ = self.db.delete_pending_turns_for_room(room_id);
+        {
+            let mut timers = self.retry_timers.lock().unwrap();
+            let tkeys: Vec<String> = timers
+                .keys()
+                .filter(|k| k.starts_with(&prefix))
+                .cloned()
+                .collect();
+            for tk in tkeys {
+                if let Some((_, tx)) = timers.remove(&tk) {
+                    let _ = tx.send(true);
+                    count += 1;
+                }
+            }
+        }
         // Purge queued MCP inbox payloads targeting this room so stale prompts don't fire later.
         {
             let mut inbox = self.mcp_inbox.lock().unwrap();
@@ -4022,6 +5329,18 @@ impl AgoraHub {
             .any(|k| k.starts_with(&prefix))
         {
             return Some("仍有任务正在执行".into());
+        }
+        if self
+            .retry_timers
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|k| k.starts_with(&prefix))
+        {
+            return Some("仍有成员处于自动退避重试倒计时中".into());
+        }
+        if self.summarizing_rooms.lock().unwrap().contains(room_id) {
+            return Some("正在后台整理房间背景纪要".into());
         }
         if self
             .pending_followups
@@ -4193,15 +5512,16 @@ impl AgoraHub {
         })
     }
 
-    /// Pick candidate summarizer members: hosted CLI/ACP/HTTP agents only (excludes
-    /// `mcp_client` external IDE hosts and remote mesh workers). An explicit handle
+    /// Pick candidate AI helper members strictly in **left sidebar order (`sort_order ASC`)**
+    /// (excluding external `mcp_client` IDE hosts and remote mesh workers). An explicit handle
     /// that is missing, MCP-only, remote or not a supported adapter is a hard error.
-    /// Auto ordering: http_openai > non-MCP lead > cli_generic/cli_hermes > cli_acp.
     fn compact_candidates(
         &self,
         room: &Room,
         requested: Option<&str>,
     ) -> Result<Vec<Agent>> {
+        // `db.list_agents` returns members ordered by `sort_order ASC, rowid ASC` —
+        // exact 1:1 match with the user's left sidebar order!
         let agents = self.db.list_agents(&room.id)?;
         let supported = |a: &Agent| {
             matches!(
@@ -4236,34 +5556,152 @@ impl AgoraHub {
                 );
             }
             if is_remote(&agent) {
-                anyhow::bail!("@{} 是远端节点成员，/compact 摘要器仅支持本机托管成员", agent.handle);
+                anyhow::bail!("@{} 是远端节点成员，只读摘要器仅支持本机托管成员", agent.handle);
             }
             if !supported(&agent) {
                 anyhow::bail!("@{} 的适配器类型 {} 不支持作为摘要器", agent.handle, agent.adapter_type);
             }
             return Ok(vec![agent]);
         }
-        let mut candidates: Vec<Agent> = agents
+        // Strictly preserve sidebar `sort_order ASC` — rank #1 runnable member always runs first!
+        let candidates: Vec<Agent> = agents
             .into_iter()
             .filter(|a| supported(a) && !is_remote(a))
             .collect();
-        let lead_id = room.lead_agent_id.clone();
-        let rank = |a: &Agent| -> u8 {
-            if a.adapter_type == adapter::HTTP_OPENAI {
-                0
-            } else if lead_id.as_deref() == Some(a.id.as_str()) {
-                1
-            } else if matches!(
-                a.adapter_type.as_str(),
-                adapter::CLI_GENERIC | adapter::CLI_HERMES
-            ) {
-                2
-            } else {
-                3
-            }
-        };
-        candidates.sort_by_key(rank);
         Ok(candidates)
+    }
+
+    /// Execute one isolated read-only AI helper task (used by `/compact`, AI Context Summary,
+    /// and Shared Skill Distillation) strictly following left sidebar order (`#1 -> #2 -> ...`).
+    /// For each candidate, tries primary model first, then its resolved fallback models.
+    /// Returns `(cleaned_text, used_handle, used_model)` on success.
+    pub(crate) async fn run_isolated_sidebar_ai_task(
+        &self,
+        room: &Room,
+        tag: &str,
+        prompt: &str,
+        requested: Option<&str>,
+        timeout_secs: u64,
+    ) -> Result<Option<(String, String, Option<String>)>> {
+        let candidates = self.compact_candidates(room, requested)?;
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let sandbox = Self::room_sandbox_dir(&room.id);
+        let _ = std::fs::create_dir_all(&sandbox);
+        let isolated_key = format!("__{tag}__:{}", room.id);
+        let per_attempt = std::time::Duration::from_secs(timeout_secs.max(10));
+        // P0 #4: Hard 90s total wall-clock cap across ALL candidates & fallbacks so UI buttons never hang 4-6 min!
+        let total_deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(90);
+
+        for agent in candidates {
+            let mut models_to_try: Vec<Option<String>> = vec![agent.model.clone()];
+            for fb in self.db.resolve_agent_fallbacks(&agent) {
+                if !models_to_try.iter().any(|m| m.as_deref() == Some(fb.as_str())) {
+                    models_to_try.push(Some(fb));
+                }
+            }
+
+            for candidate_model in models_to_try {
+                let remaining = total_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining < std::time::Duration::from_secs(3) {
+                    warn!("旁路任务({tag}) 已达 90s 总墙钟上限，停止继续尝试并安全降级");
+                    self.acp.evict_room(&isolated_key);
+                    return Ok(None);
+                }
+                let attempt_timeout = per_attempt.min(remaining);
+                let attempt_secs = attempt_timeout.as_secs().max(3);
+                let mut isolated = agent.clone();
+                isolated.model = candidate_model.clone();
+                isolated.external_session_id = None;
+                isolated.last_seen_seq = 0;
+                isolated.write_mode = WriteMode::ReadOnly;
+                if let Some(obj) = isolated.adapter_config.as_object_mut() {
+                    obj.remove("node_id");
+                    obj.remove("remote_cwd");
+                }
+                let req = RunRequest {
+                    agent: isolated,
+                    room_id: isolated_key.clone(),
+                    chain_id: isolated_key.clone(),
+                    cwd: sandbox.clone(),
+                    prompt: prompt.to_string(),
+                    image_path: None,
+                    max_turns: 1,
+                    run_budget_secs: attempt_secs,
+                    idle_timeout_secs: attempt_secs,
+                    tool_idle_timeout_secs: attempt_secs,
+                    anti_sycophancy: false,
+                    cold_start_fallback_prompt: None,
+                };
+                let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                let run_handle = match agent.adapter_type.as_str() {
+                    adapter::HTTP_OPENAI => {
+                        let r = self.http_openai.clone();
+                        tokio::spawn(async move { r.run(req, ev_tx, cancel_rx).await })
+                    }
+                    adapter::CLI_GENERIC => {
+                        let r = self.generic_cli.clone();
+                        tokio::spawn(async move { r.run(req, ev_tx, cancel_rx).await })
+                    }
+                    adapter::CLI_ACP => {
+                        let r = self.acp.clone();
+                        tokio::spawn(async move { r.run(req, ev_tx, cancel_rx).await })
+                    }
+                    _ => {
+                        let r = self.hermes.clone();
+                        tokio::spawn(async move { r.run(req, ev_tx, cancel_rx).await })
+                    }
+                };
+                let collected = tokio::time::timeout(attempt_timeout, async {
+                    let mut streamed = String::new();
+                    let mut final_text: Option<String> = None;
+                    while let Some(ev) = ev_rx.recv().await {
+                        match ev {
+                            AgentEvent::TextDelta { text } => streamed.push_str(&text),
+                            AgentEvent::FinalReply { summary, .. } => {
+                                if !summary.trim().is_empty() {
+                                    final_text = Some(summary);
+                                }
+                            }
+                            AgentEvent::Error { message } => return Err(message),
+                            _ => {}
+                        }
+                    }
+                    Ok(final_text.unwrap_or(streamed))
+                })
+                .await;
+                let _ = cancel_tx.send(true);
+                let mut run_handle = run_handle;
+                if tokio::time::timeout(std::time::Duration::from_millis(500), &mut run_handle)
+                    .await
+                    .is_err()
+                {
+                    run_handle.abort();
+                    let _ = run_handle.await;
+                }
+                self.acp.evict_room(&isolated_key);
+
+                if let Ok(Ok(raw)) = collected {
+                    // Reject `exit 0` vendor error dumps (429 / model invalid) and move to next fallback/member!
+                    if turn_classifier::classify_final_reply_text(&raw).is_some() {
+                        warn!(
+                            "旁路任务({tag}) @{} 模型 {:?} 返回无效/限流响应，尝试下一备选",
+                            agent.handle, candidate_model
+                        );
+                        continue;
+                    }
+                    let cleaned = Self::clean_compact_summary_output(&raw);
+                    if cleaned.chars().count() >= 10 {
+                        return Ok(Some((cleaned, agent.handle, candidate_model)));
+                    }
+                }
+            }
+        }
+        self.acp.evict_room(&isolated_key);
+        Ok(None)
     }
 
     /// Execute one isolated read-only summarizer call. Returns `(summary, handle)` on success.
@@ -4273,96 +5711,180 @@ impl AgoraHub {
         prompt: &str,
         requested: Option<&str>,
     ) -> Result<Option<(String, String)>> {
-        let candidates = self.compact_candidates(room, requested)?;
-        if candidates.is_empty() {
-            return Ok(None);
-        }
-        let sandbox = Self::room_sandbox_dir(&room.id);
-        let _ = std::fs::create_dir_all(&sandbox);
-        let compact_key = format!("__compact__:{}", room.id);
-        let deadline = std::time::Duration::from_secs(COMPACT_TIMEOUT_SECS);
-        for agent in candidates {
-            let mut isolated = agent.clone();
-            isolated.external_session_id = None;
-            isolated.last_seen_seq = 0;
-            isolated.write_mode = WriteMode::ReadOnly;
-            if let Some(obj) = isolated.adapter_config.as_object_mut() {
-                obj.remove("node_id");
-                obj.remove("remote_cwd");
-            }
-            let req = RunRequest {
-                agent: isolated,
-                room_id: compact_key.clone(),
-                chain_id: compact_key.clone(),
-                cwd: sandbox.clone(),
-                prompt: prompt.to_string(),
-                image_path: None,
-                max_turns: 1,
-                run_budget_secs: COMPACT_TIMEOUT_SECS,
-                idle_timeout_secs: COMPACT_TIMEOUT_SECS,
-                anti_sycophancy: false,
-                cold_start_fallback_prompt: None,
-            };
-            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-            let (cancel_tx, cancel_rx) = watch::channel(false);
-            let run_handle = match agent.adapter_type.as_str() {
-                adapter::HTTP_OPENAI => {
-                    let r = self.http_openai.clone();
-                    tokio::spawn(async move { r.run(req, ev_tx, cancel_rx).await })
-                }
-                adapter::CLI_GENERIC => {
-                    let r = self.generic_cli.clone();
-                    tokio::spawn(async move { r.run(req, ev_tx, cancel_rx).await })
-                }
-                adapter::CLI_ACP => {
-                    let r = self.acp.clone();
-                    tokio::spawn(async move { r.run(req, ev_tx, cancel_rx).await })
-                }
-                _ => {
-                    let r = self.hermes.clone();
-                    tokio::spawn(async move { r.run(req, ev_tx, cancel_rx).await })
-                }
-            };
-            let collected = tokio::time::timeout(deadline, async {
-                let mut streamed = String::new();
-                let mut final_text: Option<String> = None;
-                while let Some(ev) = ev_rx.recv().await {
-                    match ev {
-                        AgentEvent::TextDelta { text } => streamed.push_str(&text),
-                        AgentEvent::FinalReply { summary, .. } => {
-                            if !summary.trim().is_empty() {
-                                final_text = Some(summary);
-                            }
-                        }
-                        AgentEvent::Error { message } => return Err(message),
-                        _ => {}
-                    }
-                }
-                Ok(final_text.unwrap_or(streamed))
-            })
-            .await;
-            // Stop the child regardless of outcome: give it a 500ms graceful cancel
-            // window so CLI subprocess cleanup runs, then force-abort; ALWAYS evict slot.
-            let _ = cancel_tx.send(true);
-            let mut run_handle = run_handle;
-            if tokio::time::timeout(std::time::Duration::from_millis(500), &mut run_handle)
-                .await
-                .is_err()
-            {
-                run_handle.abort();
-                let _ = run_handle.await;
-            }
-            self.acp.evict_room(&compact_key);
+        Ok(self
+            .run_isolated_sidebar_ai_task(room, "compact", prompt, requested, COMPACT_TIMEOUT_SECS)
+            .await?
+            .map(|(text, handle, _)| (text, handle)))
+    }
 
-            if let Ok(Ok(raw)) = collected {
-                let cleaned = Self::clean_compact_summary_output(&raw);
-                if cleaned.chars().count() >= 10 {
-                    return Ok(Some((cleaned, agent.handle)));
-                }
+    /// R-32: AI-driven rolling background summary strictly following left sidebar member order.
+    /// Replaces mechanical 110-char slicing with structured synthesis while preserving `pinned_context`.
+    pub async fn summarize_room_context(
+        self: &Arc<Self>,
+        room_id: &str,
+        requested_handle: Option<&str>,
+    ) -> Result<ContextSummaryOutcome> {
+        let room = self
+            .db
+            .get_room(room_id)?
+            .ok_or_else(|| anyhow!("房间不存在"))?;
+        {
+            let mut set = self.summarizing_rooms.lock().unwrap();
+            if !set.insert(room_id.to_string()) {
+                anyhow::bail!("该房间正在整理背景纪要，请稍候");
             }
         }
-        self.acp.evict_room(&compact_key);
-        Ok(None)
+        let _guard = SummarizeRoomGuard {
+            hub: Arc::clone(self),
+            room_id: room_id.to_string(),
+        };
+
+        let after = room.compacted_before_seq.max(0);
+        let messages = self
+            .db
+            .list_substantive_messages_after(room_id, after, 30)?;
+        if messages.is_empty() {
+            anyhow::bail!("当前暂无可整理的实质对话内容");
+        }
+        let mut transcript = String::new();
+        for (_, m) in &messages {
+            let excerpt = Self::format_tiered_body(&m.summary_text, 600);
+            transcript.push_str(&format!("- @{}: {}\n", m.sender_handle, excerpt));
+        }
+        let prev_block = if room.rolling_summary.trim().is_empty() {
+            "（暂无旧纪要）".to_string()
+        } else {
+            Self::truncate_chars(room.rolling_summary.trim(), 1200)
+        };
+        let prompt = format!(
+            "你是 Agora 多智能体协作房间的只读纪要整理员。请基于【旧背景纪要】与【近期实质对话】，\
+             提炼一份高信息密度、事实准确的「动态背景纪要」（总字数控制在 500 字以内，使用纯文本/Markdown，不要寒暄）：\n\n\
+             必须包含以下 4 个紧凑小节（无内容则写「无」）：\n\
+             ### 当前目标\n\
+             ### 已定结论\n\
+             ### 最新进展与改动\n\
+             ### 待办与未决\n\n\
+             【旧背景纪要】\n{prev_block}\n\n\
+             【近期实质对话（共 {} 条）】\n{transcript}",
+            messages.len()
+        );
+
+        let (summary, mode, used_handle, used_model) = match self
+            .run_isolated_sidebar_ai_task(&room, "summary", &prompt, requested_handle, 45)
+            .await?
+        {
+            Some((text, handle, model)) => (text, "llm".to_string(), Some(handle), model),
+            None => {
+                let fallback = Self::deterministic_compact_summary(
+                    &room.rolling_summary,
+                    None,
+                    &messages,
+                );
+                (fallback, "fallback".to_string(), None, None)
+            }
+        };
+
+        self.db.update_room_summary(room_id, &summary)?;
+        self.substantive_since_summary
+            .lock()
+            .unwrap()
+            .insert(room_id.to_string(), 0);
+        self.emit(HubEvent::RoomUpdated {
+            room_id: room_id.to_string(),
+        });
+        info!(
+            "房间 {room_id} 背景纪要已刷新（mode={mode}，执行成员={:?}，参考 {} 条消息）",
+            used_handle,
+            messages.len()
+        );
+        let updated_room = self
+            .db
+            .get_room(room_id)?
+            .ok_or_else(|| anyhow!("房间不存在"))?;
+        Ok(ContextSummaryOutcome {
+            room: updated_room,
+            summary,
+            mode,
+            summarizer_handle: used_handle,
+            summarizer_model: used_model,
+            message_count: messages.len(),
+        })
+    }
+
+    /// Background non-blocking milestone trigger: refreshes `rolling_summary` via sidebar rank #1
+    /// runnable member every 6 valid substantive replies when `auto_summary_enabled` is on.
+    fn maybe_trigger_milestone_summary(self: &Arc<Self>, room_id: &str) {
+        let policy = self.db.resolve_room_policy(room_id);
+        if !policy.auto_summary_enabled {
+            return;
+        }
+        let should_fire = {
+            let mut counts = self.substantive_since_summary.lock().unwrap();
+            let c = counts.entry(room_id.to_string()).or_insert(0);
+            *c += 1;
+            if *c >= 6 {
+                *c = 0;
+                true
+            } else {
+                false
+            }
+        };
+        if !should_fire {
+            return;
+        }
+        if self.summarizing_rooms.lock().unwrap().contains(room_id) {
+            return;
+        }
+        let hub = Arc::clone(self);
+        let rid = room_id.to_string();
+        let preferred_handle = policy.auto_summary_agent_handle.clone();
+        tokio::spawn(async move {
+            if let Err(e) = hub
+                .summarize_room_context(&rid, preferred_handle.as_deref())
+                .await
+            {
+                warn!("后台里程碑整理背景纪要跳过 ({rid}): {e}");
+            }
+        });
+    }
+
+    /// R-32: Append a single deduplicated iron rule line into `rooms.pinned_context` without
+    /// overwriting existing pinned rules.
+    pub fn append_room_iron_rule(&self, room_id: &str, rule: &str) -> Result<Room> {
+        let clean = rule.trim().trim_start_matches('-').trim();
+        if clean.is_empty() {
+            anyhow::bail!("铁律内容不能为空");
+        }
+        let room = self
+            .db
+            .get_room(room_id)?
+            .ok_or_else(|| anyhow!("房间不存在"))?;
+        let existing = room.pinned_context.trim();
+        let already_exists = existing.lines().any(|l| {
+            let norm = l.trim().trim_start_matches('-').trim();
+            norm.eq_ignore_ascii_case(clean)
+        });
+        let next_pinned = if already_exists {
+            existing.to_string()
+        } else if existing.is_empty() {
+            format!("- {clean}")
+        } else {
+            format!("{existing}\n- {clean}")
+        };
+        self.db.update_room_context(
+            room_id,
+            &next_pinned,
+            &room.rolling_summary,
+            room.cold_start_context_limit,
+            Some(room.run_budget_secs),
+        )?;
+        self.emit(HubEvent::RoomUpdated {
+            room_id: room_id.to_string(),
+        });
+        info!("已钉入房间铁律 ({room_id}): {clean}");
+        self.db
+            .get_room(room_id)?
+            .ok_or_else(|| anyhow!("房间不存在"))
     }
 
     fn clean_compact_summary_output(raw: &str) -> String {
@@ -5235,6 +6757,7 @@ impl AgoraHub {
                     max_turns,
                     run_budget_secs,
                     idle_timeout_secs,
+                    tool_idle_timeout_secs: DEFAULT_TOOL_IDLE_TIMEOUT_SECS,
                     anti_sycophancy,
                     cold_start_fallback_prompt: None,
                 };
@@ -5327,8 +6850,152 @@ impl AgoraHub {
         Ok((name, md))
     }
 
-    /// Sync local Antigravity + Hermes skills and MCP configs into SQLite registry.
+    /// R-33: Distill multi-turn room collaboration/troubleshooting into a reusable shared `SKILL.md`
+    /// using the top runnable local member strictly in **left sidebar order (`sort_order ASC`)**
+    /// (trying primary model + fallback models in isolated read-only bypass mode).
+    pub async fn distill_room_skill_ai(
+        self: &Arc<Self>,
+        room_id: &str,
+        topic: Option<&str>,
+        requested_handle: Option<&str>,
+    ) -> Result<DistillSkillOutcome> {
+        let room = self
+            .db
+            .get_room(room_id)?
+            .ok_or_else(|| anyhow!("房间不存在"))?;
+        let after = room.compacted_before_seq.max(0);
+        let messages = self
+            .db
+            .list_substantive_messages_after(room_id, after, 35)?;
+        let msg_count = messages.len();
+        let topic_clean = topic.map(str::trim).filter(|s| !s.is_empty());
+
+        let mut transcript = String::new();
+        for (_, m) in &messages {
+            let body = Self::format_tiered_body(&m.summary_text, 900);
+            transcript.push_str(&format!("- @{}: {}\n", m.sender_handle, body));
+        }
+        let iron_rules = if room.pinned_context.trim().is_empty() {
+            "（无）".to_string()
+        } else {
+            Self::truncate_chars(room.pinned_context.trim(), 1200)
+        };
+        let topic_hint = topic_clean
+            .map(|t| format!("\n【用户指定提炼主题】\n{t}\n"))
+            .unwrap_or_default();
+
+        let prompt = format!(
+            "你是 Agora 团队的公共 Skill 提炼专家。请从下方多轮群聊协作与排障记录中，提炼一份**全员可复用**的标准 `SKILL.md`。\n\
+             严格要求：\n\
+             1. 必须以标准 YAML frontmatter 开头：\n\
+                ---\n\
+                name: <简短英文 kebab-case 技能名，如 agora-tauri-build>\n\
+                description: <一句话说明适用场景与触发词>\n\
+                ---\n\
+             2. 正文结构清晰紧凑，包含：## 适用与触发场景、## 标准执行步骤（附真实可运行命令）、## 验证标准与避坑清单。\n\
+             3. 只保留经实证确认的准确做法与铁律，剔除已证伪的弯路和寒暄废话。\n\
+             4. 直接输出完整 `SKILL.md` 原文，不要包多余解释。{topic_hint}\n\
+             【当前房间铁律】\n{iron_rules}\n\n\
+             【近期多轮群聊记录（共 {msg_count} 条）】\n{transcript}"
+        );
+
+        let llm_res = if msg_count > 0 {
+            self.run_isolated_sidebar_ai_task(&room, "distill_skill", &prompt, requested_handle, 60)
+                .await?
+        } else {
+            None
+        };
+
+        if let Some((markdown, handle, model)) = llm_res {
+            let parsed_name = Self::extract_frontmatter_name(&markdown)
+                .or_else(|| {
+                    topic_clean.map(|t| Self::slugify_skill_name(t))
+                })
+                .unwrap_or_else(|| {
+                    let s = Self::slugify_skill_name(&room.name);
+                    if s.is_empty() {
+                        "room-workflow".to_string()
+                    } else {
+                        format!("{s}-workflow")
+                    }
+                });
+            return Ok(DistillSkillOutcome {
+                name: parsed_name,
+                markdown,
+                mode: "llm".to_string(),
+                summarizer_handle: Some(handle),
+                summarizer_model: model,
+                message_count: msg_count,
+            });
+        }
+
+        let (fallback_name, fallback_md) = self.build_room_skill_draft(room_id)?;
+        let final_name = topic_clean
+            .map(Self::slugify_skill_name)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_name);
+        Ok(DistillSkillOutcome {
+            name: final_name,
+            markdown: fallback_md,
+            mode: "fallback".to_string(),
+            summarizer_handle: None,
+            summarizer_model: None,
+            message_count: msg_count,
+        })
+    }
+
+    fn slugify_skill_name(raw: &str) -> String {
+        let s: String = raw
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let mut collapsed = String::new();
+        let mut prev_dash = false;
+        for c in s.trim_matches('-').chars() {
+            if c == '-' {
+                if !prev_dash {
+                    collapsed.push(c);
+                }
+                prev_dash = true;
+            } else {
+                collapsed.push(c);
+                prev_dash = false;
+            }
+        }
+        collapsed.chars().take(48).collect()
+    }
+
+    fn extract_frontmatter_name(md: &str) -> Option<String> {
+        let mut lines = md.lines();
+        if lines.next()?.trim() != "---" {
+            return None;
+        }
+        for line in lines {
+            let t = line.trim();
+            if t == "---" {
+                break;
+            }
+            if let Some(rest) = t.strip_prefix("name:") {
+                let cleaned = rest.trim().trim_matches(['"', '\'']).trim();
+                let slug = Self::slugify_skill_name(cleaned);
+                if !slug.is_empty() {
+                    return Some(slug);
+                }
+            }
+        }
+        None
+    }
+
+    /// Sync local Antigravity + Hermes skills and MCP configs into SQLite registry,
+    /// and idempotently ensure Hermes mounts Agora's `shared-skills` directory.
     pub fn sync_local_assets(&self) -> Result<(Vec<SkillRecord>, Vec<McpServerRecord>)> {
+        let _ = assets::ensure_hermes_external_dir();
         for s in assets::discover_local_skills() {
             let _ = self.db.upsert_skill(&s);
         }
@@ -5650,6 +7317,7 @@ impl AgoraHub {
                             capabilities: json!({ "mcp_client": true }),
                             status: AgentStatus::Idle,
                             last_seen_seq: 0,
+                            fallback_models: None,
                         };
                         let _ = self.db.upsert_agent(&new_agent);
                     }
@@ -5859,11 +7527,7 @@ impl AgoraHub {
                 };
                 self.db.insert_message(&msg)?;
                 self.append_room_history(room_id, &msg);
-                if let Ok(Some(cur_room)) = self.db.get_room(room_id) {
-                    let next_sum =
-                        update_rolling_summary_text(&cur_room.rolling_summary, &sender, content);
-                    let _ = self.db.update_room_summary(room_id, &next_sum);
-                }
+                self.maybe_update_mechanical_summary(room_id, &sender, content);
                 self.touch_mcp_presence(&sender);
                 // Reset MCP sender back to Idle & advance its read watermark
                 if let Ok(Some(sender_agent)) = self.db.get_agent_by_handle(room_id, &sender) {
@@ -6116,6 +7780,7 @@ mod tests {
             capabilities: json!({}),
             status: AgentStatus::Idle,
             last_seen_seq: 0,
+            fallback_models: None,
         };
         hub.db.upsert_agent(&remote_agent).unwrap();
 
@@ -6256,6 +7921,7 @@ mod tests {
             capabilities: json!({}),
             status: AgentStatus::Idle,
             last_seen_seq: 0,
+            fallback_models: None,
         };
         hub.db.upsert_agent(&agy).unwrap();
         let (wait_tx, wait_rx) = oneshot::channel();
@@ -6320,6 +7986,7 @@ mod tests {
             capabilities: json!({}),
             status: AgentStatus::Idle,
             last_seen_seq: 0,
+            fallback_models: None,
         };
         hub.db.upsert_agent(&hermes_draft).unwrap();
         let hermes = hub
@@ -6418,6 +8085,7 @@ mod tests {
             capabilities: json!({}),
             status: AgentStatus::Working, // stale Working in DB, NO live cancel handle!
             last_seen_seq: 0,
+            fallback_models: None,
         };
         hub.db.upsert_agent(&a1).unwrap();
         hub.db
@@ -6468,6 +8136,7 @@ mod tests {
             capabilities: json!({}),
             status: AgentStatus::Working,
             last_seen_seq: 0,
+            fallback_models: None,
         };
         hub.db.upsert_agent(&agy).unwrap();
         hub.db
@@ -6527,6 +8196,7 @@ mod tests {
             capabilities: json!({}),
             status: AgentStatus::Working,
             last_seen_seq: 0,
+            fallback_models: None,
         };
         hub.db.upsert_agent(&agy).unwrap();
         hub.db
@@ -6586,6 +8256,7 @@ mod tests {
             capabilities: json!({}),
             status: AgentStatus::Idle,
             last_seen_seq: 0,
+            fallback_models: None,
         };
         hub.db.upsert_agent(&hermes).unwrap();
         hub.db.advance_agent_seen_seq(&hermes.id, 42).unwrap();
@@ -6628,6 +8299,7 @@ mod tests {
             capabilities: json!({}),
             status: AgentStatus::Idle,
             last_seen_seq: 0,
+            fallback_models: None,
         };
         let peer = Agent {
             id: new_id(),
@@ -6644,6 +8316,7 @@ mod tests {
             capabilities: json!({}),
             status: AgentStatus::Idle,
             last_seen_seq: 0,
+            fallback_models: None,
         };
         hub.db.upsert_agent(&agy).unwrap();
         hub.db.upsert_agent(&peer).unwrap();
@@ -6716,6 +8389,7 @@ mod tests {
             capabilities: json!({}),
             status: AgentStatus::Working,
             last_seen_seq: 0,
+            fallback_models: None,
         };
         let coder = Agent {
             id: new_id(),
@@ -6732,6 +8406,7 @@ mod tests {
             capabilities: json!({}),
             status: AgentStatus::Working,
             last_seen_seq: 0,
+            fallback_models: None,
         };
         hub.db.upsert_agent(&cursor).unwrap();
         hub.db.upsert_agent(&coder).unwrap();
@@ -6831,6 +8506,7 @@ mod tests {
             capabilities: json!({}),
             status: AgentStatus::Idle,
             last_seen_seq: 10,
+            fallback_models: None,
         };
         hub.db.upsert_agent(&generic).unwrap();
         hub.db.advance_agent_seen_seq(&generic.id, 10).unwrap();
@@ -6900,6 +8576,7 @@ mod tests {
             capabilities: json!({}),
             status: AgentStatus::Idle,
             last_seen_seq: 0,
+            fallback_models: None,
         };
         let w1 = make_cli("busy-one", Some("sess-paused-1"));
         let w2 = make_cli("busy-two", Some("sess-2"));
@@ -6918,6 +8595,7 @@ mod tests {
             capabilities: json!({}),
             status: AgentStatus::Idle,
             last_seen_seq: 0,
+            fallback_models: None,
         };
         hub.db.upsert_agent(&w1).unwrap();
         hub.db.upsert_agent(&w2).unwrap();
@@ -7085,6 +8763,7 @@ mod tests {
             status: AgentStatus::Idle,
             // B committed `delivered_seq = seq_q1` (NOT `seq_b1`)!
             last_seen_seq: seq_q1,
+            fallback_models: None,
         };
         hub.db.upsert_agent(&slow_b).unwrap();
         hub.db.update_agent_session(&slow_b.id, Some("sess-b")).unwrap();
@@ -7126,6 +8805,7 @@ mod tests {
             capabilities: json!({}),
             status: AgentStatus::Idle,
             last_seen_seq: 0,
+            fallback_models: None,
         };
         let (ctx_new, _, stats_new) = hub.build_agent_context_with_stats(
             &refreshed_room,
@@ -7200,6 +8880,7 @@ mod tests {
             capabilities: json!({}),
             status: AgentStatus::Working,
             last_seen_seq: 0,
+            fallback_models: None,
         };
         db1.upsert_agent(&hermes).unwrap();
 
@@ -7353,6 +9034,7 @@ mod tests {
             capabilities: json!({ "kind": "gui", "mcp_client": true }),
             status: AgentStatus::Idle,
             last_seen_seq: 0,
+            fallback_models: None,
         })
         .unwrap();
 
@@ -7496,6 +9178,7 @@ mod tests {
             capabilities: json!({ "mcp_client": true }),
             status: AgentStatus::Idle,
             last_seen_seq: 0,
+            fallback_models: None,
         };
         db.upsert_agent(&agy).unwrap();
 
@@ -7597,6 +9280,7 @@ mod tests {
             capabilities: json!({}),
             status: AgentStatus::Idle,
             last_seen_seq: 0,
+            fallback_models: None,
         };
         db.upsert_agent(&agy).unwrap();
 
@@ -7703,6 +9387,7 @@ mod tests {
                 capabilities: json!({}),
                 status: AgentStatus::Idle,
                 last_seen_seq: 0,
+                fallback_models: None,
             })
             .unwrap();
         }
@@ -7779,6 +9464,7 @@ mod tests {
             capabilities: json!({}),
             status: AgentStatus::Idle,
             last_seen_seq: 0,
+            fallback_models: None,
         };
         db.upsert_agent(&agy).unwrap();
 
@@ -7841,6 +9527,7 @@ mod tests {
                 capabilities: json!({}),
                 status: AgentStatus::Idle,
                 last_seen_seq: 0,
+                fallback_models: None,
             })
             .unwrap();
         }
@@ -7961,6 +9648,7 @@ mod compact_tests {
             capabilities: json!({}),
             status: AgentStatus::Idle,
             last_seen_seq: 0,
+            fallback_models: None,
         }
     }
 
@@ -8252,5 +9940,154 @@ UNIQUE_OLD_RAW_BODY_XYZ 仅原文出现的正文",
         assert_eq!(reloaded.external_session_id.as_deref(), Some("keep-sess"));
         assert_eq!(reloaded.last_seen_seq, 42);
         assert!(hub.compacting_rooms.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn extract_proposed_rules_and_append_iron_rule_dedup_work() {
+        let raw = "打包问题已查明。\n[propose_rule: 打包必用 npx tauri build --no-bundle 并核验 assets/index > 0]\n[propose_rule：绝不 taskkill 运行中的 agora-desktop.exe]\n完毕。";
+        let (cleaned, rules) = extract_proposed_rules(raw);
+        assert_eq!(cleaned, "打包问题已查明。\n完毕。");
+        assert_eq!(rules.len(), 2);
+        assert_eq!(
+            rules[0],
+            "打包必用 npx tauri build --no-bundle 并核验 assets/index > 0"
+        );
+        assert_eq!(rules[1], "绝不 taskkill 运行中的 agora-desktop.exe");
+
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let hub = AgoraHub::new(db);
+        let room = fresh_room(&hub, "rules-room");
+        let r1 = hub
+            .append_room_iron_rule(&room.id, "打包必用 npx tauri build --no-bundle")
+            .unwrap();
+        assert_eq!(r1.pinned_context, "- 打包必用 npx tauri build --no-bundle");
+        // Duplicate rule must NOT be appended twice
+        let r2 = hub
+            .append_room_iron_rule(&room.id, "- 打包必用 npx tauri build --no-bundle")
+            .unwrap();
+        assert_eq!(r2.pinned_context, "- 打包必用 npx tauri build --no-bundle");
+        let r3 = hub
+            .append_room_iron_rule(&room.id, "绝不 taskkill 运行中的 exe")
+            .unwrap();
+        assert_eq!(
+            r3.pinned_context,
+            "- 打包必用 npx tauri build --no-bundle\n- 绝不 taskkill 运行中的 exe"
+        );
+    }
+
+    #[test]
+    fn sidebar_order_candidates_strictly_follow_sort_order() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let hub = AgoraHub::new(db);
+        let room = fresh_room(&hub, "sidebar-order-room");
+        let acp_agent = make_agent(&room.id, "agy-acp", adapter::CLI_ACP);
+        let hermes_agent = make_agent(&room.id, "hermes", adapter::CLI_HERMES);
+        let openai_agent = make_agent(&room.id, "api-bot", adapter::HTTP_OPENAI);
+        let mcp_agent = make_agent(&room.id, "agy", adapter::MCP_CLIENT);
+        hub.db.upsert_agent(&acp_agent).unwrap();
+        hub.db.upsert_agent(&hermes_agent).unwrap();
+        hub.db.upsert_agent(&openai_agent).unwrap();
+        hub.db.upsert_agent(&mcp_agent).unwrap();
+
+        // Put `agy-acp` at #1, `hermes` at #2, `api-bot` at #3, `agy` (MCP) at #4.
+        hub.db
+            .reorder_agents(
+                &room.id,
+                &[
+                    acp_agent.id.clone(),
+                    hermes_agent.id.clone(),
+                    openai_agent.id.clone(),
+                    mcp_agent.id.clone(),
+                ],
+            )
+            .unwrap();
+        let r = hub.db.get_room(&room.id).unwrap().unwrap();
+        let cands = hub.compact_candidates(&r, None).unwrap();
+        let handles: Vec<&str> = cands.iter().map(|a| a.handle.as_str()).collect();
+        // MUST strictly preserve sidebar order (`agy-acp` > `hermes` > `api-bot`), skipping MCP!
+        assert_eq!(handles, vec!["agy-acp", "hermes", "api-bot"]);
+
+        // Now drag `hermes` to #1 -> candidate #1 must immediately flip to `hermes`!
+        hub.db
+            .reorder_agents(
+                &room.id,
+                &[
+                    hermes_agent.id.clone(),
+                    acp_agent.id.clone(),
+                    openai_agent.id.clone(),
+                    mcp_agent.id.clone(),
+                ],
+            )
+            .unwrap();
+        let r2 = hub.db.get_room(&room.id).unwrap().unwrap();
+        let cands2 = hub.compact_candidates(&r2, None).unwrap();
+        let handles2: Vec<&str> = cands2.iter().map(|a| a.handle.as_str()).collect();
+        assert_eq!(handles2, vec!["hermes", "agy-acp", "api-bot"]);
+    }
+
+    #[test]
+    fn distill_skill_extracts_frontmatter_name_and_slugifies() {
+        let md = "---\nname: Agora Tauri Build!\ndescription: Always use npx tauri build --no-bundle\n---\n\n# Steps\n";
+        assert_eq!(
+            AgoraHub::extract_frontmatter_name(md).as_deref(),
+            Some("agora-tauri-build")
+        );
+        assert_eq!(
+            AgoraHub::slugify_skill_name("  My__Cool   Skill!! "),
+            "my__cool-skill"
+        );
+    }
+
+    #[test]
+    fn p0_ai_summary_immune_refresh_budget_stripped_and_pending_turns_restored_on_restart() {
+        // 1. Standalone `[refresh_review_budget]` stripped, inline mention NOT falsely triggered!
+        let (clean1, hit1) =
+            extract_refresh_review_budget("本轮修复有明显推进。\n[refresh_review_budget]\n请 @hermes 继续补测。");
+        assert!(hit1);
+        assert_eq!(clean1, "本轮修复有明显推进。\n请 @hermes 继续补测。");
+        let (clean2, hit2) =
+            extract_refresh_review_budget("我们讨论了 [refresh_review_budget] 的解析逻辑，无需刷新。");
+        assert!(!hit2);
+        assert!(clean2.contains("[refresh_review_budget]"));
+
+        // 2. AI-structured rolling_summary is NEVER overwritten even when `auto_summary_enabled == false`!
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let hub = AgoraHub::new(Arc::clone(&db));
+        let room = fresh_room(&hub, "p0-guard-room");
+        let ai_sum = "### 当前目标\n修复 P0 审校问题\n### 已定结论\n使用 SQL 层过滤";
+        db.update_room_summary(&room.id, ai_sum).unwrap();
+        db.update_room_policy_overrides(
+            &room.id,
+            &RoomPolicyOverrides {
+                auto_summary_enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        hub.maybe_update_mechanical_summary(&room.id, SENDER_HUMAN, "新增一句测试消息");
+        assert_eq!(db.get_room(&room.id).unwrap().unwrap().rolling_summary, ai_sum);
+
+        // 3. Persisted `pending_turns` survive restart into a brand-new `AgoraHub::new(db)`!
+        db.upsert_pending_turn(&PendingTurnRecord {
+            id: "pt-restart-1".into(),
+            room_id: room.id.clone(),
+            agent_handle: "hermes".into(),
+            chain_id: "ch-r1".into(),
+            prompt: "continue task".into(),
+            image_path: None,
+            trigger_msg_id: None,
+            reply_to_id: None,
+            role_label: "对话执行".into(),
+            outcome: "transient_error".into(),
+            error_message: "504".into(),
+            failed_model: Some("glm-5.4".into()),
+            created_at: 12345,
+        })
+        .unwrap();
+        let hub_restarted = AgoraHub::new(Arc::clone(&db));
+        let restored = hub_restarted.list_pending_turns(&room.id);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].id, "pt-restart-1");
+        assert!(hub_restarted.has_pending_turn(&room.id, "hermes"));
     }
 }

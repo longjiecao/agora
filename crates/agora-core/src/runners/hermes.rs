@@ -696,10 +696,18 @@ impl AgentRunner for HermesCliRunner {
                 }
                 .max(1)
                 .min(hard_budget_secs);
+                let tool_idle_limit_secs = if req.tool_idle_timeout_secs == 0 {
+                    crate::models::DEFAULT_TOOL_IDLE_TIMEOUT_SECS
+                } else {
+                    req.tool_idle_timeout_secs
+                }
+                .max(idle_limit_secs)
+                .min(hard_budget_secs);
                 let started_at = tokio::time::Instant::now();
                 let mut last_activity_at = started_at;
                 let mut tool_steps: usize = 0;
                 let mut last_activity_label: Option<String> = None;
+                let mut in_tool_call = false;
 
                 let hard_deadline =
                     tokio::time::sleep(std::time::Duration::from_secs(hard_budget_secs));
@@ -738,9 +746,14 @@ impl AgentRunner for HermesCliRunner {
                             let _ = child.kill().await;
                             let is_idle = started_at.elapsed()
                                 < std::time::Duration::from_secs(hard_budget_secs);
+                            let active_idle_limit = if in_tool_call {
+                                tool_idle_limit_secs
+                            } else {
+                                idle_limit_secs
+                            };
                             let msg = crate::runner::format_timeout_error(
                                 is_idle,
-                                if is_idle { idle_limit_secs } else { hard_budget_secs },
+                                if is_idle { active_idle_limit } else { hard_budget_secs },
                                 started_at.elapsed().as_secs(),
                                 tool_steps,
                                 last_activity_label.as_deref(),
@@ -748,7 +761,8 @@ impl AgentRunner for HermesCliRunner {
                             );
                             tracing::error!(
                                 agent = %req.agent.handle,
-                                idle_limit_secs,
+                                idle_limit_secs = active_idle_limit,
+                                in_tool_call,
                                 hard_budget_secs,
                                 tool_steps,
                                 last_activity = %last_activity_label.as_deref().unwrap_or("等待模型首个响应"),
@@ -772,9 +786,14 @@ impl AgentRunner for HermesCliRunner {
                                 Ok(Some(line)) => {
                                     if !line.trim().is_empty() {
                                         last_activity_at = tokio::time::Instant::now();
+                                        let active_limit = if in_tool_call {
+                                            tool_idle_limit_secs
+                                        } else {
+                                            idle_limit_secs
+                                        };
                                         idle_deadline.as_mut().reset(
                                             last_activity_at
-                                                + std::time::Duration::from_secs(idle_limit_secs),
+                                                + std::time::Duration::from_secs(active_limit),
                                         );
                                     }
                                     match parse_stream_json_line(&line) {
@@ -783,12 +802,18 @@ impl AgentRunner for HermesCliRunner {
                                         }
                                         StreamLine::ToolUse { tool, summary } => {
                                             tool_steps += 1;
+                                            in_tool_call = true;
+                                            idle_deadline.as_mut().reset(
+                                                last_activity_at
+                                                    + std::time::Duration::from_secs(tool_idle_limit_secs),
+                                            );
                                             let short: String = summary.chars().take(60).collect();
                                             last_activity_label = Some(format!("[{tool}] {short}"));
                                             let _ = tx.send(AgentEvent::ToolUse { tool, summary });
                                         }
                                         StreamLine::ToolError { key, message } => {
                                             tool_steps += 1;
+                                            in_tool_call = false;
                                             let short: String = message.chars().take(60).collect();
                                             last_activity_label = Some(format!("[error] {short}"));
                                             let count = error_counts.entry(key).or_insert(0);
@@ -826,6 +851,7 @@ impl AgentRunner for HermesCliRunner {
                                             }
                                         }
                                         StreamLine::TextDelta(t) => {
+                                            in_tool_call = false;
                                             if last_activity_label.is_none() {
                                                 last_activity_label = Some("流式输出文本中".to_string());
                                             }

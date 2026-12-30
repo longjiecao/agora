@@ -13,10 +13,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
-    adapter, new_id, now_ms, Agent, AgentStatus, Artifact, ArtifactRevision, AuthorizedPeerInfo,
-    ChainStatus, CollabMode, DispatchPlan, MeshSettings, Message, MsgType, RemoteNodeProfile,
-    Room, RoomStatus, TurnChain, UsageEntry, UsageSummary, VerifyStatus, WorktreeRecord,
-    WorktreeStatus, WriteMode,
+    adapter, canonical_engine_key, new_id, now_ms, Agent, AgentStatus, Artifact, ArtifactRevision,
+    AuthorizedPeerInfo, ChainStatus, CollabMode, CollabPolicy, DispatchPlan, MeshSettings,
+    Message, MsgType, RemoteNodeProfile, Room, RoomPolicyOverrides, RoomStatus, TurnChain,
+    UsageEntry, UsageSummary, VerifyStatus, WorktreeRecord, WorktreeStatus, WriteMode,
 };
 
 /// A thread-safe SQLite database handle.
@@ -45,6 +45,24 @@ pub struct McpServerRecord {
     pub enabled: bool,
 }
 
+/// A persisted parked failed turn (survives app restart so rescue card buttons never die).
+#[derive(Debug, Clone)]
+pub struct PendingTurnRecord {
+    pub id: String,
+    pub room_id: String,
+    pub agent_handle: String,
+    pub chain_id: String,
+    pub prompt: String,
+    pub image_path: Option<String>,
+    pub trigger_msg_id: Option<String>,
+    pub reply_to_id: Option<String>,
+    pub role_label: String,
+    pub outcome: String,
+    pub error_message: String,
+    pub failed_model: Option<String>,
+    pub created_at: i64,
+}
+
 /// A persisted follow-up queued behind a busy agent (survives app restart).
 #[derive(Debug, Clone)]
 pub struct QueuedTurnRecord {
@@ -67,10 +85,10 @@ pub struct QueuedTurnRecord {
 const ROOM_COLS: &str = "id, name, repo_path, base_branch, collab_mode, lead_agent_id, \
      max_auto_hops, anti_sycophancy, roundtable_all, rolling_summary, pinned_context, \
      compact_summary, compacted_before_seq, cold_start_context_limit, \
-     run_budget_secs, verify_command, worktree_env_files, local_only, status, created_at";
+     run_budget_secs, verify_command, worktree_env_files, local_only, policy_overrides_json, status, created_at";
 const AGENT_COLS: &str = "id, room_id, handle, display_name, adapter_type, model, reasoning, \
      write_mode, system_prompt, external_session_id, adapter_config_json, capabilities_json, status, \
-     last_seen_seq";
+     last_seen_seq, fallback_models_json";
 const WORKTREE_COLS: &str = "id, room_id, agent_id, branch_name, worktree_path, base_commit, \
      verify_status, verify_summary_json, status, created_at";
 const CHAIN_COLS: &str = "id, room_id, root_message_id, auto_hops, status, pending_plan_json, \
@@ -100,6 +118,9 @@ fn json_or_default<T: serde::de::DeserializeOwned + Default>(raw: &str) -> T {
 
 fn room_from_row(row: &rusqlite::Row) -> rusqlite::Result<Room> {
     let env: String = row.get("worktree_env_files")?;
+    let overrides_raw: String = row
+        .get::<_, String>("policy_overrides_json")
+        .unwrap_or_else(|_| "{}".to_string());
     Ok(Room {
         id: row.get("id")?,
         name: row.get("name")?,
@@ -126,6 +147,7 @@ fn room_from_row(row: &rusqlite::Row) -> rusqlite::Result<Room> {
         verify_command: row.get::<_, String>("verify_command").unwrap_or_default(),
         worktree_env_files: json_or_default(&env),
         local_only: row.get("local_only")?,
+        policy_overrides: json_or_default(&overrides_raw),
         status: RoomStatus::parse(&row.get::<_, String>("status")?),
         created_at: row.get("created_at")?,
     })
@@ -134,6 +156,7 @@ fn room_from_row(row: &rusqlite::Row) -> rusqlite::Result<Room> {
 fn agent_from_row(row: &rusqlite::Row) -> rusqlite::Result<Agent> {
     let cfg: String = row.get("adapter_config_json")?;
     let caps: String = row.get("capabilities_json")?;
+    let fb_raw: Option<String> = row.get::<_, Option<String>>("fallback_models_json").unwrap_or(None);
     Ok(Agent {
         id: row.get("id")?,
         room_id: row.get("room_id")?,
@@ -149,6 +172,7 @@ fn agent_from_row(row: &rusqlite::Row) -> rusqlite::Result<Agent> {
         capabilities: json_or_default(&caps),
         status: AgentStatus::parse(&row.get::<_, String>("status")?),
         last_seen_seq: row.get::<_, i64>("last_seen_seq").unwrap_or(0),
+        fallback_models: opt_json(fb_raw),
     })
 }
 
@@ -625,7 +649,44 @@ impl Db {
             );
 
             CREATE INDEX IF NOT EXISTS idx_artifacts_room ON artifacts(room_id, pinned DESC, updated_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_artifact_revisions_art ON artifact_revisions(artifact_id, version DESC);",
+            CREATE INDEX IF NOT EXISTS idx_artifact_revisions_art ON artifact_revisions(artifact_id, version DESC);
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key        TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS pending_turns (
+                id             TEXT NOT NULL,
+                room_id        TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+                agent_handle   TEXT NOT NULL,
+                chain_id       TEXT NOT NULL,
+                prompt         TEXT NOT NULL,
+                image_path     TEXT,
+                trigger_msg_id TEXT,
+                reply_to_id    TEXT,
+                role_label     TEXT NOT NULL,
+                outcome        TEXT NOT NULL,
+                error_message  TEXT NOT NULL,
+                failed_model   TEXT,
+                created_at     INTEGER NOT NULL,
+                PRIMARY KEY (room_id, agent_handle)
+            );
+            CREATE INDEX IF NOT EXISTS idx_pending_turns_room ON pending_turns(room_id, created_at ASC);",
+        )?;
+        // R-31: Two-tier collaboration & resilience policy overrides (global -> room -> agent)
+        Self::ensure_column(
+            &conn,
+            "rooms",
+            "policy_overrides_json",
+            "ALTER TABLE rooms ADD COLUMN policy_overrides_json TEXT NOT NULL DEFAULT '{}'",
+        )?;
+        Self::ensure_column(
+            &conn,
+            "agents",
+            "fallback_models_json",
+            "ALTER TABLE agents ADD COLUMN fallback_models_json TEXT",
         )?;
         Ok(())
     }
@@ -668,8 +729,8 @@ impl Db {
                                 max_auto_hops, anti_sycophancy, roundtable_all, rolling_summary, pinned_context,
                                 compact_summary, compacted_before_seq,
                                 cold_start_context_limit, run_budget_secs, verify_command,
-                                worktree_env_files, local_only, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                                worktree_env_files, local_only, policy_overrides_json, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             params![
                 room.id,
                 room.name,
@@ -689,6 +750,7 @@ impl Db {
                 room.verify_command,
                 to_json(&room.worktree_env_files)?,
                 room.local_only,
+                to_json(&room.policy_overrides)?,
                 room.status.as_str(),
                 room.created_at,
             ],
@@ -762,6 +824,125 @@ impl Db {
             params![room_id, roundtable_all],
         )?;
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Two-tier Collaboration & Resilience Policies (R-31)
+    // -----------------------------------------------------------------------
+
+    pub fn get_collab_policy_defaults(&self) -> Result<CollabPolicy> {
+        let conn = self.conn()?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM app_settings WHERE key = 'collab_policy_defaults'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let parsed: CollabPolicy = raw
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        Ok(parsed.sanitized())
+    }
+
+    pub fn set_collab_policy_defaults(&self, policy: &CollabPolicy) -> Result<()> {
+        let clean = policy.clone().sanitized();
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO app_settings (key, value_json, updated_at)
+             VALUES ('collab_policy_defaults', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET
+                 value_json = excluded.value_json,
+                 updated_at = excluded.updated_at",
+            params![to_json(&clean)?, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_room_policy_overrides(
+        &self,
+        room_id: &str,
+        overrides: &RoomPolicyOverrides,
+    ) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE rooms SET policy_overrides_json = ?2 WHERE id = ?1",
+            params![room_id, to_json(overrides)?],
+        )?;
+        Ok(())
+    }
+
+    /// Resolve effective policy for `room_id`: Global Defaults -> Room Overrides.
+    pub fn resolve_room_policy(&self, room_id: &str) -> CollabPolicy {
+        let defaults = self.get_collab_policy_defaults().unwrap_or_default();
+        if let Ok(Some(room)) = self.get_room(room_id) {
+            defaults.apply_overrides(&room.policy_overrides)
+        } else {
+            defaults
+        }
+    }
+
+    /// Update an agent's per-room fallback model chain:
+    /// - `None` = inherit global engine fallback defaults;
+    /// - `Some(vec![])` = explicitly disable fallback for this agent in this room;
+    /// - `Some(vec![...])` = ordered room-specific fallback models (capped at 3).
+    pub fn update_agent_fallback_models(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+        fallbacks: Option<Vec<String>>,
+    ) -> Result<()> {
+        let serialized: Option<String> = match fallbacks {
+            None => None,
+            Some(list) => {
+                let mut dedup: Vec<String> = Vec::new();
+                for item in list {
+                    let t = item.trim();
+                    if !t.is_empty() && !dedup.iter().any(|x| x == t) {
+                        dedup.push(t.to_string());
+                        if dedup.len() >= 3 {
+                            break;
+                        }
+                    }
+                }
+                Some(to_json(&dedup)?)
+            }
+        };
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE agents SET fallback_models_json = ?3 WHERE id = ?1 AND room_id = ?2",
+            params![agent_id, room_id, serialized],
+        )?;
+        Ok(())
+    }
+
+    /// Resolve ordered fallback models for `agent` (per-room agent override > global engine default),
+    /// excluding the agent's current primary model.
+    pub fn resolve_agent_fallbacks(&self, agent: &Agent) -> Vec<String> {
+        let raw = match &agent.fallback_models {
+            Some(custom) => custom.clone(),
+            None => {
+                let defaults = self.get_collab_policy_defaults().unwrap_or_default();
+                let key = canonical_engine_key(&agent.adapter_type, &agent.adapter_config);
+                defaults
+                    .engine_fallback_models
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_default()
+            }
+        };
+        let primary = agent.model.as_deref().map(str::trim).unwrap_or("");
+        let mut out = Vec::new();
+        for m in raw {
+            let t = m.trim();
+            if !t.is_empty() && t != primary && !out.iter().any(|x| x == t) {
+                out.push(t.to_string());
+                if out.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     pub fn update_room_repo_path(
@@ -918,6 +1099,7 @@ impl Db {
             capabilities: serde_json::json!({}),
             status: AgentStatus::Idle,
             last_seen_seq: 0,
+            fallback_models: None,
         };
 
         // `@agy` is the lead agent (referenced by rooms.lead_agent_id).
@@ -1013,11 +1195,15 @@ impl Db {
     /// conflict — use the dedicated update methods for those.
     pub fn upsert_agent(&self, agent: &Agent) -> Result<()> {
         let conn = self.conn()?;
+        let fb_json = match &agent.fallback_models {
+            Some(v) => Some(to_json(v)?),
+            None => None,
+        };
         conn.execute(
             "INSERT INTO agents (id, room_id, handle, display_name, adapter_type, model,
                                  reasoning, write_mode, system_prompt, external_session_id,
-                                 adapter_config_json, capabilities_json, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                                 adapter_config_json, capabilities_json, status, fallback_models_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(room_id, handle) DO UPDATE SET
                  display_name = excluded.display_name,
                  adapter_type = excluded.adapter_type,
@@ -1041,6 +1227,7 @@ impl Db {
                 to_json(&agent.adapter_config)?,
                 to_json(&agent.capabilities)?,
                 agent.status.as_str(),
+                fb_json,
             ],
         )?;
         Ok(())
@@ -1450,9 +1637,28 @@ impl Db {
         Ok(seq)
     }
 
+    /// Returns true if a message represents an invalid/failed turn (`transient_error`,
+    /// `model_invalid`, `account_error`, `timeout`, `cancelled`) that must NEVER pollute future context.
+    pub fn is_invalid_turn_message(msg: &Message) -> bool {
+        let Some(outcome) = msg
+            .detail
+            .as_ref()
+            .and_then(|d| d.get("turn_outcome"))
+            .and_then(|v| v.as_str())
+        else {
+            return false;
+        };
+        matches!(
+            outcome,
+            "transient_error" | "model_invalid" | "account_error" | "timeout" | "cancelled"
+        )
+    }
+
+    const SQL_EXCLUDE_INVALID_TURN: &'static str =
+        " AND (detail_json IS NULL OR COALESCE(json_extract(detail_json, '$.turn_outcome'), 'valid') NOT IN ('transient_error', 'model_invalid', 'account_error', 'timeout', 'cancelled'))";
+
     /// Strictly ordered unread delta messages (`rowid > after_seq`), filtering out
-    /// transient UI `status_capsule` noise. When more than `limit` unread exist,
-    /// returns the latest `limit` messages in chronological (ascending) order.
+    /// transient UI `status_capsule` noise and invalid failed turns directly in SQL before `LIMIT`.
     pub fn list_messages_after_seq(
         &self,
         room_id: &str,
@@ -1460,23 +1666,27 @@ impl Db {
         limit: usize,
     ) -> Result<Vec<(i64, Message)>> {
         let conn = self.conn()?;
-        let mut stmt = conn.prepare(&format!(
+        let sql = format!(
             "SELECT rowid AS _seq, {MESSAGE_COLS} FROM messages
-             WHERE room_id = ?1 AND rowid > ?2 AND msg_type != 'status_capsule'
-             ORDER BY rowid DESC LIMIT ?3"
-        ))?;
-        let mut rows = stmt
+             WHERE room_id = ?1 AND rowid > ?2 AND msg_type != 'status_capsule'{}
+             ORDER BY rowid DESC LIMIT ?3",
+            Self::SQL_EXCLUDE_INVALID_TURN
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows: Vec<(i64, Message)> = stmt
             .query_map(params![room_id, after_seq, limit], |row| {
                 Ok((row.get::<_, i64>("_seq")?, message_from_row(row)?))
             })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|(_, m)| !Self::is_invalid_turn_message(m))
+            .collect();
         rows.reverse();
         Ok(rows)
     }
 
-    /// Recent substantive messages strictly after `after_seq` (excluding `status_capsule`
-    /// and `@system` noise) in chronological order. Used by `/compact` and post-compaction
-    /// cold-start / MCP context injection so pre-waterline originals are never re-injected.
+    /// Recent substantive messages strictly after `after_seq` (excluding `status_capsule`,
+    /// `@system` noise, and invalid failed turns in SQL before `LIMIT`) in chronological order.
     pub fn list_substantive_messages_after(
         &self,
         room_id: &str,
@@ -1484,39 +1694,142 @@ impl Db {
         limit: usize,
     ) -> Result<Vec<(i64, Message)>> {
         let conn = self.conn()?;
-        let mut stmt = conn.prepare(&format!(
+        let sql = format!(
             "SELECT rowid AS _seq, {MESSAGE_COLS} FROM messages
-             WHERE room_id = ?1 AND rowid > ?2 AND msg_type != 'status_capsule' AND sender_handle != 'system'
-             ORDER BY rowid DESC LIMIT ?3"
-        ))?;
-        let mut rows = stmt
+             WHERE room_id = ?1 AND rowid > ?2 AND msg_type != 'status_capsule' AND sender_handle != 'system'{}
+             ORDER BY rowid DESC LIMIT ?3",
+            Self::SQL_EXCLUDE_INVALID_TURN
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows: Vec<(i64, Message)> = stmt
             .query_map(params![room_id, after_seq, limit], |row| {
                 Ok((row.get::<_, i64>("_seq")?, message_from_row(row)?))
             })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|(_, m)| !Self::is_invalid_turn_message(m))
+            .collect();
         rows.reverse();
         Ok(rows)
     }
 
-    /// Recent substantive messages (excluding `status_capsule` and `@system` noise) in chronological order,
-    /// used for cold-start or stateless API agents.
+    /// Recent substantive messages (excluding `status_capsule`, `@system` noise, and invalid failed turns
+    /// directly in SQL before `LIMIT`) in chronological order.
     pub fn list_recent_substantive_messages(
         &self,
         room_id: &str,
         limit: usize,
     ) -> Result<Vec<(i64, Message)>> {
         let conn = self.conn()?;
-        let mut stmt = conn.prepare(&format!(
+        let sql = format!(
             "SELECT rowid AS _seq, {MESSAGE_COLS} FROM messages
-             WHERE room_id = ?1 AND msg_type != 'status_capsule' AND sender_handle != 'system'
-             ORDER BY rowid DESC LIMIT ?2"
-        ))?;
-        let mut rows = stmt
+             WHERE room_id = ?1 AND msg_type != 'status_capsule' AND sender_handle != 'system'{}
+             ORDER BY rowid DESC LIMIT ?2",
+            Self::SQL_EXCLUDE_INVALID_TURN
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows: Vec<(i64, Message)> = stmt
             .query_map(params![room_id, limit], |row| {
                 Ok((row.get::<_, i64>("_seq")?, message_from_row(row)?))
             })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|(_, m)| !Self::is_invalid_turn_message(m))
+            .collect();
         rows.reverse();
+        Ok(rows)
+    }
+
+    // -----------------------------------------------------------------------
+    // Persisted Pending Failed Turns (P1 #6: survive restart, no dead buttons)
+    // -----------------------------------------------------------------------
+
+    pub fn upsert_pending_turn(&self, rec: &PendingTurnRecord) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO pending_turns (
+                 id, room_id, agent_handle, chain_id, prompt, image_path,
+                 trigger_msg_id, reply_to_id, role_label, outcome,
+                 error_message, failed_model, created_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(room_id, agent_handle) DO UPDATE SET
+                 id = excluded.id,
+                 chain_id = excluded.chain_id,
+                 prompt = excluded.prompt,
+                 image_path = excluded.image_path,
+                 trigger_msg_id = excluded.trigger_msg_id,
+                 reply_to_id = excluded.reply_to_id,
+                 role_label = excluded.role_label,
+                 outcome = excluded.outcome,
+                 error_message = excluded.error_message,
+                 failed_model = excluded.failed_model,
+                 created_at = excluded.created_at",
+            params![
+                rec.id,
+                rec.room_id,
+                rec.agent_handle.to_ascii_lowercase(),
+                rec.chain_id,
+                rec.prompt,
+                rec.image_path.as_deref(),
+                rec.trigger_msg_id.as_deref(),
+                rec.reply_to_id.as_deref(),
+                rec.role_label,
+                rec.outcome,
+                rec.error_message,
+                rec.failed_model.as_deref(),
+                rec.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_pending_turn(&self, room_id: &str, agent_handle: &str) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "DELETE FROM pending_turns WHERE room_id = ?1 AND agent_handle = ?2",
+            params![room_id, agent_handle.trim().to_ascii_lowercase()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_pending_turns_for_room(&self, room_id: &str) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "DELETE FROM pending_turns WHERE room_id = ?1",
+            params![room_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_all_pending_turns(&self) -> Result<Vec<PendingTurnRecord>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, room_id, agent_handle, chain_id, prompt, image_path,
+                    trigger_msg_id, reply_to_id, role_label, outcome,
+                    error_message, failed_model, created_at
+             FROM pending_turns
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(PendingTurnRecord {
+                    id: row.get(0)?,
+                    room_id: row.get(1)?,
+                    agent_handle: row.get(2)?,
+                    chain_id: row.get(3)?,
+                    prompt: row.get(4)?,
+                    image_path: row.get(5)?,
+                    trigger_msg_id: row.get(6)?,
+                    reply_to_id: row.get(7)?,
+                    role_label: row.get(8)?,
+                    outcome: row.get(9)?,
+                    error_message: row.get(10)?,
+                    failed_model: row.get(11)?,
+                    created_at: row.get(12)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -2474,6 +2787,7 @@ mod tests {
             verify_command: String::new(),
             worktree_env_files: vec![".env".to_string()],
             local_only: false,
+            policy_overrides: RoomPolicyOverrides::default(),
             status: RoomStatus::Idle,
             created_at: now_ms(),
         }
@@ -2912,6 +3226,7 @@ mod tests {
             verify_command: String::new(),
             worktree_env_files: vec![],
             local_only: false,
+            policy_overrides: RoomPolicyOverrides::default(),
             status: RoomStatus::Idle,
             created_at: now_ms(),
         };
@@ -2931,6 +3246,7 @@ mod tests {
             capabilities: serde_json::json!({}),
             status: AgentStatus::Idle,
             last_seen_seq: 0,
+            fallback_models: None,
         };
         db.upsert_agent(&mk("a1", "agy-cli")).unwrap();
         db.upsert_agent(&mk("a2", "hermes")).unwrap();
@@ -2957,5 +3273,174 @@ mod tests {
         assert_eq!(a1.reasoning.as_deref(), Some("high"));
         assert_eq!(a1.external_session_id.as_deref(), Some("live-acp-sid"));
         assert_eq!(a1.last_seen_seq, 42);
+    }
+
+    #[test]
+    fn two_tier_policy_fallbacks_and_invalid_turn_context_exclusion() {
+        let db = Db::open_in_memory().unwrap();
+        let room = test_room();
+        db.create_room(&room).unwrap();
+
+        // 1. Set global policy defaults + engine fallback pool
+        let mut defaults = CollabPolicy::default();
+        defaults.transient_retry_count = 3;
+        defaults.on_model_switch_resume = crate::models::OnModelSwitchResume::AlwaysAuto;
+        defaults.engine_fallback_models.insert(
+            "hermes".into(),
+            vec!["glm-5.4".into(), "minimax-m4".into(), "glm-5.4".into()],
+        );
+        db.set_collab_policy_defaults(&defaults).unwrap();
+
+        // 2. Room inherits global defaults, then overrides selectively
+        let resolved_before = db.resolve_room_policy(&room.id);
+        assert_eq!(resolved_before.transient_retry_count, 3);
+        assert_eq!(
+            resolved_before.on_model_switch_resume,
+            crate::models::OnModelSwitchResume::AlwaysAuto
+        );
+        assert_eq!(
+            resolved_before.engine_fallback_models.get("hermes").unwrap(),
+            &vec!["glm-5.4".to_string(), "minimax-m4".to_string()]
+        );
+
+        let ov = RoomPolicyOverrides {
+            transient_retry_count: Some(1),
+            auto_review_enabled: Some(false),
+            ..Default::default()
+        };
+        db.update_room_policy_overrides(&room.id, &ov).unwrap();
+        let resolved_after = db.resolve_room_policy(&room.id);
+        assert_eq!(resolved_after.transient_retry_count, 1);
+        assert!(!resolved_after.auto_review_enabled);
+        // Unoverridden field still inherits global
+        assert_eq!(
+            resolved_after.on_model_switch_resume,
+            crate::models::OnModelSwitchResume::AlwaysAuto
+        );
+
+        // 3. Per-agent fallback inheritance vs custom vs explicit disable
+        let mut ag = Agent {
+            id: "ag-fb".into(),
+            room_id: room.id.clone(),
+            handle: "hermes".into(),
+            display_name: "Hermes".into(),
+            adapter_type: adapter::CLI_HERMES.into(),
+            model: Some("glm-5.4".into()),
+            reasoning: None,
+            write_mode: WriteMode::Direct,
+            system_prompt: String::new(),
+            external_session_id: None,
+            adapter_config: serde_json::json!({}),
+            capabilities: serde_json::json!({}),
+            status: AgentStatus::Idle,
+            last_seen_seq: 0,
+            fallback_models: None,
+        };
+        db.upsert_agent(&ag).unwrap();
+        // Primary is glm-5.4 -> excluded from inherited global fallbacks!
+        assert_eq!(db.resolve_agent_fallbacks(&ag), vec!["minimax-m4".to_string()]);
+
+        // Custom per-room override
+        db.update_agent_fallback_models(
+            &room.id,
+            &ag.id,
+            Some(vec!["deepseek-v4-pro".into(), "kimi-k3.1-pro".into()]),
+        )
+        .unwrap();
+        ag = db.get_agent_by_handle(&room.id, "hermes").unwrap().unwrap();
+        assert_eq!(
+            db.resolve_agent_fallbacks(&ag),
+            vec!["deepseek-v4-pro".to_string(), "kimi-k3.1-pro".to_string()]
+        );
+
+        // Explicit empty Vec disables fallback even when global defaults exist
+        db.update_agent_fallback_models(&room.id, &ag.id, Some(vec![]))
+            .unwrap();
+        ag = db.get_agent_by_handle(&room.id, "hermes").unwrap().unwrap();
+        assert!(db.resolve_agent_fallbacks(&ag).is_empty());
+
+        // 4. Invalid turns must be excluded from context queries (list_messages_after_seq & substantive)
+        let mut m_ok = test_message(&room.id, "hermes", MsgType::Chat, 100, false);
+        m_ok.summary_text = "Valid reply".into();
+        m_ok.detail = Some(serde_json::json!({ "turn_outcome": "valid" }));
+        db.insert_message(&m_ok).unwrap();
+
+        let mut m_fail = test_message(&room.id, "hermes", MsgType::Chat, 200, false);
+        m_fail.summary_text = "HTTP 429 Model busy".into();
+        m_fail.detail = Some(serde_json::json!({ "turn_outcome": "transient_error" }));
+        db.insert_message(&m_fail).unwrap();
+
+        let after = db.list_messages_after_seq(&room.id, 0, 20).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].1.id, m_ok.id);
+
+        let sub = db.list_recent_substantive_messages(&room.id, 20).unwrap();
+        assert_eq!(sub.len(), 1);
+        assert_eq!(sub[0].1.id, m_ok.id);
+    }
+
+    #[test]
+    fn sql_invalid_turn_filter_survives_30_error_storm_and_pending_turns_persist() {
+        let db = Db::open_in_memory().unwrap();
+        let room = test_room();
+        db.create_room(&room).unwrap();
+
+        // Insert 5 valid messages followed by a storm of 30 invalid turns (429 / 401 / timeout / cancelled)
+        let mut valid_ids = Vec::new();
+        for i in 0..5 {
+            let mut m = test_message(&room.id, "hermes", MsgType::Chat, 100 + i, false);
+            m.summary_text = format!("valid #{i}");
+            m.detail = Some(serde_json::json!({ "turn_outcome": "valid" }));
+            valid_ids.push(m.id.clone());
+            db.insert_message(&m).unwrap();
+        }
+        let bad_outcomes = [
+            "transient_error",
+            "model_invalid",
+            "account_error",
+            "timeout",
+            "cancelled",
+        ];
+        for i in 0..30 {
+            let mut m = test_message(&room.id, "hermes", MsgType::Chat, 200 + i, false);
+            m.summary_text = format!("bad #{i}");
+            m.detail = Some(serde_json::json!({ "turn_outcome": bad_outcomes[(i as usize) % bad_outcomes.len()] }));
+            db.insert_message(&m).unwrap();
+        }
+
+        // Exact SQL filtering MUST return all 5 valid messages with zero under-fill!
+        let recent = db.list_recent_substantive_messages(&room.id, 5).unwrap();
+        assert_eq!(recent.len(), 5);
+        assert_eq!(
+            recent.iter().map(|(_, m)| m.id.clone()).collect::<Vec<_>>(),
+            valid_ids
+        );
+        let after = db.list_messages_after_seq(&room.id, 0, 5).unwrap();
+        assert_eq!(after.len(), 5);
+
+        // Pending turns SQLite persistence roundtrip
+        let pt = PendingTurnRecord {
+            id: "pt-1".into(),
+            room_id: room.id.clone(),
+            agent_handle: "Hermes".into(),
+            chain_id: "ch-1".into(),
+            prompt: "fix bug".into(),
+            image_path: None,
+            trigger_msg_id: None,
+            reply_to_id: None,
+            role_label: "代码复检".into(),
+            outcome: "transient_error".into(),
+            error_message: "HTTP 504 Gateway Timeout".into(),
+            failed_model: Some("glm-5.4".into()),
+            created_at: 999,
+        };
+        db.upsert_pending_turn(&pt).unwrap();
+        let all = db.list_all_pending_turns().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].agent_handle, "hermes");
+        assert_eq!(all[0].role_label, "代码复检");
+
+        db.delete_pending_turn(&room.id, "HERMES").unwrap();
+        assert!(db.list_all_pending_turns().unwrap().is_empty());
     }
 }

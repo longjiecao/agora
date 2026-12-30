@@ -9,8 +9,11 @@ import type {
   BootstrapPayload,
   CheckpointInfo,
   CollabMode,
+  CollabPolicy,
+  ContextSummaryOutcome,
   DetectedGuiIde,
   DetectedHarness,
+  DistillSkillOutcome,
   HubEvent,
   LogEntry,
   McpGatewaySnapshot,
@@ -24,7 +27,9 @@ import type {
   RemoteDiffRecord,
   RemoteNodeProfile,
   Room,
+  RoomPolicyOverrides,
   RoomSnapshot,
+  SetAgentModelResult,
   SkillCompareResult,
   SkillDiffItem,
   SkillRecord,
@@ -281,16 +286,128 @@ export const api = {
     agentId: string,
     model: string | null,
     reasoning: string | null,
+    triggeredFromErrorCard = false,
   ) =>
-    invokeLogged<void>(
+    invokeLogged<SetAgentModelResult>(
       "cmd_set_agent_model",
-      { roomId, agentId, model, reasoning },
+      { roomId, agentId, model, reasoning, triggeredFromErrorCard },
       {
         label: model ? `切换模型为 ${model}` : "恢复引擎默认模型",
         source: "Hub",
         roomId,
       },
     ),
+  getCollabPolicyDefaults: () =>
+    invoke<CollabPolicy>("cmd_get_collab_policy_defaults"),
+  setCollabPolicyDefaults: (policy: CollabPolicy) =>
+    invokeLogged<CollabPolicy>(
+      "cmd_set_collab_policy_defaults",
+      { policy },
+      {
+        label: "更新全局协作与容错默认策略",
+        source: "Hub",
+      },
+    ),
+  updateRoomPolicyOverrides: (roomId: string, overrides: RoomPolicyOverrides) =>
+    invokeLogged<CollabPolicy>(
+      "cmd_update_room_policy_overrides",
+      { roomId, overrides },
+      {
+        label: "更新当前聊天容错与协作策略",
+        source: "Hub",
+        roomId,
+      },
+    ),
+  setAgentFallbackModels: (
+    roomId: string,
+    agentId: string,
+    fallbackModels: string[] | null,
+  ) =>
+    invokeLogged<string[]>(
+      "cmd_set_agent_fallback_models",
+      { roomId, agentId, fallbackModels },
+      {
+        label:
+          fallbackModels === null
+            ? "恢复成员备用模型跟随全局默认"
+            : fallbackModels.length === 0
+              ? "已在本聊天禁用该成员自动切模"
+              : `更新成员备用模型（${fallbackModels.join(" → ")}）`,
+        source: "Hub",
+        roomId,
+      },
+    ),
+  retryPendingTurn: (roomId: string, agentHandle: string) =>
+    invokeLogged<boolean>(
+      "cmd_retry_pending_turn",
+      { roomId, agentHandle },
+      {
+        label: `重试 @${agentHandle} 挂起轮次`,
+        source: "Hub",
+        roomId,
+      },
+    ),
+  transferPendingTurn: (roomId: string, fromHandle: string, toHandle: string) =>
+    invokeLogged<boolean>(
+      "cmd_transfer_pending_turn",
+      { roomId, fromHandle, toHandle },
+      {
+        label: `将 @${fromHandle} 挂起任务转交 @${toHandle}`,
+        source: "Hub",
+        roomId,
+      },
+    ),
+  dismissPendingTurn: (roomId: string, agentHandle: string) =>
+    invokeLogged<boolean>(
+      "cmd_dismiss_pending_turn",
+      { roomId, agentHandle },
+      {
+        label: `忽略 @${agentHandle} 挂起任务`,
+        source: "Hub",
+        roomId,
+      },
+    ),
+  summarizeRoomContext: (roomId: string, summarizerHandle?: string | null) =>
+    invokeLogged<ContextSummaryOutcome>(
+      "cmd_summarize_room_context",
+      { roomId, summarizerHandle: summarizerHandle ?? null },
+      {
+        label: "AI 自主归纳房间背景纪要",
+        source: "Hub",
+        roomId,
+      },
+    ),
+  appendRoomIronRule: (roomId: string, rule: string) =>
+    invokeLogged<Room>(
+      "cmd_append_room_iron_rule",
+      { roomId, rule },
+      {
+        label: "钉入房间铁律",
+        source: "Hub",
+        roomId,
+        detail: rule.slice(0, 120),
+      },
+    ),
+  distillRoomSkillAi: (
+    roomId: string,
+    topic?: string | null,
+    summarizerHandle?: string | null,
+  ) =>
+    invokeLogged<DistillSkillOutcome>(
+      "cmd_distill_room_skill_ai",
+      {
+        roomId,
+        topic: topic ?? null,
+        summarizerHandle: summarizerHandle ?? null,
+      },
+      {
+        label: topic ? `AI 提炼公共 Skill（${topic}）` : "AI 从群聊提炼公共 Skill",
+        source: "Assets",
+        roomId,
+      },
+    ),
+  readSkillContent: (name: string, roomId?: string | null) =>
+    invoke<string>("cmd_read_skill_content", { name, roomId: roomId ?? null }),
   listAgentModels: (roomId: string, agentId: string, forceRefresh = false) =>
     invoke<AgentModelsInfo>("cmd_list_agent_models", { roomId, agentId, forceRefresh }),
   listPresetModels: (preset: string, forceRefresh = false) =>

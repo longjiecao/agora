@@ -57,6 +57,14 @@ struct RoomSnapshot {
     online_mcp_handles: Vec<String>,
     mcp_states: std::collections::HashMap<String, String>,
     queued_messages: Vec<QueuedMessageInfo>,
+    pending_turns: Vec<PendingTurnInfo>,
+    resolved_policy: CollabPolicy,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SetAgentModelResult {
+    resumed: bool,
+    has_pending_turn: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -169,6 +177,8 @@ fn cmd_get_room_snapshot(
         .map_err(|e| e.to_string())?;
     let mcp_states = state.hub.mcp_presence_states(&agents);
     let queued_messages = state.hub.list_queued_messages(&room_id);
+    let pending_turns = state.hub.list_pending_turns(&room_id);
+    let resolved_policy = state.hub.db.resolve_room_policy(&room_id);
     Ok(RoomSnapshot {
         room,
         agents,
@@ -178,6 +188,8 @@ fn cmd_get_room_snapshot(
         online_mcp_handles: state.hub.list_online_mcp_handles(),
         mcp_states,
         queued_messages,
+        pending_turns,
+        resolved_policy,
     })
 }
 
@@ -353,20 +365,160 @@ fn cmd_switch_agent_to_acp(
 }
 
 #[tauri::command]
-fn cmd_set_agent_model(
+async fn cmd_set_agent_model(
     state: State<'_, AppState>,
     room_id: String,
     agent_id: String,
     model: Option<String>,
     reasoning: Option<String>,
-) -> Result<(), String> {
+    triggered_from_error_card: Option<bool>,
+) -> Result<SetAgentModelResult, String> {
     state
         .hub
         .db
         .update_agent_model(&room_id, &agent_id, model.as_deref(), reasoning.as_deref())
         .map_err(|e| e.to_string())?;
+
+    let mut resumed = false;
+    let mut has_pending_turn = false;
+    if let Ok(agents) = state.hub.db.list_agents(&room_id) {
+        if let Some(agent) = agents.into_iter().find(|a| a.id == agent_id) {
+            has_pending_turn = state.hub.has_pending_turn(&room_id, &agent.handle);
+            if has_pending_turn {
+                let policy = state.hub.db.resolve_room_policy(&room_id);
+                let from_card = triggered_from_error_card.unwrap_or(false);
+                let should_resume = match policy.on_model_switch_resume {
+                    OnModelSwitchResume::AlwaysAuto => true,
+                    OnModelSwitchResume::ErrorCardOnly => from_card,
+                    OnModelSwitchResume::ManualOnly => false,
+                };
+                if should_resume {
+                    resumed = state
+                        .hub
+                        .retry_pending_turn(&room_id, &agent.handle)
+                        .unwrap_or(false);
+                    if resumed {
+                        has_pending_turn = false;
+                    }
+                }
+            }
+        }
+    }
+
     state.hub.emit(HubEvent::RoomUpdated { room_id });
-    Ok(())
+    Ok(SetAgentModelResult {
+        resumed,
+        has_pending_turn,
+    })
+}
+
+#[tauri::command]
+fn cmd_get_collab_policy_defaults(state: State<'_, AppState>) -> Result<CollabPolicy, String> {
+    state
+        .hub
+        .db
+        .get_collab_policy_defaults()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cmd_set_collab_policy_defaults(
+    state: State<'_, AppState>,
+    policy: CollabPolicy,
+) -> Result<CollabPolicy, String> {
+    state
+        .hub
+        .db
+        .set_collab_policy_defaults(&policy)
+        .map_err(|e| e.to_string())?;
+    let clean = state
+        .hub
+        .db
+        .get_collab_policy_defaults()
+        .map_err(|e| e.to_string())?;
+    if let Ok(rooms) = state.hub.db.list_rooms() {
+        for r in rooms {
+            state.hub.emit(HubEvent::RoomUpdated { room_id: r.id });
+        }
+    }
+    Ok(clean)
+}
+
+#[tauri::command]
+fn cmd_update_room_policy_overrides(
+    state: State<'_, AppState>,
+    room_id: String,
+    overrides: RoomPolicyOverrides,
+) -> Result<CollabPolicy, String> {
+    state
+        .hub
+        .db
+        .update_room_policy_overrides(&room_id, &overrides)
+        .map_err(|e| e.to_string())?;
+    let resolved = state.hub.db.resolve_room_policy(&room_id);
+    state.hub.emit(HubEvent::RoomUpdated { room_id });
+    Ok(resolved)
+}
+
+#[tauri::command]
+fn cmd_set_agent_fallback_models(
+    state: State<'_, AppState>,
+    room_id: String,
+    agent_id: String,
+    fallback_models: Option<Vec<String>>,
+) -> Result<Vec<String>, String> {
+    state
+        .hub
+        .db
+        .update_agent_fallback_models(&room_id, &agent_id, fallback_models)
+        .map_err(|e| e.to_string())?;
+    let effective = state
+        .hub
+        .db
+        .list_agents(&room_id)
+        .ok()
+        .and_then(|list| list.into_iter().find(|a| a.id == agent_id))
+        .map(|a| state.hub.db.resolve_agent_fallbacks(&a))
+        .unwrap_or_default();
+    state.hub.emit(HubEvent::RoomUpdated { room_id });
+    Ok(effective)
+}
+
+#[tauri::command]
+async fn cmd_retry_pending_turn(
+    state: State<'_, AppState>,
+    room_id: String,
+    agent_handle: String,
+) -> Result<bool, String> {
+    state
+        .hub
+        .retry_pending_turn(&room_id, &agent_handle)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_transfer_pending_turn(
+    state: State<'_, AppState>,
+    room_id: String,
+    from_handle: String,
+    to_handle: String,
+) -> Result<bool, String> {
+    state
+        .hub
+        .transfer_pending_turn(&room_id, &from_handle, &to_handle)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cmd_dismiss_pending_turn(
+    state: State<'_, AppState>,
+    room_id: String,
+    agent_handle: String,
+) -> Result<bool, String> {
+    state
+        .hub
+        .dismiss_pending_turn(&room_id, &agent_handle)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -488,6 +640,30 @@ async fn cmd_compact_room(
     )
     .await
     .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_summarize_room_context(
+    state: State<'_, AppState>,
+    room_id: String,
+    summarizer_handle: Option<String>,
+) -> Result<agora_core::hub::ContextSummaryOutcome, String> {
+    let hub = Arc::clone(&state.hub);
+    hub.summarize_room_context(&room_id, summarizer_handle.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cmd_append_room_iron_rule(
+    state: State<'_, AppState>,
+    room_id: String,
+    rule: String,
+) -> Result<Room, String> {
+    state
+        .hub
+        .append_room_iron_rule(&room_id, &rule)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1682,6 +1858,32 @@ fn cmd_distill_room_skill(
 }
 
 #[tauri::command]
+async fn cmd_distill_room_skill_ai(
+    state: State<'_, AppState>,
+    room_id: String,
+    topic: Option<String>,
+    summarizer_handle: Option<String>,
+) -> Result<agora_core::hub::DistillSkillOutcome, String> {
+    let hub = Arc::clone(&state.hub);
+    hub.distill_room_skill_ai(&room_id, topic.as_deref(), summarizer_handle.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cmd_read_skill_content(
+    state: State<'_, AppState>,
+    name: String,
+    room_id: Option<String>,
+) -> Result<String, String> {
+    let repo_path = room_id
+        .as_deref()
+        .and_then(|rid| state.hub.db.get_room(rid).ok().flatten())
+        .map(|r| r.repo_path);
+    assets::read_local_skill_content(&name, repo_path.as_deref()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn cmd_list_cross_machine_skill_diffs(
     state: State<'_, AppState>,
     room_id: Option<String>,
@@ -2016,6 +2218,7 @@ async fn cmd_inject_gui_ide(
                     capabilities: serde_json::json!({ "kind": "gui", "mcp_client": true }),
                     status: AgentStatus::Idle,
                     last_seen_seq: 0,
+                    fallback_models: None,
                 })?;
                 hub.emit(HubEvent::RoomUpdated { room_id: rid });
             }
@@ -2057,6 +2260,7 @@ async fn cmd_inject_all_gui_ides(
                         capabilities: serde_json::json!({ "kind": "gui", "mcp_client": true }),
                         status: AgentStatus::Idle,
                         last_seen_seq: 0,
+                        fallback_models: None,
                     })?;
                 }
             }
@@ -2393,6 +2597,8 @@ pub fn run() {
             cmd_update_room_settings,
             cmd_update_room_context,
             cmd_compact_room,
+            cmd_summarize_room_context,
+            cmd_append_room_iron_rule,
             cmd_stop_agent,
             cmd_cancel_queued_message,
             cmd_flush_queued_message,
@@ -2403,6 +2609,13 @@ pub fn run() {
             cmd_reorder_agents,
             cmd_switch_agent_to_acp,
             cmd_set_agent_model,
+            cmd_get_collab_policy_defaults,
+            cmd_set_collab_policy_defaults,
+            cmd_update_room_policy_overrides,
+            cmd_set_agent_fallback_models,
+            cmd_retry_pending_turn,
+            cmd_transfer_pending_turn,
+            cmd_dismiss_pending_turn,
             cmd_list_agent_models,
             cmd_list_preset_models,
             cmd_set_agent_strict_review,
@@ -2455,6 +2668,8 @@ pub fn run() {
             cmd_rollback_file,
             cmd_request_auto_rebase,
             cmd_distill_room_skill,
+            cmd_distill_room_skill_ai,
+            cmd_read_skill_content,
             cmd_list_cross_machine_skill_diffs,
             cmd_compare_remote_skill,
             cmd_pull_remote_skill,

@@ -28,6 +28,7 @@ pub mod models;
 pub mod proc;
 pub mod runner;
 pub mod runners;
+pub mod turn_classifier;
 pub mod worktree;
 
 pub use models::*;

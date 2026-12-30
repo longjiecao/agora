@@ -13,13 +13,16 @@ use std::future::Future;
 use std::pin::Pin;
 use tokio::sync::mpsc;
 
-/// Canonical group-chat `@mention` & concise-ack rules injected into all CLI/API runners
-/// so agents debate substantively when disagreeing while naturally converging once aligned.
-pub const GROUP_CHAT_MENTION_RULES: &str = "\n\n【群聊 @ 与圆桌互辩规范】\n\
+/// Canonical group-chat `@mention`, empirical peer-correction & concise-ack rules injected into
+/// all CLI/API runners so agents debate substantively, proactively correct peers when execution
+/// disproves prior advice, and naturally converge once aligned.
+pub const GROUP_CHAT_MENTION_RULES: &str = "\n\n【群聊 @、实证纠偏与圆桌互辩规范】\n\
 1. 在圆桌讨论中，若你对另一位成员的方案提出实质质疑、指出硬伤/遗漏风险、给出关键修正或需要对方核实回辩，请在回复末尾明确写 `@对方成员名` 自动拉对方回应；仅当只是顺带提及名字、举例、转述或双方已达成一致时，直接写名字（不加 @），让讨论自然收敛。\n\
-2. 互辩发言务必精炼，只聚焦分歧点、硬伤与可验证依据（对方说得对就干脆认账修正，不客套、不车轱辘复读）。\n\
-3. 若用户一条消息包含先后顺序任务（如「A 先改，B 等改完再检查」），作为后序成员只需极简一句确认，不要反向 @ 前序成员。\n\
-4. 仅当遇到重大方案僵持或需要人工拍板时才写 @human，日常对话与成员间正常交锋不要写 @human。";
+2. 【实证纠偏与同步】你在查源码、跑命令或实测中，若发现事实推翻了房间里某位同伴先前的判断、方案或命令建议（或踩出了对方未预料的硬坑），即使本轮是人类单独指派给你的，也鼓励在回复末尾顺手 `@该同伴` 一两句话点明实证结论帮其对齐认知；收到同伴实证纠偏时，只需干脆认账、补充根因并收口共识（不再客套回 @）。\n\
+3. 互辩发言务必精炼，只聚焦分歧点、硬伤与可验证依据（不客套、不车轱辘复读）。\n\
+4. 若用户一条消息包含先后顺序任务（如「A 先改，B 等改完再检查」），作为后序成员只需极简一句确认，不要反向 @ 前序成员。\n\
+5. 【房间铁律提议（仅高价值红线）】仅当通过实证总结出本项目今后必须长期遵守的硬规矩（如打包铁律、不可触碰的数据/架构禁区）时，可在回复末尾单起一行附 `[propose_rule: 一句话简明铁律]` 供人工一键钉入房间铁律；日常普通结论不要滥用。\n\
+6. 仅当遇到重大方案僵持或需要人工拍板时才写 @human，日常对话与成员间正常交锋不要写 @human。";
 
 /// Standardized event emitted by any runner back into the Agora Hub.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,8 +75,10 @@ pub struct RunRequest {
     pub max_turns: u32,
     /// Hard total wall-clock cap for a single turn (default 1800s = 30m).
     pub run_budget_secs: u64,
-    /// Idle-hang timeout (default 300s = 5m): resets on every tool call or streamed output line.
+    /// Idle-hang timeout while waiting for model thinking/text (default 300s = 5m).
     pub idle_timeout_secs: u64,
+    /// Extended idle timeout while a tool call (e.g. build/test command) is actively running (default 900s = 15m).
+    pub tool_idle_timeout_secs: u64,
     pub anti_sycophancy: bool,
     /// Full cold-start prompt used automatically if a stateful CLI `--resume` fails
     /// and self-heals into a brand-new empty session.
@@ -97,11 +102,11 @@ pub fn format_timeout_error(
         .unwrap_or("等待模型首个响应");
     if is_idle {
         format!(
-            "连续无响应超时 ({limit_secs}s)，已自动熔断（总耗时 {elapsed_secs}s · 已执行 {tool_steps} 步 · 最后活动：{last} · 已静默 {silent_secs}s）"
+            "连续无响应超时 ({limit_secs}s)，已自动熔断（总耗时 {elapsed_secs}s · 已执行 {tool_steps} 步 · 最后活动：{last} · 已静默 {silent_secs}s；可在「设置 → 协作与容错」调高超时或配置备用模型）"
         )
     } else {
         format!(
-            "任务总耗时超过上限 ({limit_secs}s)，已自动熔断（总耗时 {elapsed_secs}s · 已执行 {tool_steps} 步 · 最后活动：{last}；可在「背景纪要」调高单次预算时长）"
+            "任务总耗时超过上限 ({limit_secs}s)，已自动熔断（总耗时 {elapsed_secs}s · 已执行 {tool_steps} 步 · 最后活动：{last}；可在「背景纪要」或「设置 → 协作与容错」调高单次预算时长）"
         )
     }
 }
@@ -138,7 +143,8 @@ impl WindowsJobGuard {
         use std::mem::size_of;
         use windows_sys::Win32::System::JobObjects::{
             CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         };
 
         unsafe {
@@ -147,7 +153,11 @@ impl WindowsJobGuard {
                 anyhow::bail!("CreateJobObjectW failed: {}", std::io::Error::last_os_error());
             }
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // Allow explicitly detached background daemons (e.g. `hermes gateway --idle-exit`
+            // spawning with `CREATE_BREAKAWAY_FROM_JOB`) to escape job termination while still
+            // killing normal child processes & test runners when the job closes.
+            info.BasicLimitInformation.LimitFlags =
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
             let ok = SetInformationJobObject(
                 handle,
                 JobObjectExtendedLimitInformation,

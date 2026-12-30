@@ -65,6 +65,13 @@ interface InspectorPaneProps {
   onUseSkill: (skillName: string) => void;
   onBindRoomDirectory: () => void;
   onCollapse?: () => void;
+  /** Optional externally-triggered AI-distilled skill draft (e.g. from `/skill` or top bar). */
+  externalSkillDraft?: {
+    seq: number;
+    name: string;
+    markdown: string;
+    metaHint: string;
+  } | null;
 }
 
 interface ParsedDiffLine {
@@ -161,6 +168,7 @@ export const InspectorPane = memo(function InspectorPane({
   onUseSkill,
   onBindRoomDirectory,
   onCollapse,
+  externalSkillDraft = null,
 }: InspectorPaneProps) {
   const { tr } = useI18n();
   const [tab, setTab] = useState<"diff" | "artifacts" | "assets">("diff");
@@ -184,6 +192,8 @@ export const InspectorPane = memo(function InspectorPane({
   const [skillModal, setSkillModal] = useState(false);
   const [skillName, setSkillName] = useState("");
   const [skillBody, setSkillBody] = useState("");
+  const [skillDistilling, setSkillDistilling] = useState(false);
+  const [skillDraftMeta, setSkillDraftMeta] = useState<string | null>(null);
   const [remoteDiffs, setRemoteDiffs] = useState<RemoteDiffRecord[]>([]);
   const [checkpoints, setCheckpoints] = useState<CheckpointInfo[]>([]);
   const [showCheckpoints, setShowCheckpoints] = useState(false);
@@ -534,6 +544,42 @@ export const InspectorPane = memo(function InspectorPane({
       setStatusMsg(String(e));
     } finally {
       setBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!externalSkillDraft) return;
+    setTab("assets");
+    setSkillModal(true);
+    setSkillName(externalSkillDraft.name);
+    setSkillBody(externalSkillDraft.markdown);
+    setSkillDraftMeta(externalSkillDraft.metaHint);
+  }, [externalSkillDraft?.seq]);
+
+  async function handleDistillSkillFromChat() {
+    if (!room || skillDistilling) return;
+    setSkillModal(true);
+    setSkillDistilling(true);
+    setSkillDraftMeta(tr("正在由左侧首位可用成员提炼公共 Skill...", "Distilling shared skill with top sidebar agent..."));
+    try {
+      const outcome = await api.distillRoomSkillAi(room.id);
+      setSkillName(outcome.name);
+      setSkillBody(outcome.markdown);
+      setSkillDraftMeta(
+        outcome.mode === "llm" && outcome.summarizer_handle
+          ? tr(
+              `由左侧首位可用成员 @${outcome.summarizer_handle}${outcome.summarizer_model ? ` (${outcome.summarizer_model})` : ""} 提炼（参考 ${outcome.message_count} 条消息）· 预览后写入全员共享`,
+              `Distilled by top sidebar agent @${outcome.summarizer_handle} (${outcome.message_count} msgs) · Review & save to Shared`,
+            )
+          : tr(
+              `已通过规则模板生成草稿（参考 ${outcome.message_count} 条消息）· 可自由编辑后写入全员共享`,
+              `Generated via fallback template (${outcome.message_count} msgs) · Edit & save to Shared`,
+            ),
+      );
+    } catch {
+      setSkillDraftMeta(null);
+    } finally {
+      setSkillDistilling(false);
     }
   }
 
@@ -1743,47 +1789,69 @@ export const InspectorPane = memo(function InspectorPane({
                 {tr(`Skill 技能库 (${filteredSkills.length})`, `Skill library (${filteredSkills.length})`)}
               </span>
               <button
-                onClick={async () => {
-                  const next = !skillModal;
-                  setSkillModal(next);
-                  if (next && room && !skillBody.trim()) {
-                    try {
-                      const [draftName, draftMd] = await api.distillRoomSkill(room.id);
-                      setSkillName(draftName);
-                      setSkillBody(draftMd);
-                    } catch {
-                      // fallback to blank form
-                    }
+                type="button"
+                disabled={skillDistilling}
+                onClick={() => {
+                  if (skillModal && !skillDistilling && skillBody.trim()) {
+                    setSkillModal(false);
+                  } else if (room) {
+                    void handleDistillSkillFromChat();
+                  } else {
+                    setSkillModal((v) => !v);
                   }
                 }}
-                className="text-[var(--primary)] hover:underline font-medium"
+                className="text-[var(--primary)] hover:underline font-medium disabled:opacity-50"
               >
-                {tr("+ 从群聊提炼", "+ Distill from chat")}
+                {skillDistilling
+                  ? tr("AI 提炼中...", "Distilling...")
+                  : skillModal
+                    ? tr("收起编辑器", "Close editor")
+                    : tr("+ AI 从群聊提炼", "+ AI Distill from chat")}
               </button>
             </div>
 
             {skillSyncHint && <div className="text-[#22c55e] text-[11px]">{skillSyncHint}</div>}
 
             {skillModal && (
-              <div className="p-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] space-y-1.5">
-                <input
-                  value={skillName}
-                  onChange={(e) => setSkillName(e.target.value)}
-                  placeholder={tr("技能名 (如 rust-worktree-ops)", "Skill name (e.g. rust-worktree-ops)")}
-                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] text-xs focus:outline-none"
-                />
+              <div className="p-2.5 rounded-lg border border-[var(--primary)]/35 bg-[var(--bg)] space-y-2">
+                {skillDraftMeta && (
+                  <div className="text-[10.5px] text-[var(--primary)] leading-snug">
+                    {skillDraftMeta}
+                  </div>
+                )}
+                <div className="flex items-center gap-1.5">
+                  <input
+                    value={skillName}
+                    onChange={(e) => setSkillName(e.target.value)}
+                    placeholder={tr("技能名 (如 agora-tauri-build)", "Skill name (e.g. agora-tauri-build)")}
+                    className="flex-1 px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] text-xs font-mono focus:outline-none focus:border-[var(--primary)]"
+                  />
+                  {room && (
+                    <button
+                      type="button"
+                      disabled={skillDistilling}
+                      onClick={() => void handleDistillSkillFromChat()}
+                      title={tr("重新由左侧首位可用成员提炼", "Re-distill using top sidebar agent")}
+                      className="px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] text-[10.5px] text-[var(--muted)] hover:text-[var(--primary)] disabled:opacity-50 shrink-0"
+                    >
+                      {tr("重新提炼", "Re-distill")}
+                    </button>
+                  )}
+                </div>
                 <textarea
-                  rows={3}
+                  rows={7}
                   value={skillBody}
                   onChange={(e) => setSkillBody(e.target.value)}
-                  placeholder={tr("输入 SKILL.md 内容（将自动写入本机共享技能库并挂载至已接入 Agent）...", "Enter SKILL.md content (auto-saved to the local shared skill library and mounted to connected agents)...")}
-                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] text-xs focus:outline-none"
+                  placeholder={tr("输入或微调 SKILL.md 内容（将写入本机全员共享技能库并同步至已接入 Agent）...", "Review/edit SKILL.md content (saved to Shared Skills for all connected agents)...")}
+                  className="w-full px-2 py-1.5 rounded border border-[var(--border)] bg-[var(--card)] text-[11px] font-mono leading-relaxed focus:outline-none focus:border-[var(--primary)] scroll-thin"
                 />
                 <button
+                  type="button"
+                  disabled={skillDistilling || !skillName.trim() || !skillBody.trim()}
                   onClick={handleSaveSkill}
-                  className="w-full py-1 rounded bg-[var(--primary)] text-white inline-flex items-center justify-center gap-1"
+                  className="w-full py-1.5 rounded bg-[var(--primary)] text-white inline-flex items-center justify-center gap-1 font-medium disabled:opacity-40"
                 >
-                  <Check className="w-3.5 h-3.5" /> {tr("写入共享技能库", "Write to shared skill library")}
+                  <Check className="w-3.5 h-3.5" /> {tr("保存至全员共享技能库", "Save to Shared Skill Library")}
                 </button>
               </div>
             )}
@@ -1810,6 +1878,28 @@ export const InspectorPane = memo(function InspectorPane({
                             className="hidden group-hover:inline-flex px-1.5 py-0.5 rounded bg-[var(--primary)] text-white text-[10px] font-medium"
                           >
                             {tr("使用", "Use")}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                const content = await api.readSkillContent(s.name, room?.id ?? null);
+                                setSkillName(s.name);
+                                setSkillBody(content);
+                                setSkillDraftMeta(
+                                  badge.shared
+                                    ? tr(`正在编辑全员共享技能「${s.name}」`, `Editing shared skill "${s.name}"`)
+                                    : tr(`预览成员私有技能「${s.name}」· 保存将同步为全员共享`, `Previewing "${s.name}" · Saving promotes it to Shared`),
+                                );
+                                setSkillModal(true);
+                              } catch (e) {
+                                setSkillSyncHint(tr(`读取技能失败: ${String(e)}`, `Read failed: ${String(e)}`));
+                              }
+                            }}
+                            title={tr("查看或编辑此 SKILL.md 内容", "View or edit SKILL.md")}
+                            className="hidden group-hover:inline-flex px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] text-[10px] text-[var(--muted)] hover:text-[var(--fg)]"
+                          >
+                            {tr("查看", "View")}
                           </button>
                           {!badge.shared && s.scope !== "node_only" && (
                             <button

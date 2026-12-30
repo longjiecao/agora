@@ -24,6 +24,7 @@ import {
   Settings,
   Shield,
   SlidersHorizontal,
+  Sparkles,
   Square,
   Star,
   Trash2,
@@ -37,7 +38,12 @@ import { inferArtifactKind, inferArtifactTitle } from "./components/ArtifactsPan
 import { InspectorPane } from "./components/InspectorPane";
 import { LogDrawer, LogStatusButton } from "./components/LogDrawer";
 import { MarkdownBody, MessageItem } from "./components/MessageItem";
-import { SettingsModal } from "./components/SettingsModal";
+import {
+  canonicalEngineKey,
+  SettingsModal,
+  type SettingsScope,
+  type SettingsSection,
+} from "./components/SettingsModal";
 import { ToastHost } from "./components/ToastHost";
 import { useI18n } from "./i18n";
 import {
@@ -74,8 +80,11 @@ function engineFamily(id: string): string {
   return norm;
 }
 
-/** Map legacy `cli_generic` presets with native ACP support to their in-place ACP preset ID. */
-function nativeAcpPresetForGeneric(a: Agent): string | null {
+/** Map CLI agents with native same-binary ACP support to their in-place ACP preset ID.
+ *  Same-binary only (agy / gemini / opencode / hermes): claude & codex use separate
+ *  bridge binaries and are intentionally excluded from this one-click path. */
+function nativeAcpPresetFor(a: Agent): string | null {
+  if (a.adapter_type === "cli_hermes") return "hermes-acp";
   if (a.adapter_type !== "cli_generic") return null;
   const preset =
     typeof a.adapter_config?.preset === "string"
@@ -145,6 +154,7 @@ export default function App() {
     agentId: string;
     top: number;
     left: number;
+    fromErrorCard?: boolean;
   } | null>(null);
   const [modelSearch, setModelSearch] = useState("");
   const [agentModelsMap, setAgentModelsMap] = useState<Record<string, AgentModelsInfo>>({});
@@ -182,11 +192,22 @@ export default function App() {
     return saved && ["dark", "light", "warm", "dopamine"].includes(saved) ? saved : "dark";
   });
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialSection, setSettingsInitialSection] = useState<SettingsSection>("general");
+  const [settingsInitialScope, setSettingsInitialScope] = useState<SettingsScope>("global");
   const [reviewMenuOpen, setReviewMenuOpen] = useState(false);
   const [contextMenuOpen, setContextMenuOpen] = useState(false);
   const [compactingRoomId, setCompactingRoomId] = useState<string | null>(null);
+  const [summarizingRoomId, setSummarizingRoomId] = useState<string | null>(null);
+  const [distillingSkillRoomId, setDistillingSkillRoomId] = useState<string | null>(null);
+  const [externalSkillDraft, setExternalSkillDraft] = useState<{
+    seq: number;
+    name: string;
+    markdown: string;
+    metaHint: string;
+  } | null>(null);
   const [stopMenuOpen, setStopMenuOpen] = useState(false);
   const [draftPinned, setDraftPinned] = useState("");
+  const [draftCompactSummary, setDraftCompactSummary] = useState("");
   const [draftSummary, setDraftSummary] = useState("");
   const [draftColdLimit, setDraftColdLimit] = useState(8);
   const [draftRunBudgetSecs, setDraftRunBudgetSecs] = useState(1800);
@@ -923,12 +944,12 @@ export default function App() {
   );
 
   const openModelPopoverForAgent = useCallback(
-    (agentId: string, anchorEl?: HTMLElement | null) => {
+    (agentId: string, anchorEl?: HTMLElement | null, fromErrorCard = false) => {
       const cardEl =
         anchorEl?.closest("[data-agent-card-id]") ??
         (document.querySelector(`[data-agent-card-id="${agentId}"]`) as HTMLElement | null);
       const rect = cardEl?.getBoundingClientRect();
-      const popH = 380;
+      const popH = 400;
       const top = rect
         ? Math.max(56, Math.min(rect.top, window.innerHeight - popH - 16))
         : 120;
@@ -939,7 +960,9 @@ export default function App() {
           : leftWidth + 12;
       setModelSearch("");
       setModelPopover((prev) =>
-        prev && prev.agentId === agentId ? null : { agentId, top, left },
+        prev && prev.agentId === agentId && !fromErrorCard
+          ? null
+          : { agentId, top, left, fromErrorCard },
       );
       void fetchAgentModels(agentId, false);
     },
@@ -947,7 +970,7 @@ export default function App() {
   );
 
   const openModelPopoverByHandle = useCallback(
-    (handle: string) => {
+    (handle: string, fromErrorCard = false) => {
       const target = agents.find(
         (a) =>
           a.handle.toLowerCase() === handle.toLowerCase() &&
@@ -961,10 +984,16 @@ export default function App() {
         return;
       }
       if (leftCollapsed) setLeftCollapsed(false);
-      requestAnimationFrame(() => openModelPopoverForAgent(target.id));
+      requestAnimationFrame(() => openModelPopoverForAgent(target.id, null, fromErrorCard));
     },
     [agents, leftCollapsed, openModelPopoverForAgent, tr],
   );
+
+  const openCollabSettings = useCallback((scope: SettingsScope = "room") => {
+    setSettingsInitialSection("collab");
+    setSettingsInitialScope(scope);
+    setSettingsOpen(true);
+  }, []);
 
   const rememberRecentModel = useCallback((engineKey: string, modelId: string) => {
     const clean = modelId.trim();
@@ -982,29 +1011,139 @@ export default function App() {
   }, []);
 
   const handleSelectAgentModel = useCallback(
-    async (agent: Agent, nextModel: string | null, nextReasoning: string | null) => {
+    async (
+      agent: Agent,
+      nextModel: string | null,
+      nextReasoning: string | null,
+      fromErrorCard = false,
+    ) => {
       if (!room) return;
       const engineKey =
         typeof agent.adapter_config?.preset === "string" && agent.adapter_config.preset
           ? agent.adapter_config.preset
           : agent.adapter_type;
-      await api.setAgentModel(room.id, agent.id, nextModel, nextReasoning);
+      const res = await api.setAgentModel(
+        room.id,
+        agent.id,
+        nextModel,
+        nextReasoning,
+        fromErrorCard,
+      );
       if (nextModel) rememberRecentModel(engineKey, nextModel);
       await loadSnapshot(room.id);
+      if (res?.resumed) {
+        logUiSuccess(
+          tr(
+            `已切换 @${agent.handle} 模型为 ${nextModel ?? "引擎默认"}，并自动续跑挂起任务`,
+            `Switched @${agent.handle} to ${nextModel ?? "default"} and auto-resumed parked turn`,
+          ),
+          { source: "Hub" },
+        );
+      } else if (res?.has_pending_turn) {
+        logUiSuccess(
+          tr(
+            `已切换 @${agent.handle} 模型为 ${nextModel ?? "引擎默认"}（存在挂起任务，可点击卡片「重试本轮」续跑）`,
+            `Switched @${agent.handle} to ${nextModel ?? "default"} (click Retry Turn on the card to resume)`,
+          ),
+          { source: "Hub" },
+        );
+      } else {
+        logUiSuccess(
+          nextModel
+            ? tr(
+                `已切换 @${agent.handle} 模型为 ${nextModel}（保留当前会话上下文）`,
+                `Switched @${agent.handle} model to ${nextModel} (context preserved)`,
+              )
+            : tr(
+                `@${agent.handle} 已恢复引擎默认模型（保留当前会话上下文）`,
+                `@${agent.handle} restored to engine default model`,
+              ),
+          { source: "Hub" },
+        );
+      }
+    },
+    [room, loadSnapshot, rememberRecentModel, tr],
+  );
+
+  const handleRetryPendingTurn = useCallback(
+    async (roomId: string, agentHandle: string) => {
+      await api.retryPendingTurn(roomId, agentHandle);
+      await loadSnapshot(roomId);
+    },
+    [loadSnapshot],
+  );
+
+  const handleTransferPendingTurn = useCallback(
+    async (roomId: string, fromHandle: string, toHandle: string) => {
+      await api.transferPendingTurn(roomId, fromHandle, toHandle);
+      await loadSnapshot(roomId);
+    },
+    [loadSnapshot],
+  );
+
+  const handlePromoteFallbackModel = useCallback(
+    async (agentHandle: string, modelId: string) => {
+      if (!room) return;
+      const target = agents.find(
+        (a) => a.handle.toLowerCase() === agentHandle.toLowerCase(),
+      );
+      if (!target) return;
+      await handleSelectAgentModel(target, modelId, target.reasoning ?? null, false);
+    },
+    [room, agents, handleSelectAgentModel],
+  );
+
+  // First local runnable non-MCP agent strictly following left sidebar order (for /compact, AI summary, Skill distillation)
+  const primarySidebarAiAgent = useMemo(() => {
+    return (
+      agents.find(
+        (a) =>
+          a.adapter_type !== "mcp_client" &&
+          !(typeof a.adapter_config?.node_id === "string" && a.adapter_config.node_id.trim()),
+      ) ?? null
+    );
+  }, [agents]);
+
+  const handleSummarizeContext = useCallback(async () => {
+    if (!room) return;
+    if (summarizingRoomId === room.id) return;
+    setSummarizingRoomId(room.id);
+    try {
+      const outcome = await api.summarizeRoomContext(room.id, null);
+      setDraftSummary(outcome.summary);
+      await loadSnapshot(room.id);
       logUiSuccess(
-        nextModel
+        outcome.mode === "llm" && outcome.summarizer_handle
           ? tr(
-              `已切换 @${agent.handle} 模型为 ${nextModel}（保留当前会话上下文）`,
-              `Switched @${agent.handle} model to ${nextModel} (context preserved)`,
+              `已由首位可用成员 @${outcome.summarizer_handle}${outcome.summarizer_model ? ` (${outcome.summarizer_model})` : ""} 重新归纳背景纪要`,
+              `Context summarized by top sidebar agent @${outcome.summarizer_handle}`,
             )
           : tr(
-              `@${agent.handle} 已恢复引擎默认模型（保留当前会话上下文）`,
-              `@${agent.handle} restored to engine default model`,
+              "已通过规则兜底刷新背景纪要",
+              "Refreshed rolling summary via deterministic fallback",
             ),
         { source: "Hub" },
       );
+    } catch {
+      // Already logged & toasted by api.summarizeRoomContext
+    } finally {
+      setSummarizingRoomId((cur) => (cur === room.id ? null : cur));
+    }
+  }, [room, summarizingRoomId, loadSnapshot, tr]);
+
+  const handlePinIronRule = useCallback(
+    async (roomId: string, ruleText: string) => {
+      const updated = await api.appendRoomIronRule(roomId, ruleText);
+      if (room && room.id === roomId) {
+        setDraftPinned(updated.pinned_context ?? "");
+      }
+      await loadSnapshot(roomId);
+      logUiSuccess(
+        tr("已钉入房间铁律（跨压缩长期保留）", "Pinned to Room Iron Rules"),
+        { source: "Hub" },
+      );
     },
-    [room, loadSnapshot, rememberRecentModel, tr],
+    [room, loadSnapshot, tr],
   );
   const messageById = useMemo(() => {
     const map = new Map<string, Message>();
@@ -1762,6 +1901,51 @@ export default function App() {
     }
   }
 
+  async function handleDistillSkill(rawArgs: string) {
+    if (!room) return;
+    if (distillingSkillRoomId === room.id) return;
+    let topic = rawArgs.trim();
+    let explicitHandle: string | null = null;
+    const mentionMatch = topic.match(/^@([a-zA-Z0-9_-]+)(?:\s+(.*))?$/);
+    if (mentionMatch) {
+      explicitHandle = mentionMatch[1];
+      topic = (mentionMatch[2] ?? "").trim();
+    }
+    setDistillingSkillRoomId(room.id);
+    try {
+      const outcome = await api.distillRoomSkillAi(
+        room.id,
+        topic || null,
+        explicitHandle,
+      );
+      if (rightCollapsed) setRightCollapsed(false);
+      const metaHint =
+        outcome.mode === "llm" && outcome.summarizer_handle
+          ? tr(
+              `由左侧首位可用成员 @${outcome.summarizer_handle}${outcome.summarizer_model ? ` (${outcome.summarizer_model})` : ""} 提炼（参考 ${outcome.message_count} 条消息）· 预览后保存至全员共享`,
+              `Distilled by @${outcome.summarizer_handle} (${outcome.message_count} msgs) · Review & save to Shared`,
+            )
+          : tr(
+              `已通过规则模板生成草稿（参考 ${outcome.message_count} 条消息）· 编辑后保存至全员共享`,
+              `Generated via fallback template (${outcome.message_count} msgs) · Edit & save to Shared`,
+            );
+      setExternalSkillDraft({
+        seq: Date.now(),
+        name: outcome.name,
+        markdown: outcome.markdown,
+        metaHint,
+      });
+      logUiSuccess(
+        tr(`已生成公共 Skill 草稿「${outcome.name}」，请在右侧栏预览确认`, `Drafted shared skill "${outcome.name}" in the right panel`),
+        { source: "Assets" },
+      );
+    } catch {
+      // Already logged & toasted
+    } finally {
+      setDistillingSkillRoomId((cur) => (cur === room.id ? null : cur));
+    }
+  }
+
   async function handleSend() {
     if (!room) return;
     const trimmedInput = input.trim();
@@ -1770,6 +1954,13 @@ export default function App() {
       setInput("");
       setReplyTarget(null);
       await handleCompact(rest);
+      return;
+    }
+    if (/^\/skill(?:\s|$)/i.test(trimmedInput)) {
+      const rest = trimmedInput.replace(/^\/skill/i, "").trim();
+      setInput("");
+      setReplyTarget(null);
+      await handleDistillSkill(rest);
       return;
     }
     if (!input.trim() && pastedImages.length === 0) return;
@@ -1971,27 +2162,28 @@ export default function App() {
                 </button>
               )}
 
-              {/* Strict Review Selector: Off / All / Specific Agent(s) */}
+              {/* Unified Top-Bar Auto-Review Capsule (replaces legacy 常规审查 with fused Post-Edit Auto-Review + optional Strict Critique) */}
               {(() => {
-                const strictAgents = agents.filter(
-                  (a) => a.adapter_config?.strict_review === true,
-                );
-                const strictActive = room.anti_sycophancy || strictAgents.length > 0;
-                const label = room.anti_sycophancy
-                  ? tr("严格审查 · 全员", "Strict · All")
-                  : strictAgents.length === 1
-                    ? tr(`严格审查 · @${strictAgents[0].handle}`, `Strict · @${strictAgents[0].handle}`)
-                    : strictAgents.length > 1
-                      ? tr(`严格审查 (${strictAgents.length})`, `Strict (${strictAgents.length})`)
-                      : tr("常规审查", "Standard Review");
+                const autoReviewOn = snapshot?.resolved_policy?.auto_review_enabled ?? true;
+                const autoReviewRounds = snapshot?.resolved_policy?.auto_review_rounds ?? 3;
+                const strictOn = room.anti_sycophancy;
+                const label = autoReviewOn
+                  ? strictOn
+                    ? tr("自动复检 · 严格", "Auto-Review · Strict")
+                    : tr("自动复检", "Auto-Review")
+                  : strictOn
+                    ? tr("复检已关 · 严格", "Review Off · Strict")
+                    : tr("复检已关", "Review Off");
                 return (
                   <div className="relative" data-popover>
                     <button
-                      onClick={() => {
-                        setReviewMenuOpen((v) => !v);
-                      }}
+                      onClick={() => setReviewMenuOpen((v) => !v)}
+                      title={tr(
+                        "改后保底自动复检与审查风格（融入圆桌模式：成员已主动 @ 同伴时引擎退让，未 @ 时保底拉复检）",
+                        "Post-edit auto-review safety net & critique tone for this chat",
+                      )}
                       className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border font-medium transition ${
-                        strictActive
+                        autoReviewOn
                           ? "border-[var(--primary)]/50 bg-[var(--primary)]/12 text-[var(--primary)]"
                           : "border-[var(--border)] bg-[var(--bg)] text-[var(--muted)]"
                       }`}
@@ -2000,71 +2192,79 @@ export default function App() {
                       <span>{label}</span>
                     </button>
                     {reviewMenuOpen && (
-                      <div className="absolute right-0 top-9 z-40 w-48 p-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] shadow-xl space-y-0.5">
+                      <div className="absolute right-0 top-9 z-40 w-60 p-2 rounded-xl border border-[var(--border)] bg-[var(--card)] shadow-2xl space-y-1.5 text-xs">
                         <button
+                          type="button"
                           onClick={async () => {
-                            await updateSettings({ anti_sycophancy: false });
-                            for (const a of strictAgents) {
-                              await api.setAgentStrictReview(room.id, a.id, false);
-                            }
+                            const nextOv = {
+                              ...(room.policy_overrides ?? {}),
+                              auto_review_enabled: !autoReviewOn,
+                            };
+                            await api.updateRoomPolicyOverrides(room.id, nextOv);
                             await loadSnapshot(room.id);
-                            setReviewMenuOpen(false);
                           }}
-                          className={`w-full px-2 py-1 rounded text-left flex items-center justify-between hover:bg-[var(--bg)] ${
-                            !strictActive
-                              ? "text-[var(--primary)] font-semibold"
-                              : "text-[var(--fg)]"
-                          }`}
+                          className="w-full px-2 py-1.5 rounded-lg text-left hover:bg-[var(--bg)] flex items-center justify-between gap-2 transition"
                         >
-                          <span>{tr("常规审查（关闭）", "Standard Review (Off)")}</span>
-                          {!strictActive && <span className="text-[10px]">{tr("当前", "Active")}</span>}
-                        </button>
-                        <button
-                          onClick={async () => {
-                            await updateSettings({ anti_sycophancy: true });
-                            setReviewMenuOpen(false);
-                          }}
-                          className={`w-full px-2 py-1 rounded text-left flex items-center justify-between hover:bg-[var(--bg)] ${
-                            room.anti_sycophancy
-                              ? "text-[var(--primary)] font-semibold"
-                              : "text-[var(--fg)]"
-                          }`}
-                        >
-                          <span>{tr("全员严格审查", "Strict Review (All)")}</span>
-                          {room.anti_sycophancy && <span className="text-[10px]">{tr("开启", "On")}</span>}
-                        </button>
-                        {agents.length > 0 && (
-                          <div className="pt-1 mt-1 border-t border-[var(--border)]/70 space-y-0.5">
-                            <div className="px-2 py-0.5 text-[10px] text-[var(--muted)]">
-                              {tr("或指定单个成员开启严格审查", "Or enable per agent")}
+                          <div className="min-w-0">
+                            <div className="font-medium text-[var(--fg)]">
+                              {tr("改后保底自动复检", "Post-Edit Auto-Review")}
                             </div>
-                            {agents.map((a) => {
-                              const on = a.adapter_config?.strict_review === true;
-                              return (
-                                <button
-                                  key={a.id}
-                                  onClick={async () => {
-                                    if (room.anti_sycophancy) {
-                                      await updateSettings({ anti_sycophancy: false });
-                                    }
-                                    await api.setAgentStrictReview(room.id, a.id, !on);
-                                    await loadSnapshot(room.id);
-                                  }}
-                                  className={`w-full px-2 py-1 rounded text-left flex items-center justify-between hover:bg-[var(--bg)] ${
-                                    on
-                                      ? "text-[var(--primary)] font-semibold"
-                                      : "text-[var(--fg)]"
-                                  }`}
-                                >
-                                  <span className="truncate">@{a.handle}</span>
-                                  <span className="text-[10px]">
-                                    {on ? tr("已开", "On") : tr("关闭", "Off")}
-                                  </span>
-                                </button>
-                              );
-                            })}
+                            <div className="text-[10px] text-[var(--muted)]">
+                              {tr(
+                                `每周期 ${autoReviewRounds} 轮 · 自主优先保底`,
+                                `${autoReviewRounds} rounds/cycle · autonomy first`,
+                              )}
+                            </div>
                           </div>
-                        )}
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0 ${
+                              autoReviewOn
+                                ? "bg-[var(--primary)]/15 text-[var(--primary)]"
+                                : "bg-[var(--bg)] border border-[var(--border)] text-[var(--muted)]"
+                            }`}
+                          >
+                            {autoReviewOn ? tr("已开", "On") : tr("已关", "Off")}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await updateSettings({ anti_sycophancy: !strictOn });
+                          }}
+                          className="w-full px-2 py-1.5 rounded-lg text-left hover:bg-[var(--bg)] flex items-center justify-between gap-2 transition"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-medium text-[var(--fg)]">
+                              {tr("严格挑刺风格", "Strict Anti-Sycophancy")}
+                            </div>
+                            <div className="text-[10px] text-[var(--muted)]">
+                              {tr("强化反附和、要求逐条举证反驳", "Stronger adversarial critique tone")}
+                            </div>
+                          </div>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0 ${
+                              strictOn
+                                ? "bg-[var(--primary)]/15 text-[var(--primary)]"
+                                : "bg-[var(--bg)] border border-[var(--border)] text-[var(--muted)]"
+                            }`}
+                          >
+                            {strictOn ? tr("已开", "On") : tr("关闭", "Off")}
+                          </span>
+                        </button>
+
+                        <div className="pt-1 border-t border-[var(--border)]/70">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setReviewMenuOpen(false);
+                              openCollabSettings("room");
+                            }}
+                            className="w-full px-2 py-1 rounded-md text-left text-[11px] text-[var(--primary)] hover:bg-[var(--primary)]/10 font-medium transition"
+                          >
+                            {tr("更多容错、备用模型与复检设置 →", "More resilience & fallback settings →")}
+                          </button>
+                        </div>
                       </div>
                     )}
                   </div>
@@ -2139,7 +2339,11 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => setSettingsOpen(true)}
+            onClick={() => {
+              setSettingsInitialSection("general");
+              setSettingsInitialScope("global");
+              setSettingsOpen(true);
+            }}
             title={tr("偏好设置与语言切换 (Ctrl+,)", "Settings & Language (Ctrl+,)")}
             className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[var(--border)] bg-[var(--bg)] hover:border-[var(--primary)] text-[var(--muted)] hover:text-[var(--fg)] font-medium transition"
           >
@@ -2580,7 +2784,7 @@ export default function App() {
                                 </button>
                               )}
                               {(() => {
-                                const acpPreset = nativeAcpPresetForGeneric(a);
+                                const acpPreset = nativeAcpPresetFor(a);
                                 if (!acpPreset) return null;
                                 return (
                                   <button
@@ -2938,6 +3142,28 @@ export default function App() {
             <div className="flex items-center gap-1.5 shrink-0">
               {room && (
                 <button
+                  onClick={() => void handleDistillSkill("")}
+                  disabled={distillingSkillRoomId === room.id}
+                  title={
+                    primarySidebarAiAgent
+                      ? tr(
+                          `由左侧首位可用成员 @${primarySidebarAiAgent.handle} 从多轮对话提炼全员共享 Skill（支持 /skill 指令）`,
+                          `Distill shared Skill using top sidebar agent @${primarySidebarAiAgent.handle} (supports /skill)`,
+                        )
+                      : tr("从当前对话提炼全员共享 Skill（支持 /skill 指令）", "Distill shared Skill from chat (supports /skill)")
+                  }
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--bg)] transition disabled:opacity-50 disabled:cursor-wait"
+                >
+                  <Sparkles className={`w-3 h-3 ${distillingSkillRoomId === room.id ? "animate-pulse text-[var(--primary)]" : ""}`} />
+                  <span>
+                    {distillingSkillRoomId === room.id
+                      ? tr("提炼中...", "Distilling...")
+                      : tr("提炼 Skill", "Skill")}
+                  </span>
+                </button>
+              )}
+              {room && (
+                <button
                   onClick={() => void handleCompact("")}
                   disabled={compactingRoomId === room.id}
                   title="将当前对话历史压缩为结构化摘要（不删除历史原文，支持 /compact 指令）"
@@ -2954,6 +3180,7 @@ export default function App() {
                     onClick={() => {
                       if (!contextMenuOpen) {
                         setDraftPinned(room.pinned_context ?? "");
+                        setDraftCompactSummary(room.compact_summary ?? "");
                         setDraftSummary(room.rolling_summary ?? "");
                         setDraftColdLimit(room.cold_start_context_limit ?? 8);
                         setDraftRunBudgetSecs(room.run_budget_secs ?? 1800);
@@ -3039,10 +3266,10 @@ export default function App() {
                       <div className="flex-1 min-h-0 flex flex-col gap-3 overflow-y-auto scroll-thin select-text">
                         <div className="flex-1 min-h-[84px] flex flex-col gap-1">
                           <div className="flex items-center justify-between text-[11px] text-[var(--muted)] shrink-0">
-                            <span>
+                            <span className="font-medium text-[var(--fg)]">
                               {tr(
-                                "手动钉选群背景（类似群公告，不被覆盖）",
-                                "Pinned Room Context (always kept, never overwritten)",
+                                "房间铁律 / 硬约束（永不被覆盖，跨压缩常驻）",
+                                "Room Iron Rules (permanent constraints across /compact)",
                               )}
                             </span>
                             {draftPinned.trim() && (
@@ -3059,37 +3286,98 @@ export default function App() {
                             value={draftPinned}
                             onChange={(e) => setDraftPinned(e.target.value)}
                             placeholder={tr(
-                              "例如：本项目是 Rust + Tauri 桌面应用，严禁修改旧表结构...",
-                              "e.g., This repo is a Rust + Tauri app. Do not break existing SQLite schemas...",
+                              "例如：- 绝不 taskkill 运行中的 exe；- 打包必用 npx tauri build --no-bundle...",
+                              "e.g., - Never break existing SQLite schemas; - Always verify build artifacts...",
                             )}
                             className="flex-1 min-h-[58px] w-full px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] text-[11px] leading-relaxed resize-none overflow-y-auto scroll-thin focus:outline-none focus:border-[var(--primary)]"
                           />
                         </div>
 
-                        <div className="flex-[1.35] min-h-[104px] flex flex-col gap-1">
-                          <div className="flex items-center justify-between text-[11px] text-[var(--muted)] shrink-0">
-                            <span>
-                              {tr(
-                                "自动主线纪要（0 额外 Token，透明可改）",
-                                "Auto Rolling Summary (0 extra tokens, editable)",
+                        {(room.compact_summary?.trim() || draftCompactSummary.trim()) && (
+                          <div className="flex-1 min-h-[82px] flex flex-col gap-1">
+                            <div className="flex items-center justify-between text-[11px] text-[var(--muted)] shrink-0">
+                              <span className="font-medium text-[var(--fg)]">
+                                {tr(
+                                  "压缩归档记忆（/compact 生成，压缩点前已封存）",
+                                  "Archived Compact Summary (from /compact)",
+                                )}
+                              </span>
+                              {draftCompactSummary.trim() && (
+                                <button
+                                  type="button"
+                                  onClick={() => setDraftCompactSummary("")}
+                                  className="hover:text-[#ef4444]"
+                                >
+                                  {tr("清空", "Clear")}
+                                </button>
                               )}
-                            </span>
-                            {draftSummary.trim() && (
+                            </div>
+                            <textarea
+                              value={draftCompactSummary}
+                              onChange={(e) => setDraftCompactSummary(e.target.value)}
+                              className="flex-1 min-h-[60px] w-full px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] text-[11px] font-mono leading-relaxed resize-none overflow-y-auto scroll-thin focus:outline-none focus:border-[var(--primary)]"
+                            />
+                          </div>
+                        )}
+
+                        <div className="flex-[1.35] min-h-[104px] flex flex-col gap-1">
+                          <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--muted)] shrink-0">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="font-medium text-[var(--fg)] shrink-0">
+                                {tr("AI 动态背景纪要", "AI Rolling Context")}
+                              </span>
+                              {primarySidebarAiAgent && (
+                                <span
+                                  className="text-[10px] text-[var(--muted)] truncate"
+                                  title={tr(
+                                    "严格按左侧栏成员顺位选择首位可用成员归纳",
+                                    "Follows left sidebar member order (#1 runnable)",
+                                  )}
+                                >
+                                  ({tr("首位", "#1")}: @{primarySidebarAiAgent.handle}
+                                  {primarySidebarAiAgent.model ? ` · ${primarySidebarAiAgent.model}` : ""})
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
                               <button
                                 type="button"
-                                onClick={() => setDraftSummary("")}
-                                className="hover:text-[#ef4444]"
+                                disabled={summarizingRoomId === room.id}
+                                onClick={() => void handleSummarizeContext()}
+                                title={
+                                  primarySidebarAiAgent
+                                    ? tr(
+                                        `由左侧首位可用成员 @${primarySidebarAiAgent.handle} 走只读旁路重新归纳`,
+                                        `Summarize with top sidebar agent @${primarySidebarAiAgent.handle}`,
+                                      )
+                                    : tr("立即归纳房间背景纪要", "Summarize room context now")
+                                }
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[var(--primary)]/40 bg-[var(--primary)]/10 text-[var(--primary)] hover:bg-[var(--primary)]/20 text-[10.5px] font-medium disabled:opacity-50 transition"
                               >
-                                {tr("清空", "Clear")}
+                                <Sparkles className={`w-3 h-3 ${summarizingRoomId === room.id ? "animate-pulse" : ""}`} />
+                                <span>
+                                  {summarizingRoomId === room.id
+                                    ? tr("归纳中...", "Summarizing...")
+                                    : tr("AI 立即归纳", "AI Summarize")}
+                                </span>
                               </button>
-                            )}
+                              {draftSummary.trim() && (
+                                <button
+                                  type="button"
+                                  onClick={() => setDraftSummary("")}
+                                  className="hover:text-[#ef4444]"
+                                >
+                                  {tr("清空", "Clear")}
+                                </button>
+                              )}
+                            </div>
                           </div>
                           <textarea
                             value={draftSummary}
                             onChange={(e) => setDraftSummary(e.target.value)}
                             placeholder={tr(
-                              "对话开始后将自动沉淀需求与关键进展，也可手动微调...",
-                              "Key requirements and progress are summarized automatically here...",
+                              "每累积 6 条实质对话自动由左侧首位可用成员归纳（也可随时点右上角「AI 立即归纳」或手动微调）...",
+                              "Automatically synthesized by your top sidebar agent every 6 turns, or click AI Summarize anytime...",
                             )}
                             className="flex-1 min-h-[76px] w-full px-2 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] text-[11px] font-mono leading-relaxed resize-none overflow-y-auto scroll-thin focus:outline-none focus:border-[var(--primary)]"
                           />
@@ -3184,6 +3472,9 @@ export default function App() {
                                 draftSummary,
                                 draftColdLimit,
                                 draftRunBudgetSecs,
+                                room.compact_summary?.trim() || draftCompactSummary.trim()
+                                  ? draftCompactSummary
+                                  : null,
                               );
                               await loadSnapshot(room.id);
                               setContextMenuOpen(false);
@@ -3806,34 +4097,88 @@ export default function App() {
                     for (const mm of displayedMessages) {
                       if (mm.detail?.kind === "compact_divider") lastCompactingId = mm.id;
                     }
-                    return displayedMessages.map((m) => (
-                      <div key={m.id} id={`msg-${m.id}`}>
-                        <MessageItem
-                          message={m}
-                          roomId={room.id}
-                          quotedMessage={
-                            m.reply_to_id ? (displayedMessageById.get(m.reply_to_id) ?? null) : null
-                          }
-                          activeCompactSummary={
-                            m.id === lastCompactingId ? (room.compact_summary ?? "") : undefined
-                          }
-                          onUpdateCompactSummary={
-                            m.id === lastCompactingId ? handleUpdateCompactSummary : undefined
-                          }
-                          onApprovePlan={handleApprovePlan}
-                          onResolveDecision={handleResolveDecision}
-                          onCopyWakeup={copyIdeWakeupPrompt}
-                          onQuote={handleQuote}
-                          onJumpToMessage={handleJumpToMessage}
-                          onSaveArtifact={handleSaveMessageAsArtifact}
-                          onRecallMessage={handleRecallMessage}
-                          onReeditRecalled={handleReeditRecalled}
-                          onDeleteMessage={handleDeleteMessage}
-                          onRollbackTurn={handleRollbackTurn}
-                          onOpenModelPicker={openModelPopoverByHandle}
-                        />
-                      </div>
-                    ));
+                    const activePendingIds = new Set(
+                      (snapshot?.pending_turns ?? []).map((p) => p.id),
+                    );
+                    const activePendingByHandle = new Set(
+                      (snapshot?.pending_turns ?? []).map((p) => p.agent_handle.toLowerCase()),
+                    );
+                    const latestLegacyFailedMsgByHandle = new Map<string, string>();
+                    for (const mm of displayedMessages) {
+                      if (
+                        typeof mm.detail?.turn_outcome === "string" &&
+                        mm.detail.turn_outcome !== "valid" &&
+                        typeof mm.detail?.pending_turn_id !== "string"
+                      ) {
+                        const h = (
+                          typeof mm.detail?.target_handle === "string"
+                            ? mm.detail.target_handle
+                            : mm.sender_handle
+                        ).toLowerCase();
+                        latestLegacyFailedMsgByHandle.set(h, mm.id);
+                      }
+                    }
+                    const runnableHandles = agents
+                      .filter(
+                        (a) =>
+                          a.adapter_type !== "mcp_client" ||
+                          (snapshot?.mcp_states?.[a.handle] ?? "offline") !== "offline",
+                      )
+                      .map((a) => a.handle);
+                    return displayedMessages.map((m) => {
+                      const failedHandle =
+                        typeof m.detail?.target_handle === "string"
+                          ? m.detail.target_handle
+                          : m.sender_handle;
+                      const msgPendingId =
+                        typeof m.detail?.pending_turn_id === "string"
+                          ? m.detail.pending_turn_id
+                          : null;
+                      const hasPending = msgPendingId
+                        ? activePendingIds.has(msgPendingId)
+                        : typeof m.detail?.turn_outcome === "string" &&
+                          m.detail.turn_outcome !== "valid" &&
+                          activePendingByHandle.has(failedHandle.toLowerCase()) &&
+                          latestLegacyFailedMsgByHandle.get(failedHandle.toLowerCase()) === m.id;
+                      const transferPeers = runnableHandles.filter(
+                        (h) => h.toLowerCase() !== failedHandle.toLowerCase(),
+                      );
+                      return (
+                        <div key={m.id} id={`msg-${m.id}`}>
+                          <MessageItem
+                            message={m}
+                            roomId={room.id}
+                            quotedMessage={
+                              m.reply_to_id ? (displayedMessageById.get(m.reply_to_id) ?? null) : null
+                            }
+                            activeCompactSummary={
+                              m.id === lastCompactingId ? (room.compact_summary ?? "") : undefined
+                            }
+                            onUpdateCompactSummary={
+                              m.id === lastCompactingId ? handleUpdateCompactSummary : undefined
+                            }
+                            onApprovePlan={handleApprovePlan}
+                            onResolveDecision={handleResolveDecision}
+                            onCopyWakeup={copyIdeWakeupPrompt}
+                            onQuote={handleQuote}
+                            onJumpToMessage={handleJumpToMessage}
+                            onSaveArtifact={handleSaveMessageAsArtifact}
+                            onRecallMessage={handleRecallMessage}
+                            onReeditRecalled={handleReeditRecalled}
+                            onDeleteMessage={handleDeleteMessage}
+                            onRollbackTurn={handleRollbackTurn}
+                            onOpenModelPicker={openModelPopoverByHandle}
+                            hasActivePendingTurn={hasPending}
+                            transferPeerHandles={transferPeers}
+                            onRetryPendingTurn={handleRetryPendingTurn}
+                            onTransferPendingTurn={handleTransferPendingTurn}
+                            onPromoteFallbackModel={handlePromoteFallbackModel}
+                            onOpenCollabSettings={() => openCollabSettings("room")}
+                            onPinIronRule={handlePinIronRule}
+                          />
+                        </div>
+                      );
+                    });
                   })()}
 
                   {/* Concurrent Multi-Agent Streaming Preview + Frameless Minimalist Working Rows */}
@@ -4536,6 +4881,7 @@ export default function App() {
               onJumpToMessage={handleJumpToMessage}
               onUseSkill={handleUseSkill}
               onBindRoomDirectory={handleBindRoomDirectory}
+              externalSkillDraft={externalSkillDraft}
               onCollapse={handleCollapseRight}
             />
           </>
@@ -4816,12 +5162,19 @@ export default function App() {
         </div>
       )}
 
-      {/* Settings Modal (R-19) */}
+      {/* Settings Modal (R-19 + R-31 Two-tier Collab & Resilience) */}
       <SettingsModal
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         theme={theme}
         onSelectTheme={(next) => setTheme(next)}
+        initialSection={settingsInitialSection}
+        initialScope={settingsInitialScope}
+        room={room}
+        agents={agents}
+        onPolicySaved={() => {
+          if (room) void loadSnapshot(room.id);
+        }}
       />
 
       {/* Quick Guide Modal (? 指引) */}
@@ -4923,6 +5276,20 @@ export default function App() {
               : info?.source === "cli_live" || info?.source === "http_live"
                 ? tr("实时探测", "Live")
                 : tr("预置列表", "Preset");
+          const fromCard = modelPopover.fromErrorCard === true;
+          const hasParkedTurn = (snapshot?.pending_turns ?? []).some(
+            (p) => p.agent_handle.toLowerCase() === targetAgent.handle.toLowerCase(),
+          );
+          const resumePolicy = snapshot?.resolved_policy?.on_model_switch_resume ?? "error_card_only";
+          const willAutoResume =
+            hasParkedTurn &&
+            (resumePolicy === "always_auto" ||
+              (resumePolicy === "error_card_only" && fromCard));
+          const canonicalEng = canonicalEngineKey(targetAgent);
+          const effectiveFallbacks =
+            targetAgent.fallback_models !== undefined && targetAgent.fallback_models !== null
+              ? targetAgent.fallback_models
+              : (snapshot?.resolved_policy?.engine_fallback_models?.[canonicalEng] ?? []);
 
           return (
             <div
@@ -4930,6 +5297,13 @@ export default function App() {
               style={{ top: modelPopover.top, left: modelPopover.left }}
               className="fixed z-50 w-[304px] rounded-xl border border-[var(--border)] bg-[var(--card)] shadow-2xl text-xs overflow-hidden flex flex-col"
             >
+              {hasParkedTurn && (
+                <div className="px-3 py-1.5 bg-[var(--primary)]/12 border-b border-[var(--primary)]/25 text-[10.5px] text-[var(--primary)] font-medium">
+                  {willAutoResume
+                    ? tr("存在挂起任务：切换模型后将自动续跑", "Parked turn: will auto-resume after switching")
+                    : tr("存在挂起任务：切完后请点卡片「重试本轮」", "Parked turn: click Retry Turn after switching")}
+                </div>
+              )}
               {/* Header */}
               <div className="px-3 py-2 border-b border-[var(--border)] bg-[var(--bg)]/60 flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 min-w-0">
@@ -4977,6 +5351,7 @@ export default function App() {
                           targetAgent,
                           pick,
                           targetAgent.reasoning ?? null,
+                          fromCard,
                         );
                         setModelPopover(null);
                       }
@@ -5000,6 +5375,7 @@ export default function App() {
                         targetAgent,
                         null,
                         targetAgent.reasoning ?? null,
+                        fromCard,
                       );
                       setModelPopover(null);
                     }}
@@ -5029,6 +5405,7 @@ export default function App() {
                         targetAgent,
                         modelSearch.trim(),
                         targetAgent.reasoning ?? null,
+                        fromCard,
                       );
                       setModelPopover(null);
                     }}
@@ -5057,6 +5434,7 @@ export default function App() {
                           targetAgent,
                           m.id,
                           targetAgent.reasoning ?? null,
+                          fromCard,
                         );
                         setModelPopover(null);
                       }}
@@ -5095,6 +5473,7 @@ export default function App() {
                               targetAgent,
                               id,
                               targetAgent.reasoning ?? null,
+                              fromCard,
                             );
                             setModelPopover(null);
                           }}
@@ -5156,6 +5535,31 @@ export default function App() {
                     </div>
                   </div>
                 )}
+                {/* Lightweight Fallback Summary + 1-click jump to Room Resilience Settings */}
+                <div className="flex items-center justify-between gap-2 pt-0.5 text-[10px]">
+                  <span className="text-[var(--muted)] truncate">
+                    {tr("备用模型", "Fallback")}:{" "}
+                    <span className="font-mono text-[var(--fg)]/85">
+                      {targetAgent.fallback_models !== undefined &&
+                      targetAgent.fallback_models !== null &&
+                      targetAgent.fallback_models.length === 0
+                        ? tr("本聊天已禁用", "Disabled")
+                        : effectiveFallbacks.length > 0
+                          ? effectiveFallbacks.join(" → ")
+                          : tr("未配置", "None")}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setModelPopover(null);
+                      openCollabSettings("room");
+                    }}
+                    className="text-[var(--primary)] hover:underline shrink-0 font-medium"
+                  >
+                    {tr("配置", "Configure")}
+                  </button>
+                </div>
                 <div className="text-[10px] text-[var(--muted)]">
                   {tr(
                     "切换模型自动保留当前会话上下文，下轮立即生效",

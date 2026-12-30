@@ -83,6 +83,284 @@ impl RoomStatus {
 
 pub const DEFAULT_RUN_BUDGET_SECS: u64 = 1800;
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
+pub const DEFAULT_TOOL_IDLE_TIMEOUT_SECS: u64 = 900;
+
+/// Behavior when the user manually switches an agent's model while it has a parked failed turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnModelSwitchResume {
+    /// Auto-resume immediately only when the model popover was opened from an error/rescue card.
+    ErrorCardOnly,
+    /// Auto-resume whenever the agent has a parked failed turn and its model is switched.
+    AlwaysAuto,
+    /// Never auto-resume on model switch; user always clicks "Retry turn" manually.
+    ManualOnly,
+}
+
+impl Default for OnModelSwitchResume {
+    fn default() -> Self {
+        Self::ErrorCardOnly
+    }
+}
+
+/// Whether an automatic fallback model switch is temporary for the failed turn or updates the primary model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FallbackPersistence {
+    /// Use the fallback model only for this turn; subsequent turns return to the primary model.
+    TurnOnly,
+    /// Permanently update the agent's primary model when a fallback model takes over.
+    UpdatePrimary,
+}
+
+impl Default for FallbackPersistence {
+    fn default() -> Self {
+        Self::TurnOnly
+    }
+}
+
+fn default_transient_retry_count() -> u8 {
+    2
+}
+
+fn default_auto_review_rounds() -> u8 {
+    3
+}
+
+fn default_idle_timeout_secs_val() -> u64 {
+    DEFAULT_IDLE_TIMEOUT_SECS
+}
+
+fn default_tool_idle_timeout_secs_val() -> u64 {
+    DEFAULT_TOOL_IDLE_TIMEOUT_SECS
+}
+
+/// Effective collaboration & resilience policy (used for both global defaults and resolved per-room policy).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollabPolicy {
+    #[serde(default)]
+    pub on_model_switch_resume: OnModelSwitchResume,
+    #[serde(default)]
+    pub fallback_persistence: FallbackPersistence,
+    #[serde(default = "default_transient_retry_count")]
+    pub transient_retry_count: u8,
+    #[serde(default = "default_true")]
+    pub auto_review_enabled: bool,
+    #[serde(default = "default_auto_review_rounds")]
+    pub auto_review_rounds: u8,
+    #[serde(default = "default_true")]
+    pub auto_review_allow_refresh: bool,
+    #[serde(default = "default_idle_timeout_secs_val")]
+    pub idle_timeout_secs: u64,
+    #[serde(default = "default_tool_idle_timeout_secs_val")]
+    pub tool_idle_timeout_secs: u64,
+    #[serde(default = "default_true")]
+    pub auto_summary_enabled: bool,
+    /// Optional lightweight agent handle override for background auto-summary
+    /// (`None` = strictly follow left sidebar member order, #1 runnable first).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_summary_agent_handle: Option<String>,
+    /// Global default fallback model chain per canonical engine key (e.g. "hermes", "agy", "claude").
+    #[serde(default)]
+    pub engine_fallback_models: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+impl Default for CollabPolicy {
+    fn default() -> Self {
+        Self {
+            on_model_switch_resume: OnModelSwitchResume::ErrorCardOnly,
+            fallback_persistence: FallbackPersistence::TurnOnly,
+            transient_retry_count: 2,
+            auto_review_enabled: true,
+            auto_review_rounds: 3,
+            auto_review_allow_refresh: true,
+            idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
+            tool_idle_timeout_secs: DEFAULT_TOOL_IDLE_TIMEOUT_SECS,
+            auto_summary_enabled: true,
+            auto_summary_agent_handle: None,
+            engine_fallback_models: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+impl CollabPolicy {
+    pub fn sanitized(mut self) -> Self {
+        self.transient_retry_count = self.transient_retry_count.min(3);
+        self.auto_review_rounds = self.auto_review_rounds.clamp(1, 10);
+        self.idle_timeout_secs = self.idle_timeout_secs.clamp(60, 1800);
+        self.tool_idle_timeout_secs = self
+            .tool_idle_timeout_secs
+            .clamp(120, 3600)
+            .max(self.idle_timeout_secs);
+        self.auto_summary_agent_handle = self
+            .auto_summary_agent_handle
+            .as_deref()
+            .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        for models in self.engine_fallback_models.values_mut() {
+            let mut dedup: Vec<String> = Vec::new();
+            for m in models.iter() {
+                let t = m.trim();
+                if !t.is_empty() && !dedup.iter().any(|x| x == t) {
+                    dedup.push(t.to_string());
+                    if dedup.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+            *models = dedup;
+        }
+        self.engine_fallback_models.retain(|k, v| !k.trim().is_empty() && !v.is_empty());
+        self
+    }
+
+    pub fn apply_overrides(&self, ov: &RoomPolicyOverrides) -> Self {
+        let merged = Self {
+            on_model_switch_resume: ov
+                .on_model_switch_resume
+                .unwrap_or(self.on_model_switch_resume),
+            fallback_persistence: ov.fallback_persistence.unwrap_or(self.fallback_persistence),
+            transient_retry_count: ov
+                .transient_retry_count
+                .unwrap_or(self.transient_retry_count),
+            auto_review_enabled: ov.auto_review_enabled.unwrap_or(self.auto_review_enabled),
+            auto_review_rounds: ov.auto_review_rounds.unwrap_or(self.auto_review_rounds),
+            auto_review_allow_refresh: ov
+                .auto_review_allow_refresh
+                .unwrap_or(self.auto_review_allow_refresh),
+            idle_timeout_secs: ov.idle_timeout_secs.unwrap_or(self.idle_timeout_secs),
+            tool_idle_timeout_secs: ov
+                .tool_idle_timeout_secs
+                .unwrap_or(self.tool_idle_timeout_secs),
+            auto_summary_enabled: ov.auto_summary_enabled.unwrap_or(self.auto_summary_enabled),
+            auto_summary_agent_handle: ov
+                .auto_summary_agent_handle
+                .clone()
+                .or_else(|| self.auto_summary_agent_handle.clone()),
+            engine_fallback_models: self.engine_fallback_models.clone(),
+        };
+        merged.sanitized()
+    }
+}
+
+/// Sparse per-room policy overrides: `None` inherits the global `CollabPolicy` default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomPolicyOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_model_switch_resume: Option<OnModelSwitchResume>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_persistence: Option<FallbackPersistence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transient_retry_count: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_review_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_review_rounds: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_review_allow_refresh: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_idle_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_summary_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_summary_agent_handle: Option<String>,
+}
+
+/// Turn validity classification persisted in `messages.detail.turn_outcome`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOutcome {
+    Valid,
+    TransientError,
+    ModelInvalid,
+    /// Endpoint/account auth failure (401 / invalid API key): immediate stop, do NOT burn fallback pool.
+    AccountError,
+    Timeout,
+    Cancelled,
+}
+
+impl TurnOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TurnOutcome::Valid => "valid",
+            TurnOutcome::TransientError => "transient_error",
+            TurnOutcome::ModelInvalid => "model_invalid",
+            TurnOutcome::AccountError => "account_error",
+            TurnOutcome::Timeout => "timeout",
+            TurnOutcome::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "transient_error" => TurnOutcome::TransientError,
+            "model_invalid" => TurnOutcome::ModelInvalid,
+            "account_error" => TurnOutcome::AccountError,
+            "timeout" => TurnOutcome::Timeout,
+            "cancelled" => TurnOutcome::Cancelled,
+            _ => TurnOutcome::Valid,
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        matches!(self, TurnOutcome::Valid)
+    }
+}
+
+/// Snapshot of a parked failed turn waiting for user retry, model switch, or transfer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingTurnInfo {
+    pub id: String,
+    pub room_id: String,
+    pub agent_handle: String,
+    pub chain_id: String,
+    pub outcome: String,
+    pub error_message: String,
+    pub failed_model: Option<String>,
+    pub role_label: String,
+    pub created_at: i64,
+}
+
+/// Map an agent's adapter & preset into a canonical engine family key for global fallback inheritance.
+pub fn canonical_engine_key(adapter_type: &str, adapter_config: &serde_json::Value) -> String {
+    match adapter_type {
+        adapter::CLI_HERMES => "hermes".to_string(),
+        adapter::HTTP_OPENAI => "http_openai".to_string(),
+        adapter::MCP_CLIENT => "mcp_client".to_string(),
+        adapter::CLI_ACP | adapter::CLI_GENERIC => {
+            let preset = adapter_config
+                .get("preset")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if preset.starts_with("agy") {
+                "agy".to_string()
+            } else if preset.starts_with("claude") {
+                "claude".to_string()
+            } else if preset.starts_with("codex") {
+                "codex".to_string()
+            } else if preset.starts_with("gemini") {
+                "gemini".to_string()
+            } else if preset.starts_with("opencode") {
+                "opencode".to_string()
+            } else if preset.starts_with("kiro") {
+                "kiro".to_string()
+            } else if preset.starts_with("cursor") {
+                "cursor".to_string()
+            } else if preset.starts_with("aider") {
+                "aider".to_string()
+            } else if !preset.is_empty() {
+                preset
+            } else {
+                "custom".to_string()
+            }
+        }
+        other => other.to_string(),
+    }
+}
 
 fn default_cold_start_context_limit() -> i64 {
     8
@@ -137,6 +415,9 @@ pub struct Room {
     /// Compliance lock: when true, no prompts/code/events may leave this machine.
     #[serde(default)]
     pub local_only: bool,
+    /// Sparse per-room overrides on top of global `CollabPolicy` defaults (R-31).
+    #[serde(default)]
+    pub policy_overrides: RoomPolicyOverrides,
     pub status: RoomStatus,
     pub created_at: i64,
 }
@@ -377,6 +658,10 @@ pub struct Agent {
     /// Monotonic SQLite `messages.rowid` watermark tracking the last message consumed by this agent.
     #[serde(default)]
     pub last_seen_seq: i64,
+    /// Optional per-room fallback model chain override for this agent (R-31):
+    /// `None` = inherit global engine default; `Some([])` = explicitly disabled in this room.
+    #[serde(default)]
+    pub fallback_models: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
