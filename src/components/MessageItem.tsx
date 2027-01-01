@@ -368,6 +368,12 @@ interface MessageItemProps {
   /** Whether the agent for this message currently has an active parked failed turn. */
   hasActivePendingTurn?: boolean;
   onRetryPendingTurn?: (roomId: string, agentHandle: string) => void | Promise<void>;
+  onContinuePendingTurn?: (
+    roomId: string,
+    agentHandle: string,
+    progressHint: string,
+    completedSteps: number,
+  ) => void | Promise<void>;
   onTransferPendingTurn?: (
     roomId: string,
     fromHandle: string,
@@ -398,6 +404,7 @@ export const MessageItem = React.memo(function MessageItem({
   transferPeerHandles = [],
   hasActivePendingTurn = false,
   onRetryPendingTurn,
+  onContinuePendingTurn,
   onTransferPendingTurn,
   onPromoteFallbackModel,
   onOpenCollabSettings,
@@ -1322,11 +1329,35 @@ export const MessageItem = React.memo(function MessageItem({
               )}
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
+              {hasActivePendingTurn &&
+                onContinuePendingTurn &&
+                (trace.length > 0 || m.summary_text.trim().length > 20) && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void onContinuePendingTurn(
+                        roomId,
+                        failedTargetHandle,
+                        m.summary_text,
+                        trace.length,
+                      )
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[var(--primary)] text-white hover:opacity-90 font-medium transition"
+                  >
+                    <ArrowRight className="w-3 h-3" />
+                    <span>{tr("接着刚才继续", "Resume Progress")}</span>
+                  </button>
+                )}
               {hasActivePendingTurn && onRetryPendingTurn && (
                 <button
                   type="button"
                   onClick={() => void onRetryPendingTurn(roomId, failedTargetHandle)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[var(--primary)] text-white hover:opacity-90 font-medium transition"
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-medium transition ${
+                    onContinuePendingTurn &&
+                    (trace.length > 0 || m.summary_text.trim().length > 20)
+                      ? "border border-[var(--border)] bg-[var(--bg)] text-[var(--fg)] hover:border-[var(--primary)]"
+                      : "bg-[var(--primary)] text-white hover:opacity-90"
+                  }`}
                 >
                   <RefreshCw className="w-3 h-3" />
                   <span>{tr("重试本轮", "Retry Turn")}</span>

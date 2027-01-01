@@ -83,6 +83,7 @@ impl RoomStatus {
 
 pub const DEFAULT_RUN_BUDGET_SECS: u64 = 1800;
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
+pub const DEFAULT_AUTO_SUMMARY_INTERVAL: u32 = 6;
 pub const DEFAULT_TOOL_IDLE_TIMEOUT_SECS: u64 = 900;
 
 /// Behavior when the user manually switches an agent's model while it has a parked failed turn.
@@ -130,9 +131,37 @@ fn default_auto_review_rounds() -> u8 {
 fn default_idle_timeout_secs_val() -> u64 {
     DEFAULT_IDLE_TIMEOUT_SECS
 }
+fn default_auto_summary_interval_val() -> u32 {
+    DEFAULT_AUTO_SUMMARY_INTERVAL
+}
+
+pub const DEFAULT_MAX_AUTO_HOPS: i64 = -1;
+
+fn default_max_auto_hops_val() -> i64 {
+    DEFAULT_MAX_AUTO_HOPS
+}
 
 fn default_tool_idle_timeout_secs_val() -> u64 {
     DEFAULT_TOOL_IDLE_TIMEOUT_SECS
+}
+
+/// How runners behave when an idle or wall-clock threshold is reached during a live turn.
+/// Default is `SoftWarn` (never blindly kill a healthy long-running subprocess; alert the user
+/// with an inline Stop button instead, matching Zed ACP / Claude Code background semantics).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeoutAction {
+    /// Emit a non-destructive silence alert in the Working row; keep running until done, crashed, or stopped by user.
+    #[default]
+    SoftWarn,
+    /// Hard-abort only if the agent never emitted a single tool step (`tool_steps == 0`); once tools run, soft-warn only.
+    FirstTokenOnly,
+    /// Enforce hard automatic abort on idle/budget timeout (legacy / unattended behavior).
+    HardAbort,
+}
+
+fn default_timeout_action() -> TimeoutAction {
+    TimeoutAction::SoftWarn
 }
 
 /// Effective collaboration & resilience policy (used for both global defaults and resolved per-room policy).
@@ -144,18 +173,26 @@ pub struct CollabPolicy {
     pub fallback_persistence: FallbackPersistence,
     #[serde(default = "default_transient_retry_count")]
     pub transient_retry_count: u8,
+    /// Global default auto-debate hop limit (`-1` = unlimited, `0` = manual approval, `1..=50` = cap).
+    #[serde(default = "default_max_auto_hops_val")]
+    pub max_auto_hops: i64,
     #[serde(default = "default_true")]
     pub auto_review_enabled: bool,
     #[serde(default = "default_auto_review_rounds")]
     pub auto_review_rounds: u8,
     #[serde(default = "default_true")]
     pub auto_review_allow_refresh: bool,
+    #[serde(default = "default_timeout_action")]
+    pub timeout_action: TimeoutAction,
     #[serde(default = "default_idle_timeout_secs_val")]
     pub idle_timeout_secs: u64,
     #[serde(default = "default_tool_idle_timeout_secs_val")]
     pub tool_idle_timeout_secs: u64,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub auto_summary_enabled: bool,
+    /// Number of valid substantive replies between automatic background AI summary refreshes.
+    #[serde(default = "default_auto_summary_interval_val")]
+    pub auto_summary_interval: u32,
     /// Optional lightweight agent handle override for background auto-summary
     /// (`None` = strictly follow left sidebar member order, #1 runnable first).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -171,12 +208,15 @@ impl Default for CollabPolicy {
             on_model_switch_resume: OnModelSwitchResume::ErrorCardOnly,
             fallback_persistence: FallbackPersistence::TurnOnly,
             transient_retry_count: 2,
+            max_auto_hops: DEFAULT_MAX_AUTO_HOPS,
             auto_review_enabled: true,
             auto_review_rounds: 3,
             auto_review_allow_refresh: true,
+            timeout_action: TimeoutAction::SoftWarn,
             idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
             tool_idle_timeout_secs: DEFAULT_TOOL_IDLE_TIMEOUT_SECS,
-            auto_summary_enabled: true,
+            auto_summary_enabled: false,
+            auto_summary_interval: DEFAULT_AUTO_SUMMARY_INTERVAL,
             auto_summary_agent_handle: None,
             engine_fallback_models: std::collections::BTreeMap::new(),
         }
@@ -186,12 +226,18 @@ impl Default for CollabPolicy {
 impl CollabPolicy {
     pub fn sanitized(mut self) -> Self {
         self.transient_retry_count = self.transient_retry_count.min(3);
+        self.max_auto_hops = self.max_auto_hops.clamp(-1, 50);
         self.auto_review_rounds = self.auto_review_rounds.clamp(1, 10);
-        self.idle_timeout_secs = self.idle_timeout_secs.clamp(60, 1800);
-        self.tool_idle_timeout_secs = self
-            .tool_idle_timeout_secs
-            .clamp(120, 3600)
-            .max(self.idle_timeout_secs);
+        self.auto_summary_interval = self.auto_summary_interval.clamp(2, 100);
+        if self.idle_timeout_secs > 0 {
+            self.idle_timeout_secs = self.idle_timeout_secs.clamp(60, 3600);
+        }
+        if self.tool_idle_timeout_secs > 0 {
+            self.tool_idle_timeout_secs = self.tool_idle_timeout_secs.clamp(120, 7200);
+            if self.idle_timeout_secs > 0 {
+                self.tool_idle_timeout_secs = self.tool_idle_timeout_secs.max(self.idle_timeout_secs);
+            }
+        }
         self.auto_summary_agent_handle = self
             .auto_summary_agent_handle
             .as_deref()
@@ -223,16 +269,19 @@ impl CollabPolicy {
             transient_retry_count: ov
                 .transient_retry_count
                 .unwrap_or(self.transient_retry_count),
+            max_auto_hops: ov.max_auto_hops.unwrap_or(self.max_auto_hops),
             auto_review_enabled: ov.auto_review_enabled.unwrap_or(self.auto_review_enabled),
             auto_review_rounds: ov.auto_review_rounds.unwrap_or(self.auto_review_rounds),
             auto_review_allow_refresh: ov
                 .auto_review_allow_refresh
                 .unwrap_or(self.auto_review_allow_refresh),
+            timeout_action: ov.timeout_action.unwrap_or(self.timeout_action),
             idle_timeout_secs: ov.idle_timeout_secs.unwrap_or(self.idle_timeout_secs),
             tool_idle_timeout_secs: ov
                 .tool_idle_timeout_secs
                 .unwrap_or(self.tool_idle_timeout_secs),
             auto_summary_enabled: ov.auto_summary_enabled.unwrap_or(self.auto_summary_enabled),
+            auto_summary_interval: ov.auto_summary_interval.unwrap_or(self.auto_summary_interval),
             auto_summary_agent_handle: ov
                 .auto_summary_agent_handle
                 .clone()
@@ -253,17 +302,23 @@ pub struct RoomPolicyOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transient_retry_count: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_auto_hops: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_review_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_review_rounds: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_review_allow_refresh: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_action: Option<TimeoutAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_idle_timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_summary_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_summary_interval: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_summary_agent_handle: Option<String>,
 }

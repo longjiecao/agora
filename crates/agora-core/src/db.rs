@@ -295,7 +295,7 @@ impl Db {
                 base_branch       TEXT NOT NULL DEFAULT 'main',
                 collab_mode       TEXT NOT NULL DEFAULT 'lead',
                 lead_agent_id     TEXT,
-                max_auto_hops     INTEGER NOT NULL DEFAULT 0,
+                max_auto_hops     INTEGER NOT NULL DEFAULT -1,
                 anti_sycophancy   INTEGER NOT NULL DEFAULT 1,
                 rolling_summary   TEXT NOT NULL DEFAULT '',
                 worktree_env_files TEXT NOT NULL DEFAULT '[]',
@@ -461,7 +461,7 @@ impl Db {
                      base_branch        TEXT NOT NULL DEFAULT 'main',
                      collab_mode        TEXT NOT NULL DEFAULT 'lead',
                      lead_agent_id      TEXT,
-                     max_auto_hops      INTEGER NOT NULL DEFAULT 0,
+                     max_auto_hops      INTEGER NOT NULL DEFAULT -1,
                      anti_sycophancy    INTEGER NOT NULL DEFAULT 1,
                      rolling_summary    TEXT NOT NULL DEFAULT '',
                      worktree_env_files TEXT NOT NULL DEFAULT '[]',
@@ -790,6 +790,8 @@ impl Db {
         anti_sycophancy: bool,
         worktree_env_files: &[String],
     ) -> Result<()> {
+        let clamped_hops = max_auto_hops.clamp(-1, 50);
+        let prev_room = self.get_room(room_id)?;
         let conn = self.conn()?;
         conn.execute(
             "UPDATE rooms
@@ -800,11 +802,23 @@ impl Db {
                 room_id,
                 collab_mode.as_str(),
                 lead_agent_id,
-                max_auto_hops,
+                clamped_hops,
                 anti_sycophancy,
                 to_json(&worktree_env_files.to_vec())?,
             ],
         )?;
+        // Only record a per-room `max_auto_hops` override when the caller explicitly changed it,
+        // so unrelated room edits (mode/strict toggle) never break global-default inheritance.
+        if let Some(prev) = prev_room {
+            if prev.max_auto_hops != clamped_hops {
+                let mut ov = prev.policy_overrides;
+                ov.max_auto_hops = Some(clamped_hops);
+                conn.execute(
+                    "UPDATE rooms SET policy_overrides_json = ?2 WHERE id = ?1",
+                    params![room_id, to_json(&ov)?],
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -3109,7 +3123,7 @@ mod tests {
                     base_branch        TEXT NOT NULL DEFAULT 'main',
                     collab_mode        TEXT NOT NULL DEFAULT 'lead',
                     lead_agent_id      TEXT,
-                    max_auto_hops      INTEGER NOT NULL DEFAULT 0,
+                    max_auto_hops      INTEGER NOT NULL DEFAULT -1,
                     anti_sycophancy    INTEGER NOT NULL DEFAULT 1,
                     rolling_summary    TEXT NOT NULL DEFAULT '',
                     worktree_env_files TEXT NOT NULL DEFAULT '[]',

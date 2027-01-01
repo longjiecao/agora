@@ -347,6 +347,26 @@ export const api = {
         roomId,
       },
     ),
+  continuePendingTurn: (
+    roomId: string,
+    agentHandle: string,
+    progressHint?: string | null,
+    completedSteps?: number | null,
+  ) =>
+    invokeLogged<boolean>(
+      "cmd_continue_pending_turn",
+      {
+        roomId,
+        agentHandle,
+        progressHint: progressHint ?? null,
+        completedSteps: completedSteps ?? null,
+      },
+      {
+        label: `断点续跑 @${agentHandle} 挂起轮次`,
+        source: "Hub",
+        roomId,
+      },
+    ),
   transferPendingTurn: (roomId: string, fromHandle: string, toHandle: string) =>
     invokeLogged<boolean>(
       "cmd_transfer_pending_turn",

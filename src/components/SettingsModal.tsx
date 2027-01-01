@@ -31,6 +31,7 @@ import type {
   OnModelSwitchResume,
   Room,
   RoomPolicyOverrides,
+  TimeoutAction,
 } from "../types";
 
 export type ThemeId = "dark" | "light" | "warm" | "dopamine";
@@ -54,12 +55,15 @@ const DEFAULT_COLLAB_POLICY: CollabPolicy = {
   on_model_switch_resume: "error_card_only",
   fallback_persistence: "turn_only",
   transient_retry_count: 2,
+  max_auto_hops: -1,
   auto_review_enabled: true,
   auto_review_rounds: 3,
   auto_review_allow_refresh: true,
+  timeout_action: "soft_warn",
   idle_timeout_secs: 300,
   tool_idle_timeout_secs: 900,
-  auto_summary_enabled: true,
+  auto_summary_enabled: false,
+  auto_summary_interval: 6,
   engine_fallback_models: {},
 };
 
@@ -613,12 +617,15 @@ export function SettingsModal({
                         on_model_switch_resume: null,
                         fallback_persistence: null,
                         transient_retry_count: null,
+                        max_auto_hops: null,
                         auto_review_enabled: null,
                         auto_review_rounds: null,
                         auto_review_allow_refresh: null,
+                        timeout_action: null,
                         idle_timeout_secs: null,
                         tool_idle_timeout_secs: null,
                         auto_summary_enabled: null,
+                        auto_summary_interval: null,
                         auto_summary_agent_handle: null,
                       })}
                       className="inline-flex items-center gap-1 text-[11px] text-[var(--muted)] hover:text-[var(--primary)]"
@@ -1030,7 +1037,84 @@ export function SettingsModal({
                   </div>
                 </section>
 
-                {/* 5. Autonomous-First Post-Edit Auto-Review Hook */}
+                {/* 5. Auto-Debate Hops (Two-tier: Global Default + Per-Room Override) */}
+                {(() => {
+                  const curHops = effectiveVal("max_auto_hops");
+                  return (
+                    <section className="space-y-2.5 pt-2 border-t border-[var(--border)]/70">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 font-semibold text-[var(--fg)]">
+                          <ArrowRightLeft className="w-3.5 h-3.5 text-[var(--primary)]" />
+                          <span>{tr("自动轮数（自动互辩上限）", "Auto Hops (Debate Limit)")}</span>
+                        </div>
+                        {renderScopeBadge("max_auto_hops")}
+                      </div>
+                      <p className="text-[11px] text-[var(--muted)] leading-relaxed">
+                        {isRoomScope
+                          ? tr(
+                              "覆盖本房间的自动互辩轮数；未覆盖时自动继承全局默认。设为 0 表示每次自动转交都需人工确认。",
+                              "Overrides auto-debate hop limit for this chat; inherits Global Default when unset. Set to 0 for manual approval on every handoff.",
+                            )
+                          : tr(
+                              "所有未单独覆盖的房间默认生效（默认不限：自由互辩直至达成共识；0 = 每轮人工确认）。",
+                              "Applies to all chats without a room override (default Unlimited; 0 = manual approval each turn).",
+                            )}
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {[
+                          { value: -1, label: tr("不限（默认）", "Unlimited (Default)") },
+                          { value: 0, label: tr("0（人工确认）", "0 (Manual)") },
+                          { value: 4, label: tr("4 轮", "4") },
+                          { value: 6, label: tr("6 轮", "6") },
+                          { value: 10, label: tr("10 轮", "10") },
+                        ].map((opt) => (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() => void updatePolicyField("max_auto_hops", opt.value)}
+                            className={`px-2.5 py-1 rounded-lg border text-[11px] transition ${
+                              curHops === opt.value
+                                ? "border-[var(--primary)] bg-[var(--primary)]/12 text-[var(--primary)] font-medium"
+                                : "border-[var(--border)] bg-[var(--bg)] text-[var(--muted)] hover:text-[var(--fg)]"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                        <div className="inline-flex items-center rounded-lg border border-[var(--border)] bg-[var(--bg)] overflow-hidden text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void updatePolicyField(
+                                "max_auto_hops",
+                                curHops < 0 ? 6 : Math.max(0, curHops - 1),
+                              )
+                            }
+                            className="px-2 py-1 hover:bg-[var(--card)] text-[var(--muted)] hover:text-[var(--fg)]"
+                          >
+                            −
+                          </button>
+                          <span className="px-2 py-1 font-semibold tabular-nums border-x border-[var(--border)] min-w-[36px] text-center">
+                            {curHops < 0 ? tr("不限", "∞") : curHops}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void updatePolicyField(
+                                "max_auto_hops",
+                                curHops < 0 ? -1 : curHops >= 20 ? -1 : curHops + 1,
+                              )
+                            }
+                            className="px-2 py-1 hover:bg-[var(--card)] text-[var(--muted)] hover:text-[var(--fg)]"
+                          >
+                            +
+                          </button>
+                        </div>
+                      </div>
+                    </section>
+                  );
+                })()}
+
                 <section className="space-y-2.5 pt-2 border-t border-[var(--border)]/70">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 font-semibold text-[var(--fg)]">
@@ -1130,8 +1214,8 @@ export function SettingsModal({
                   </div>
                   <p className="text-[11px] text-[var(--muted)] leading-relaxed">
                     {tr(
-                      "每累积 6 条实质对话自动按左侧成员顺位（首位可用成员优先）在后台无感提炼结构化背景纪要，替代死板截断；绝不覆写已钉选的房间铁律。",
-                      "Every 6 substantive turns, uses the top sidebar runnable agent in read-only bypass mode to synthesize rolling context without overwriting pinned iron rules.",
+                      `每累积 ${effectiveVal("auto_summary_interval")} 条实质对话自动按左侧成员顺位（首位可用成员优先）在后台无感提炼结构化背景纪要，替代死板截断；绝不覆写已钉选的房间铁律。`,
+                      `Every ${effectiveVal("auto_summary_interval")} substantive turns, uses the top sidebar runnable agent in read-only bypass mode to synthesize rolling context without overwriting pinned iron rules.`,
                     )}
                   </p>
                   <label className="inline-flex items-center gap-2 cursor-pointer text-[11px] text-[var(--fg)]">
@@ -1147,6 +1231,29 @@ export function SettingsModal({
                       {tr("启用里程碑后台 AI 自动归纳", "Enable milestone background AI summaries")}
                     </span>
                   </label>
+                  {effectiveVal("auto_summary_enabled") && (
+                    <div className="flex items-center justify-between gap-2 pt-1">
+                      <span className="text-[11px] text-[var(--muted)] flex items-center gap-1.5">
+                        {tr("触发间隔（条实质回复）", "Trigger interval (substantive turns)")}
+                        {renderScopeBadge("auto_summary_interval")}
+                      </span>
+                      <input
+                        type="number"
+                        min={2}
+                        max={100}
+                        step={1}
+                        value={effectiveVal("auto_summary_interval")}
+                        onChange={(e) => {
+                          const raw = Number.parseInt(e.target.value, 10);
+                          if (!Number.isNaN(raw)) {
+                            const clamped = Math.min(100, Math.max(2, raw));
+                            void updatePolicyField("auto_summary_interval", clamped);
+                          }
+                        }}
+                        className="w-20 px-2 py-1 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[11px] text-[var(--fg)] text-right focus:outline-none focus:border-[var(--primary)]"
+                      />
+                    </div>
+                  )}
                   {effectiveVal("auto_summary_enabled") && isRoomScope && configurableAgents.length > 0 && (
                     <div className="flex items-center justify-between gap-2 pt-1">
                       <span className="text-[11px] text-[var(--muted)]">
@@ -1181,17 +1288,57 @@ export function SettingsModal({
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 font-semibold text-[var(--fg)]">
                       <ShieldCheck className="w-3.5 h-3.5 text-[var(--primary)]" />
-                      <span>{tr("工具感知超时与变更验证上限", "Tool-Aware Timeouts & Verify Cap")}</span>
+                      <span>{tr("长任务超时策略与变更验证上限", "Long-Task Timeout Policy & Verify Cap")}</span>
                     </div>
-                    {renderScopeBadge("tool_idle_timeout_secs")}
+                    {renderScopeBadge("timeout_action")}
+                  </div>
+                  <div className="grid grid-cols-1 gap-1.5">
+                    {(
+                      [
+                        {
+                          id: "soft_warn" as TimeoutAction,
+                          title: tr("仅软提醒，不自动强杀（推荐长任务）", "Soft warning only, never kill (Recommended)"),
+                          sub: tr("进程存活期间只提示已静默时长并保留「中止」按钮，绝不打断克隆/安装/编译等后台任务", "Alerts when silent with a manual Stop button; never kills healthy long-running jobs"),
+                        },
+                        {
+                          id: "first_token_only" as TimeoutAction,
+                          title: tr("仅首响应未动时熔断，开始干活后仅软提醒", "Hard-abort only before first tool step"),
+                          sub: tr("模型连第一步都没响应时自动熔断重试；一旦调用工具干活就不再强杀", "Aborts initial silent LLM hangs; once tools execute, switches to soft warning only"),
+                        },
+                        {
+                          id: "hard_abort" as TimeoutAction,
+                          title: tr("严格硬超时熔断（无人值守模式）", "Strict hard abort (unattended mode)"),
+                          sub: tr("达到静默或总预算上限时自动中止进程并弹出急救卡", "Automatically terminates when silence or wall-clock cap is exceeded"),
+                        },
+                      ] as const
+                    ).map((opt) => {
+                      const active = (effectiveVal("timeout_action") ?? "soft_warn") === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => void updatePolicyField("timeout_action", opt.id)}
+                          className={`px-3 py-2 rounded-xl border text-left transition ${
+                            active
+                              ? "border-[var(--primary)] bg-[var(--primary)]/10 text-[var(--fg)]"
+                              : "border-[var(--border)] bg-[var(--bg)] text-[var(--muted)] hover:text-[var(--fg)]"
+                          }`}
+                        >
+                          <div className="font-medium text-[11.5px] text-[var(--fg)]">{opt.title}</div>
+                          <div className="text-[10.5px] text-[var(--muted)] mt-0.5">{opt.sub}</div>
+                        </button>
+                      );
+                    })}
                   </div>
                   <div className="grid grid-cols-2 gap-2.5">
                     <div className="p-2.5 rounded-xl border border-[var(--border)] bg-[var(--bg)] space-y-1.5">
-                      <div className="text-[11px] font-medium text-[var(--fg)]">
-                        {tr("工具执行中静默上限（如编译/测试）", "Tool-execution idle cap")}
+                      <div className="flex items-center justify-between gap-1 text-[11px] font-medium text-[var(--fg)]">
+                        <span>{tr("工具/后台任务静默阈值", "Tool / task silence threshold")}</span>
+                        {renderScopeBadge("tool_idle_timeout_secs")}
                       </div>
                       <div className="flex flex-wrap gap-1">
                         {[
+                          { secs: 0, label: tr("不限", "None") },
                           { secs: 600, label: tr("10 分钟", "10m") },
                           { secs: 900, label: tr("15 分钟", "15m") },
                           { secs: 1800, label: tr("30 分钟", "30m") },
@@ -1214,11 +1361,13 @@ export function SettingsModal({
                     </div>
 
                     <div className="p-2.5 rounded-xl border border-[var(--border)] bg-[var(--bg)] space-y-1.5">
-                      <div className="text-[11px] font-medium text-[var(--fg)]">
-                        {tr("纯思考无输出熔断上限", "Thinking idle cap")}
+                      <div className="flex items-center justify-between gap-1 text-[11px] font-medium text-[var(--fg)]">
+                        <span>{tr("纯思考无输出阈值", "Thinking silence threshold")}</span>
+                        {renderScopeBadge("idle_timeout_secs")}
                       </div>
                       <div className="flex flex-wrap gap-1">
                         {[
+                          { secs: 0, label: tr("不限", "None") },
                           { secs: 180, label: tr("3 分钟", "3m") },
                           { secs: 300, label: tr("5 分钟", "5m") },
                           { secs: 600, label: tr("10 分钟", "10m") },

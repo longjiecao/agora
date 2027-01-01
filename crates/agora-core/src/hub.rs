@@ -286,6 +286,8 @@ pub struct AgoraHub {
     summarizing_rooms: Mutex<HashSet<String>>,
     /// Count of valid substantive messages since the last AI rolling summary per room (R-32).
     substantive_since_summary: Mutex<HashMap<String, usize>>,
+    /// Monotonic clear epoch per room so in-flight AI summaries / compactions never write back stale text after clear.
+    room_clear_epoch: Mutex<HashMap<String, u64>>,
     /// Daily soft cost cap in USD (configurable via `AGORA_DAILY_COST_LIMIT`).
     pub daily_cost_limit: f64,
 }
@@ -455,6 +457,7 @@ impl AgoraHub {
             compacting_rooms: Mutex::new(HashSet::new()),
             summarizing_rooms: Mutex::new(HashSet::new()),
             substantive_since_summary: Mutex::new(HashMap::new()),
+            room_clear_epoch: Mutex::new(HashMap::new()),
             daily_cost_limit: limit,
         });
         hub.restore_persisted_queues();
@@ -607,6 +610,11 @@ impl AgoraHub {
         } else {
             String::new()
         };
+        let default_hops = self
+            .db
+            .get_collab_policy_defaults()
+            .unwrap_or_default()
+            .max_auto_hops;
         let room = Room {
             id: new_id(),
             name: name.trim().to_string(),
@@ -614,8 +622,8 @@ impl AgoraHub {
             base_branch,
             collab_mode: CollabMode::Peer,
             lead_agent_id: None,
-            // -1 = unlimited roundtable debate rounds until agents converge naturally.
-            max_auto_hops: -1,
+            // Inherits global default (-1 = unlimited roundtable debate rounds).
+            max_auto_hops: default_hops,
             anti_sycophancy: false,
             roundtable_all: true,
             rolling_summary: String::new(),
@@ -2299,13 +2307,14 @@ impl AgoraHub {
         let is_roundtable_multi = fresh_room.collab_mode == CollabMode::Peer
             && fresh_room.roundtable_all
             && idle_targets.len() > 1;
+        let effective_hops = self.effective_max_auto_hops(room_id);
         let dispatch_prompt = if is_roundtable_multi {
             let peer_list = idle_targets
                 .iter()
                 .map(|a| format!("@{}", a.handle))
                 .collect::<Vec<_>>()
                 .join("、");
-            if fresh_room.max_auto_hops != 0 {
+            if effective_hops != 0 {
                 let participants: Vec<String> =
                     idle_targets.iter().map(|a| a.handle.clone()).collect();
                 self.roundtable_waves.lock().unwrap().insert(
@@ -2326,7 +2335,7 @@ impl AgoraHub {
                     idle_targets.len()
                 )
             }
-        } else if fresh_room.collab_mode == CollabMode::Peer && fresh_room.max_auto_hops != 0 {
+        } else if fresh_room.collab_mode == CollabMode::Peer && effective_hops != 0 {
             format!(
                 "{base_prompt}\n\n[圆桌互辩提示：若你的分析对其他成员的观点提出了实质质疑、指正硬伤或关键补充并需要对方回辩/核实，请在文末直接 `@对方成员名` 邀请对方回应；若无分歧或已达成一致则不加 @。]"
             )
@@ -2492,7 +2501,7 @@ impl AgoraHub {
                 "quoted_context": quoted_window,
                 "image_path": image_path,
                 "auto_hops": chain.as_ref().map(|c| c.auto_hops).unwrap_or(0),
-                "max_auto_hops": room.max_auto_hops,
+                "max_auto_hops": self.effective_max_auto_hops(&room.id),
                 "collab_mode": room.collab_mode.as_str(),
                 "anti_sycophancy": room.anti_sycophancy,
                 "pinned_context": room.pinned_context,
@@ -2947,9 +2956,9 @@ impl AgoraHub {
 
             let resolved_policy = hub.db.resolve_room_policy(&room_clone.id);
             let effective_budget_secs = if room_clone.run_budget_secs == 0 {
-                DEFAULT_RUN_BUDGET_SECS
+                0
             } else {
-                room_clone.run_budget_secs.clamp(120, 7200)
+                room_clone.run_budget_secs.clamp(120, 14400)
             };
             let req = RunRequest {
                 agent: agent.clone(),
@@ -2962,6 +2971,7 @@ impl AgoraHub {
                 run_budget_secs: effective_budget_secs,
                 idle_timeout_secs: resolved_policy.idle_timeout_secs,
                 tool_idle_timeout_secs: resolved_policy.tool_idle_timeout_secs,
+                timeout_action: resolved_policy.timeout_action,
                 anti_sycophancy: strict_for_agent,
                 cold_start_fallback_prompt,
             };
@@ -3622,6 +3632,74 @@ impl AgoraHub {
             agent,
             &pt.chain_id,
             &pt.prompt,
+            pt.image_path,
+            pt.trigger_msg_id.as_deref(),
+            pt.reply_to_id.as_deref(),
+            false,
+            DispatchMeta {
+                retry_attempt: 0,
+                tried_models: Vec::new(),
+                fallback_used: None,
+                role_label: Some(pt.role_label),
+            },
+        );
+        Ok(true)
+    }
+
+    /// Resume an interrupted/timed-out parked turn from its last observed checkpoint
+    /// (telling the agent to inspect existing files/background jobs and continue without redoing work).
+    pub fn continue_pending_turn(
+        self: &Arc<Self>,
+        room_id: &str,
+        agent_handle: &str,
+        progress_hint: Option<&str>,
+        completed_steps: Option<usize>,
+    ) -> Result<bool> {
+        let key = format!("{room_id}:{}", agent_handle.trim().to_ascii_lowercase());
+        let Some(pt) = self.pending_turns.lock().unwrap().remove(&key) else {
+            return Ok(false);
+        };
+        let _ = self.db.delete_pending_turn(room_id, &pt.agent_handle);
+        let room = self
+            .db
+            .get_room(room_id)?
+            .ok_or_else(|| anyhow!("room not found"))?;
+        let agent = self
+            .db
+            .get_agent_by_handle(room_id, &pt.agent_handle)?
+            .ok_or_else(|| anyhow!("成员 @{} 不存在", pt.agent_handle))?;
+        let _ = self.db.update_room_status(room_id, RoomStatus::Running);
+        self.emit(HubEvent::RoomUpdated {
+            room_id: room_id.to_string(),
+        });
+        let steps_note = completed_steps
+            .filter(|&n| n > 0)
+            .map(|n| format!("中断前已执行：{n} 步。\n"))
+            .unwrap_or_default();
+        let excerpt = progress_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let tail: String = s.chars().rev().take(800).collect::<String>().chars().rev().collect();
+                format!("中断前最后输出进展：\n{tail}\n\n")
+            })
+            .unwrap_or_default();
+        let resume_prompt = format!(
+            "【断点续跑】上一轮任务在中途中断/超时（不是让你从头再来）。\n\
+            {steps_note}{excerpt}\
+            请先核查本机或远端已有文件、进程与后台任务的实际进度，然后从断点接着完成后续步骤，不要重复已完成的工作。\n\n\
+            原任务要求：\n{}",
+            pt.prompt
+        );
+        info!(
+            "断点续跑挂起轮次 -> @{}（角色：{}，模型：{:?}，前轮步数：{:?}）",
+            agent.handle, pt.role_label, agent.model, completed_steps
+        );
+        self.dispatch_to_agent_with_meta(
+            &room,
+            agent,
+            &pt.chain_id,
+            &resume_prompt,
             pt.image_path,
             pt.trigger_msg_id.as_deref(),
             pt.reply_to_id.as_deref(),
@@ -4447,12 +4525,13 @@ impl AgoraHub {
         let Ok(Some(room)) = self.db.get_room(room_id) else {
             return true;
         };
-        if room.collab_mode != CollabMode::Peer || room.max_auto_hops == 0 {
+        let effective_hops = self.effective_max_auto_hops(room_id);
+        if room.collab_mode != CollabMode::Peer || effective_hops == 0 {
             self.reconcile_room_status(room_id);
             return true;
         }
         let hops = self.db.increment_chain_hops(chain_id).unwrap_or(1);
-        if room.max_auto_hops > 0 && hops > room.max_auto_hops {
+        if effective_hops > 0 && hops > effective_hops {
             self.reconcile_room_status(room_id);
             return true;
         }
@@ -4515,10 +4594,10 @@ impl AgoraHub {
             peer_blocks.join("\n\n")
         );
 
-        let cap_label = if room.max_auto_hops < 0 {
+        let cap_label = if effective_hops < 0 {
             "不限上限".to_string()
         } else {
-            format!("{hops}/{} 轮", room.max_auto_hops)
+            format!("{hops}/{effective_hops} 轮")
         };
         info!(
             "圆桌第 1 轮全员答毕，自动开启第 2 轮交叉互评 -> @{}（已内嵌 {} 位同伴观点，{cap_label}）",
@@ -4563,16 +4642,16 @@ impl AgoraHub {
             return;
         }
 
+        let effective_hops = self.effective_max_auto_hops(room_id);
         let hops = self.db.increment_chain_hops(chain_id).unwrap_or(1);
-        if room.max_auto_hops == 0 || (room.max_auto_hops > 0 && hops > room.max_auto_hops) {
+        if effective_hops == 0 || (effective_hops > 0 && hops > effective_hops) {
             let names = next_targets
                 .iter()
                 .map(|a| format!("@{}", a.handle))
                 .collect::<Vec<_>>()
                 .join(" ");
             warn!(
-                "协作自动轮数已达上限 ({})，已暂停 @{sender} 向 {names} 的自动转交并等待人工确认",
-                room.max_auto_hops
+                "协作自动轮数已达上限 ({effective_hops})，已暂停 @{sender} 向 {names} 的自动转交并等待人工确认"
             );
             let target_handles: Vec<String> =
                 next_targets.iter().map(|a| a.handle.clone()).collect();
@@ -4581,8 +4660,8 @@ impl AgoraHub {
                 chain_id,
                 SENDER_SYSTEM,
                 &format!(
-                    "已达到当前自动协作轮数上限 ({} 轮)，@{} 希望继续转交 {}，请确认是否放行。",
-                    room.max_auto_hops, sender, names
+                    "已达到当前自动协作轮数上限 ({effective_hops} 轮)，@{} 希望继续转交 {}，请确认是否放行。",
+                    sender, names
                 ),
                 vec![
                     DecisionOption {
@@ -4610,10 +4689,10 @@ impl AgoraHub {
         }
 
         let is_roundtable = room.collab_mode == CollabMode::Peer;
-        let cap_label = if room.max_auto_hops < 0 {
+        let cap_label = if effective_hops < 0 {
             format!("第 {hops} 轮 · 不限上限")
         } else {
-            format!("第 {hops}/{} 轮", room.max_auto_hops)
+            format!("第 {hops}/{effective_hops} 轮")
         };
         for target in next_targets {
             info!(
@@ -4853,7 +4932,8 @@ impl AgoraHub {
         });
 
         if choice_id == "extend_2" {
-            let new_cap = (room.max_auto_hops + 2).min(50);
+            let current_cap = self.effective_max_auto_hops(room_id).max(0);
+            let new_cap = (current_cap + 2).min(50);
             self.db.update_room_settings(
                 room_id,
                 room.collab_mode,
@@ -5290,9 +5370,101 @@ impl AgoraHub {
     /// Clear all messages & chains for a room AND purge in-memory transient state
     /// (`mcp_inbox`, `pending_followups`, `active_chains`, `agent_chains`, `chat_history.md`)
     /// to prevent stale FK 787 errors or old transcript leakage.
+    fn effective_max_auto_hops(&self, room_id: &str) -> i64 {
+        self.db.resolve_room_policy(room_id).max_auto_hops
+    }
+
+    /// Best-effort asynchronous deletion of an external CLI/ACP session when the backend
+    /// exposes a native single-session delete command (Hermes `sessions delete`, Antigravity
+    /// `agy conversations clean`). Safe to call from sync or async contexts.
+    fn spawn_cleanup_external_session(
+        &self,
+        adapter_type: &str,
+        preset: Option<&str>,
+        bin_path: Option<&str>,
+        session_id: &str,
+    ) {
+        let sid = session_id.trim();
+        if sid.is_empty() || sid.starts_with('-') {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let preset_lc = preset.unwrap_or("").trim().to_ascii_lowercase();
+        let bin_owned = bin_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let sid_owned = sid.to_string();
+
+        if adapter_type == adapter::CLI_HERMES || preset_lc == "hermes-acp" {
+            // If the agent was configured as `hermes-acp`, its `bin_path` may point to `hermes-acp`
+            // rather than `hermes`, so fall back to default `hermes`.
+            let hermes_bin = if preset_lc == "hermes-acp" {
+                None
+            } else {
+                bin_owned
+            };
+            let hermes = self.hermes.clone();
+            rt.spawn(async move {
+                hermes
+                    .delete_session(hermes_bin.as_deref(), &sid_owned)
+                    .await;
+            });
+        } else if matches!(preset_lc.as_str(), "agy-acp" | "agy-cli" | "agy") {
+            rt.spawn(async move {
+                crate::runners::generic_cli::delete_agy_session(
+                    bin_owned.as_deref(),
+                    &sid_owned,
+                )
+                .await;
+            });
+        }
+    }
+
+    fn current_room_clear_epoch(&self, room_id: &str) -> u64 {
+        self.room_clear_epoch
+            .lock()
+            .unwrap()
+            .get(room_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
     pub fn clear_room_messages(&self, room_id: &str) -> Result<()> {
         let _ = self.stop_room(room_id);
+        // Capture existing member external_session_ids BEFORE clearing DB so supported CLIs
+        // (Hermes, Antigravity) also delete their persisted local conversation files.
+        let member_sessions: Vec<(String, Option<String>, Option<String>, String)> = self
+            .db
+            .list_agents(room_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|a| {
+                let sid = a.external_session_id?.trim().to_string();
+                if sid.is_empty() {
+                    return None;
+                }
+                let preset = a
+                    .adapter_config
+                    .get("preset")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let bin = a
+                    .adapter_config
+                    .get("bin_path")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                Some((a.adapter_type, preset, bin, sid))
+            })
+            .collect();
         self.acp.evict_room(room_id);
+        {
+            let mut epochs = self.room_clear_epoch.lock().unwrap();
+            *epochs.entry(room_id.to_string()).or_insert(0) += 1;
+        }
+        self.substantive_since_summary.lock().unwrap().remove(room_id);
         let prefix = format!("{room_id}:");
         self.active_chains.lock().unwrap().remove(room_id);
         self.agent_chains
@@ -5301,7 +5473,15 @@ impl AgoraHub {
             .retain(|k, _| !k.starts_with(&prefix));
         Self::clear_room_history(room_id);
         self.db.clear_room_messages(room_id)?;
-        info!("已清空房间 {room_id} 的全部消息记录、上下文游标与本地历史文件");
+        for (adapter_type, preset, bin, sid) in member_sessions {
+            self.spawn_cleanup_external_session(
+                &adapter_type,
+                preset.as_deref(),
+                bin.as_deref(),
+                &sid,
+            );
+        }
+        info!("已清空房间 {room_id} 的全部消息记录、AI 总结、上下文游标与本地会话");
         self.emit(HubEvent::NodesUpdated);
         self.emit(HubEvent::RoomUpdated {
             room_id: room_id.to_string(),
@@ -5402,6 +5582,7 @@ impl AgoraHub {
             hub: Arc::clone(self),
             room_id: room_id.to_string(),
         };
+        let clear_epoch = self.current_room_clear_epoch(room_id);
         if let Some(reason) = self.room_busy_reason(room_id) {
             anyhow::bail!(
                 "房间当前正在运行（{}），/compact 需在房间空闲时触发，请先等待任务结束或停止后再试",
@@ -5431,8 +5612,11 @@ impl AgoraHub {
             ),
         };
 
-        // Re-check after the up-to-45s await: a new run may have started in the meantime.
-        // Never clobber an in-flight task's session/cursor.
+        // Re-check after the up-to-45s await: a clear or new run may have started in the meantime.
+        // Never write back stale compact summaries or clobber an in-flight task's session/cursor.
+        if self.current_room_clear_epoch(room_id) != clear_epoch {
+            anyhow::bail!("压缩期间房间已清空，已中止写入以防旧摘要回写");
+        }
         if let Some(reason) = self.room_busy_reason(room_id) {
             anyhow::bail!(
                 "压缩期间房间启动了新任务（{}），已中止写入以保护在途任务，请等待空闲后重试",
@@ -5621,6 +5805,48 @@ impl AgoraHub {
                     obj.remove("node_id");
                     obj.remove("remote_cwd");
                 }
+                let isolated_preset: Option<String> = isolated
+                    .adapter_config
+                    .get("preset")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let isolated_bin: Option<String> = isolated
+                    .adapter_config
+                    .get("bin_path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+                let is_hermes_acp = agent.adapter_type == adapter::CLI_ACP
+                    && isolated_preset
+                        .as_deref()
+                        .map(|s| s.eq_ignore_ascii_case("hermes-acp"))
+                        .unwrap_or(false);
+                if is_hermes_acp {
+                    // Run Hermes side-channel tasks (auto-summary, /compact, skill distillation)
+                    // via one-shot `cli_hermes --source tool` so they never pollute the Desktop
+                    // `local` conversation list even when auto-summary is enabled.
+                    isolated.adapter_type = adapter::CLI_HERMES.to_string();
+                }
+                if isolated.adapter_type == adapter::CLI_HERMES {
+                    if let Some(obj) = isolated.adapter_config.as_object_mut() {
+                        obj.insert("session_source".to_string(), json!("tool"));
+                    }
+                }
+                if isolated.adapter_type == adapter::CLI_GENERIC {
+                    let supports_ephemeral = isolated_preset
+                        .as_deref()
+                        .map(|s| {
+                            s.eq_ignore_ascii_case("codex") || s.eq_ignore_ascii_case("claude")
+                        })
+                        .unwrap_or(false);
+                    if supports_ephemeral {
+                        if let Some(obj) = isolated.adapter_config.as_object_mut() {
+                            obj.insert("ephemeral".to_string(), json!(true));
+                        }
+                    }
+                }
+                let run_adapter = isolated.adapter_type.clone();
                 let req = RunRequest {
                     agent: isolated,
                     room_id: isolated_key.clone(),
@@ -5632,12 +5858,13 @@ impl AgoraHub {
                     run_budget_secs: attempt_secs,
                     idle_timeout_secs: attempt_secs,
                     tool_idle_timeout_secs: attempt_secs,
+                    timeout_action: TimeoutAction::HardAbort,
                     anti_sycophancy: false,
                     cold_start_fallback_prompt: None,
                 };
                 let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
                 let (cancel_tx, cancel_rx) = watch::channel(false);
-                let run_handle = match agent.adapter_type.as_str() {
+                let run_handle = match run_adapter.as_str() {
                     adapter::HTTP_OPENAI => {
                         let r = self.http_openai.clone();
                         tokio::spawn(async move { r.run(req, ev_tx, cancel_rx).await })
@@ -5655,11 +5882,18 @@ impl AgoraHub {
                         tokio::spawn(async move { r.run(req, ev_tx, cancel_rx).await })
                     }
                 };
+                let mut captured_session_id: Option<String> = None;
                 let collected = tokio::time::timeout(attempt_timeout, async {
                     let mut streamed = String::new();
                     let mut final_text: Option<String> = None;
                     while let Some(ev) = ev_rx.recv().await {
                         match ev {
+                            AgentEvent::SessionId { session_id } => {
+                                let trimmed = session_id.trim();
+                                if !trimmed.is_empty() {
+                                    captured_session_id = Some(trimmed.to_string());
+                                }
+                            }
                             AgentEvent::TextDelta { text } => streamed.push_str(&text),
                             AgentEvent::FinalReply { summary, .. } => {
                                 if !summary.trim().is_empty() {
@@ -5683,6 +5917,14 @@ impl AgoraHub {
                     let _ = run_handle.await;
                 }
                 self.acp.evict_room(&isolated_key);
+                if let Some(sid) = captured_session_id {
+                    self.spawn_cleanup_external_session(
+                        &run_adapter,
+                        isolated_preset.as_deref(),
+                        isolated_bin.as_deref(),
+                        &sid,
+                    );
+                }
 
                 if let Ok(Ok(raw)) = collected {
                     // Reject `exit 0` vendor error dumps (429 / model invalid) and move to next fallback/member!
@@ -5738,6 +5980,7 @@ impl AgoraHub {
             hub: Arc::clone(self),
             room_id: room_id.to_string(),
         };
+        let clear_epoch = self.current_room_clear_epoch(room_id);
 
         let after = room.compacted_before_seq.max(0);
         let messages = self
@@ -5784,6 +6027,9 @@ impl AgoraHub {
             }
         };
 
+        if self.current_room_clear_epoch(room_id) != clear_epoch {
+            anyhow::bail!("整理背景纪要期间房间已清空，已丢弃过期摘要");
+        }
         self.db.update_room_summary(room_id, &summary)?;
         self.substantive_since_summary
             .lock()
@@ -5812,17 +6058,18 @@ impl AgoraHub {
     }
 
     /// Background non-blocking milestone trigger: refreshes `rolling_summary` via sidebar rank #1
-    /// runnable member every 6 valid substantive replies when `auto_summary_enabled` is on.
+    /// runnable member every `auto_summary_interval` valid substantive replies when `auto_summary_enabled` is on.
     fn maybe_trigger_milestone_summary(self: &Arc<Self>, room_id: &str) {
         let policy = self.db.resolve_room_policy(room_id);
         if !policy.auto_summary_enabled {
             return;
         }
+        let threshold = policy.auto_summary_interval.clamp(2, 100) as usize;
         let should_fire = {
             let mut counts = self.substantive_since_summary.lock().unwrap();
             let c = counts.entry(room_id.to_string()).or_insert(0);
             *c += 1;
-            if *c >= 6 {
+            if *c >= threshold {
                 *c = 0;
                 true
             } else {
@@ -6758,6 +7005,7 @@ impl AgoraHub {
                     run_budget_secs,
                     idle_timeout_secs,
                     tool_idle_timeout_secs: DEFAULT_TOOL_IDLE_TIMEOUT_SECS,
+                    timeout_action: TimeoutAction::SoftWarn,
                     anti_sycophancy,
                     cold_start_fallback_prompt: None,
                 };

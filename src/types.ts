@@ -20,16 +20,21 @@ export type MsgType =
 export type OnModelSwitchResume = "error_card_only" | "always_auto" | "manual_only";
 export type FallbackPersistence = "turn_only" | "update_primary";
 
+export type TimeoutAction = "soft_warn" | "first_token_only" | "hard_abort";
+
 export interface CollabPolicy {
   on_model_switch_resume: OnModelSwitchResume;
   fallback_persistence: FallbackPersistence;
   transient_retry_count: number;
+  max_auto_hops: number;
   auto_review_enabled: boolean;
   auto_review_rounds: number;
   auto_review_allow_refresh: boolean;
+  timeout_action: TimeoutAction;
   idle_timeout_secs: number;
   tool_idle_timeout_secs: number;
   auto_summary_enabled: boolean;
+  auto_summary_interval: number;
   auto_summary_agent_handle?: string | null;
   engine_fallback_models: Record<string, string[]>;
 }
@@ -38,12 +43,15 @@ export interface RoomPolicyOverrides {
   on_model_switch_resume?: OnModelSwitchResume | null;
   fallback_persistence?: FallbackPersistence | null;
   transient_retry_count?: number | null;
+  max_auto_hops?: number | null;
   auto_review_enabled?: boolean | null;
   auto_review_rounds?: number | null;
   auto_review_allow_refresh?: boolean | null;
+  timeout_action?: TimeoutAction | null;
   idle_timeout_secs?: number | null;
   tool_idle_timeout_secs?: number | null;
   auto_summary_enabled?: boolean | null;
+  auto_summary_interval?: number | null;
   auto_summary_agent_handle?: string | null;
 }
 

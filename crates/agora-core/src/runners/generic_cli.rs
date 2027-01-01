@@ -448,6 +448,39 @@ pub fn detect_installed_toolchains() -> Vec<String> {
         .collect()
 }
 
+/// Best-effort deletion of a transient or cleared Antigravity (`agy` / `agy-acp`)
+/// conversation via `agy conversations clean --yes <id>` so side-channel tasks and
+/// cleared rooms do not leave stale conversations on disk.
+pub async fn delete_agy_session(bin_override: Option<&str>, session_id: &str) {
+    let sid = session_id.trim();
+    if sid.is_empty() || sid.starts_with('-') {
+        return;
+    }
+    let bin = bin_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("agy");
+    let mut cmd = hidden_tokio_command(bin);
+    cmd.args(["conversations", "clean", "--yes", sid])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    match tokio::time::timeout(std::time::Duration::from_secs(10), cmd.status()).await {
+        Ok(Ok(status)) if status.success() => {
+            tracing::debug!(session_id = %sid, "已自动清理 Antigravity 会话");
+        }
+        Ok(Ok(status)) => {
+            tracing::debug!(session_id = %sid, code = ?status.code(), "清理 Antigravity 会话未成功（可能不存在）");
+        }
+        Ok(Err(e)) => {
+            tracing::debug!(session_id = %sid, error = %e, "启动 agy conversations clean 失败");
+        }
+        Err(_) => {
+            tracing::debug!(session_id = %sid, "清理 Antigravity 会话超时（10s）");
+        }
+    }
+}
+
 /// Built-in preset argument templates (`<prompt>` substituted with the prompt).
 /// Backwards-compatible wrapper with default flags (no model/resume/sandbox overrides).
 pub fn build_preset_args(preset: &str, prompt: &str) -> Vec<String> {
@@ -781,14 +814,36 @@ impl AgentRunner for GenericCliRunner {
                             render_args_template(tpl, &full_prompt, "")
                         }
                     }
-                    None => build_preset_args_for_req(
-                        preset,
-                        &full_prompt,
-                        req.agent.model.as_deref(),
-                        req.agent.reasoning.as_deref(),
-                        req.agent.write_mode,
-                        active_resume.as_deref(),
-                    ),
+                    None => {
+                        let mut a = build_preset_args_for_req(
+                            preset,
+                            &full_prompt,
+                            req.agent.model.as_deref(),
+                            req.agent.reasoning.as_deref(),
+                            req.agent.write_mode,
+                            active_resume.as_deref(),
+                        );
+                        let is_ephemeral = active_resume.is_none()
+                            && req
+                                .agent
+                                .adapter_config
+                                .get("ephemeral")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                        if is_ephemeral {
+                            if preset.eq_ignore_ascii_case("codex")
+                                && a.first().map(String::as_str) == Some("exec")
+                            {
+                                // Keep isolated side-channel runs (auto-summary, /compact, skill distillation)
+                                // from persisting Codex session files to disk.
+                                a.insert(1, "--ephemeral".to_string());
+                            } else if preset.eq_ignore_ascii_case("claude") {
+                                // Keep isolated side-channel Claude CLI runs from persisting sessions.
+                                a.push("--no-session-persistence".to_string());
+                            }
+                        }
+                        a
+                    }
                 };
 
                 let (spawn_bin, spawn_args, stdin_prompt) =
@@ -871,91 +926,144 @@ impl AgentRunner for GenericCliRunner {
                 let mut final_text: Option<String> = None;
                 let mut exact_usage = false;
 
-                let hard_budget_secs = req.run_budget_secs.max(1);
-                let idle_limit_secs = if req.idle_timeout_secs == 0 {
-                    crate::models::DEFAULT_IDLE_TIMEOUT_SECS
-                } else {
-                    req.idle_timeout_secs
-                }
-                .max(1)
-                .min(hard_budget_secs);
-                let tool_idle_limit_secs = if req.tool_idle_timeout_secs == 0 {
-                    crate::models::DEFAULT_TOOL_IDLE_TIMEOUT_SECS
-                } else {
-                    req.tool_idle_timeout_secs
-                }
-                .max(idle_limit_secs)
-                .min(hard_budget_secs);
+                let hard_budget_secs = req.run_budget_secs;
+                let idle_limit_secs = req.idle_timeout_secs;
+                let tool_idle_limit_secs = req.tool_idle_timeout_secs;
                 let started_at = tokio::time::Instant::now();
                 let mut last_activity_at = started_at;
                 let mut tool_steps: usize = 0;
                 let mut last_activity_label: Option<String> = None;
                 let mut in_tool_call = false;
+                let mut warned_idle = false;
+                let mut warned_budget = false;
+                let mut stuck_tracker = crate::runner::StuckLoopTracker::default();
+                let mut stuck_tripped = false;
+                let far_future = std::time::Duration::from_secs(86400 * 365);
 
-                let hard_deadline =
-                    tokio::time::sleep(std::time::Duration::from_secs(hard_budget_secs));
+                let hard_deadline = tokio::time::sleep(if hard_budget_secs > 0 {
+                    std::time::Duration::from_secs(hard_budget_secs)
+                } else {
+                    far_future
+                });
                 tokio::pin!(hard_deadline);
-                let idle_deadline =
-                    tokio::time::sleep(std::time::Duration::from_secs(idle_limit_secs));
+                let idle_deadline = tokio::time::sleep(if idle_limit_secs > 0 {
+                    std::time::Duration::from_secs(idle_limit_secs)
+                } else {
+                    far_future
+                });
                 tokio::pin!(idle_deadline);
 
                 loop {
                     tokio::select! {
                         biased;
                         _ = &mut hard_deadline => {
-                            if let Some(h) = stderr_task.as_ref() { h.abort(); }
-                            let _ = child.kill().await;
-                            let msg = crate::runner::format_timeout_error(
-                                false,
-                                hard_budget_secs,
-                                started_at.elapsed().as_secs(),
-                                tool_steps,
-                                last_activity_label.as_deref(),
-                                last_activity_at.elapsed().as_secs(),
-                            );
-                            tracing::error!(
-                                agent = %req.agent.handle,
-                                preset,
-                                hard_budget_secs,
-                                tool_steps,
-                                last_activity = %last_activity_label.as_deref().unwrap_or("等待模型首个响应"),
-                                "{msg}"
-                            );
-                            let _ = tx.send(AgentEvent::Error { message: msg });
-                            let _ = remove_prompt(prompt_path.as_ref()).await;
-                            return Ok(());
+                            if hard_budget_secs == 0 {
+                                hard_deadline.as_mut().reset(tokio::time::Instant::now() + far_future);
+                                continue;
+                            }
+                            if req.timeout_action == crate::models::TimeoutAction::HardAbort {
+                                if let Some(h) = stderr_task.as_ref() { h.abort(); }
+                                let _ = child.kill().await;
+                                let msg = crate::runner::format_timeout_error(
+                                    false,
+                                    hard_budget_secs,
+                                    started_at.elapsed().as_secs(),
+                                    tool_steps,
+                                    last_activity_label.as_deref(),
+                                    last_activity_at.elapsed().as_secs(),
+                                );
+                                tracing::error!(
+                                    agent = %req.agent.handle,
+                                    preset,
+                                    hard_budget_secs,
+                                    tool_steps,
+                                    last_activity = %last_activity_label.as_deref().unwrap_or("等待模型首个响应"),
+                                    "{msg}"
+                                );
+                                let _ = tx.send(AgentEvent::Error { message: msg });
+                                let _ = remove_prompt(prompt_path.as_ref()).await;
+                                return Ok(());
+                            }
+                            if !warned_budget {
+                                warned_budget = true;
+                                tracing::warn!(
+                                    agent = %req.agent.handle,
+                                    preset,
+                                    hard_budget_secs,
+                                    "CLI 长任务超过参考预算（软提醒模式，不强杀子进程）"
+                                );
+                                let _ = tx.send(AgentEvent::StatusChanged {
+                                    status: AgentStatus::Working,
+                                    label: format!(
+                                        "已运行超过 {} 分钟（软提醒 · 未中止，可随时手动停止）",
+                                        hard_budget_secs / 60
+                                    ),
+                                });
+                            }
+                            hard_deadline.as_mut().reset(tokio::time::Instant::now() + std::time::Duration::from_secs(600));
                         }
                         _ = &mut idle_deadline => {
-                            if let Some(h) = stderr_task.as_ref() { h.abort(); }
-                            let _ = child.kill().await;
-                            let is_idle = started_at.elapsed()
-                                < std::time::Duration::from_secs(hard_budget_secs);
-                            let active_idle_limit = if in_tool_call {
+                            let in_work = in_tool_call || tool_steps > 0;
+                            let active_idle_limit = if in_work {
                                 tool_idle_limit_secs
                             } else {
                                 idle_limit_secs
                             };
-                            let msg = crate::runner::format_timeout_error(
-                                is_idle,
-                                if is_idle { active_idle_limit } else { hard_budget_secs },
-                                started_at.elapsed().as_secs(),
-                                tool_steps,
-                                last_activity_label.as_deref(),
-                                last_activity_at.elapsed().as_secs(),
-                            );
-                            tracing::error!(
-                                agent = %req.agent.handle,
-                                preset,
-                                idle_limit_secs = active_idle_limit,
-                                in_tool_call,
-                                hard_budget_secs,
-                                tool_steps,
-                                last_activity = %last_activity_label.as_deref().unwrap_or("等待模型首个响应"),
-                                "{msg}"
-                            );
-                            let _ = tx.send(AgentEvent::Error { message: msg });
-                            let _ = remove_prompt(prompt_path.as_ref()).await;
-                            return Ok(());
+                            if active_idle_limit == 0 {
+                                idle_deadline.as_mut().reset(tokio::time::Instant::now() + far_future);
+                                continue;
+                            }
+                            let should_hard_abort = match req.timeout_action {
+                                crate::models::TimeoutAction::HardAbort => true,
+                                crate::models::TimeoutAction::FirstTokenOnly => !in_work,
+                                crate::models::TimeoutAction::SoftWarn => false,
+                            };
+                            if should_hard_abort {
+                                if let Some(h) = stderr_task.as_ref() { h.abort(); }
+                                let _ = child.kill().await;
+                                let is_idle = hard_budget_secs == 0
+                                    || started_at.elapsed() < std::time::Duration::from_secs(hard_budget_secs);
+                                let msg = crate::runner::format_timeout_error(
+                                    is_idle,
+                                    if is_idle { active_idle_limit } else { hard_budget_secs },
+                                    started_at.elapsed().as_secs(),
+                                    tool_steps,
+                                    last_activity_label.as_deref(),
+                                    last_activity_at.elapsed().as_secs(),
+                                );
+                                tracing::error!(
+                                    agent = %req.agent.handle,
+                                    preset,
+                                    idle_limit_secs = active_idle_limit,
+                                    in_tool_call,
+                                    hard_budget_secs,
+                                    tool_steps,
+                                    last_activity = %last_activity_label.as_deref().unwrap_or("等待模型首个响应"),
+                                    "{msg}"
+                                );
+                                let _ = tx.send(AgentEvent::Error { message: msg });
+                                let _ = remove_prompt(prompt_path.as_ref()).await;
+                                return Ok(());
+                            }
+                            if !warned_idle {
+                                warned_idle = true;
+                                let silent = last_activity_at.elapsed().as_secs();
+                                tracing::warn!(
+                                    agent = %req.agent.handle,
+                                    preset,
+                                    silent,
+                                    active_idle_limit,
+                                    "CLI 任务静默等待中（软提醒模式，不强杀子进程）"
+                                );
+                                let _ = tx.send(AgentEvent::StatusChanged {
+                                    status: AgentStatus::Working,
+                                    label: format!(
+                                        "已静默 {}s · 可能正在等待后台任务（未中止）",
+                                        silent
+                                    ),
+                                });
+                            }
+                            idle_deadline.as_mut().reset(tokio::time::Instant::now() + std::time::Duration::from_secs(300));
                         }
                         _ = crate::runner::wait_for_cancel(&mut cancel) => {
                             if let Some(h) = stderr_task.as_ref() { h.abort(); }
@@ -971,14 +1079,19 @@ impl AgentRunner for GenericCliRunner {
                                 Ok(Some(line)) => {
                                     if !line.trim().is_empty() {
                                         last_activity_at = tokio::time::Instant::now();
-                                        let active_limit = if in_tool_call {
+                                        warned_idle = false;
+                                        let active_limit = if in_tool_call || tool_steps > 0 {
                                             tool_idle_limit_secs
                                         } else {
                                             idle_limit_secs
                                         };
                                         idle_deadline.as_mut().reset(
                                             last_activity_at
-                                                + std::time::Duration::from_secs(active_limit),
+                                                + if active_limit > 0 {
+                                                    std::time::Duration::from_secs(active_limit)
+                                                } else {
+                                                    far_future
+                                                },
                                         );
                                     }
                                     let is_plain_text = !line.trim_start().starts_with('{');
@@ -992,11 +1105,41 @@ impl AgentRunner for GenericCliRunner {
                                                 in_tool_call = true;
                                                 idle_deadline.as_mut().reset(
                                                     last_activity_at
-                                                        + std::time::Duration::from_secs(tool_idle_limit_secs),
+                                                        + if tool_idle_limit_secs > 0 {
+                                                            std::time::Duration::from_secs(tool_idle_limit_secs)
+                                                        } else {
+                                                            far_future
+                                                        },
                                                 );
                                                 let short: String = summary.chars().take(60).collect();
                                                 last_activity_label = Some(format!("[{tool}] {short}"));
+                                                let stuck_hit = stuck_tracker.record(&tool, &summary);
                                                 let _ = tx.send(AgentEvent::ToolUse { tool, summary });
+                                                if let Some((streak, desc)) = stuck_hit {
+                                                    stuck_tripped = true;
+                                                    let _ = child.kill().await;
+                                                    let _ = tx.send(AgentEvent::DecisionRequested {
+                                                        reason: format!(
+                                                            "检测到 @{} 连续 {streak} 次重复执行相同工具操作，已暂停防空转：{desc}",
+                                                            req.agent.handle
+                                                        ),
+                                                        options: vec![
+                                                            crate::models::DecisionOption {
+                                                                id: "retry".to_string(),
+                                                                label: "人工补充提示后继续".to_string(),
+                                                                detail: "在下方输入框给出新方向或约束".to_string(),
+                                                                recommended: true,
+                                                            },
+                                                            crate::models::DecisionOption {
+                                                                id: "stop".to_string(),
+                                                                label: "中止当前任务".to_string(),
+                                                                detail: "保持现状交由人工接管".to_string(),
+                                                                recommended: false,
+                                                            },
+                                                        ],
+                                                    });
+                                                    break;
+                                                }
                                             }
                                             StreamLine::ToolError { message, .. } => {
                                                 tool_steps += 1;
@@ -1009,7 +1152,6 @@ impl AgentRunner for GenericCliRunner {
                                                 });
                                             }
                                             StreamLine::TextDelta(t) => {
-                                                in_tool_call = false;
                                                 if last_activity_label.is_none() {
                                                     last_activity_label = Some("流式输出文本中".to_string());
                                                 }
@@ -1068,6 +1210,10 @@ impl AgentRunner for GenericCliRunner {
                     None => String::new(),
                 };
                 let _ = remove_prompt(prompt_path.as_ref()).await;
+
+                if stuck_tripped {
+                    return Ok(());
+                }
 
                 let has_structured_final = final_text.is_some();
                 let reply = final_text.unwrap_or(accumulated).trim().to_string();

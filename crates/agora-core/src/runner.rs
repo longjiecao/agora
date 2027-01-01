@@ -6,7 +6,7 @@
 //! - `cli_generic` : Future Claude Code / Codex / Gemini CLI / OpenCode
 //! - `http_openai` : Future zero-subprocess OpenAI / DeepSeek / Ollama API
 
-use crate::models::{Agent, AgentStatus, DecisionOption};
+use crate::models::{Agent, AgentStatus, DecisionOption, TimeoutAction};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
@@ -73,12 +73,14 @@ pub struct RunRequest {
     /// Optional local image path (`--image`).
     pub image_path: Option<String>,
     pub max_turns: u32,
-    /// Hard total wall-clock cap for a single turn (default 1800s = 30m).
+    /// Hard total wall-clock cap for a single turn (`0` = unlimited; default 1800s = 30m).
     pub run_budget_secs: u64,
-    /// Idle-hang timeout while waiting for model thinking/text (default 300s = 5m).
+    /// Idle-hang threshold while waiting for model thinking/text (`0` = unlimited; default 300s = 5m).
     pub idle_timeout_secs: u64,
-    /// Extended idle timeout while a tool call (e.g. build/test command) is actively running (default 900s = 15m).
+    /// Extended idle threshold while tools/long tasks are active (`0` = unlimited; default 900s = 15m).
     pub tool_idle_timeout_secs: u64,
+    /// Policy when idle/budget thresholds elapse (`SoftWarn` never kills healthy long-running subprocesses).
+    pub timeout_action: TimeoutAction,
     pub anti_sycophancy: bool,
     /// Full cold-start prompt used automatically if a stateful CLI `--resume` fails
     /// and self-heals into a brand-new empty session.
@@ -270,6 +272,203 @@ pub fn append_rolling_tail(buf: &mut String, line: &str, max_bytes: usize) {
             drop_from += 1;
         }
         buf.drain(..drop_from);
+    }
+}
+
+/// OpenHands-inspired semantic stuck-loop detector: catches consecutive identical
+/// `(tool, normalized_summary)` repeats without killing healthy long-running tasks.
+pub const STUCK_REPEAT_THRESHOLD: usize = 5;
+pub const STUCK_CYCLE_PAIRS: usize = 3;
+
+#[derive(Debug, Default)]
+pub struct StuckLoopTracker {
+    /// Recent `(full_args_hash, display_label)` entries (sliding window for 1-step and 2-step cycles).
+    recent: std::collections::VecDeque<(u64, String)>,
+}
+
+impl StuckLoopTracker {
+    fn is_read_only_inspection_tool(norm_tool: &str) -> bool {
+        matches!(
+            norm_tool,
+            "read_file"
+                | "view_file"
+                | "view_file_outline"
+                | "view_code_item"
+                | "read"
+                | "list_dir"
+                | "find_by_name"
+                | "grep_search"
+                | "search"
+                | "glob"
+                | "cat"
+                | "ls"
+        )
+    }
+
+    fn hash_signature(norm_tool: &str, fingerprint: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        norm_tool.hash(&mut h);
+        0xffu8.hash(&mut h);
+        for tok in fingerprint.split_whitespace() {
+            tok.hash(&mut h);
+            b' '.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Record a tool invocation with explicit argument precision.
+    ///
+    /// - `fingerprint`: full raw arguments (preferred) or display summary when raw args are unavailable.
+    ///   Hashed in full (no 180-char truncation) so long commands or multi-range reads never collide.
+    /// - `display_label`: human-readable label shown in the pause notice.
+    /// - `has_exact_args`: if `false` and the tool is a read-only inspection tool, skip counting to
+    ///   eliminate false positives when an ACP/CLI server omits line ranges from coarse titles.
+    pub fn record_with_precision(
+        &mut self,
+        tool: &str,
+        fingerprint: &str,
+        display_label: &str,
+        has_exact_args: bool,
+    ) -> Option<(usize, String)> {
+        let norm_tool = tool.trim().to_ascii_lowercase();
+        let norm_fp = fingerprint.trim();
+        if norm_tool.is_empty() || norm_fp.is_empty() {
+            return None;
+        }
+        if !has_exact_args && Self::is_read_only_inspection_tool(&norm_tool) {
+            return None;
+        }
+
+        let norm_disp: String = display_label
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(180)
+            .collect();
+        let label = if norm_disp.is_empty() {
+            format!(
+                "[{norm_tool}] {}",
+                norm_fp.chars().take(180).collect::<String>()
+            )
+        } else {
+            format!("[{norm_tool}] {norm_disp}")
+        };
+
+        let sig = Self::hash_signature(&norm_tool, norm_fp);
+        self.recent.push_back((sig, label.clone()));
+        const MAX_WINDOW: usize = 12;
+        while self.recent.len() > MAX_WINDOW {
+            self.recent.pop_front();
+        }
+
+        // 1) Exact single-step repeat: A-A-A-A-A (>= STUCK_REPEAT_THRESHOLD)
+        let mut tail_streak = 0usize;
+        for (h, _) in self.recent.iter().rev() {
+            if *h == sig {
+                tail_streak += 1;
+            } else {
+                break;
+            }
+        }
+        if tail_streak >= STUCK_REPEAT_THRESHOLD {
+            return Some((tail_streak, label));
+        }
+
+        // 2) Exact 2-step oscillation: A-B-A-B-A-B (STUCK_CYCLE_PAIRS full pairs, A != B)
+        let cycle_len = STUCK_CYCLE_PAIRS * 2;
+        if self.recent.len() >= cycle_len {
+            let start = self.recent.len() - cycle_len;
+            let (ha, ref la) = self.recent[start];
+            let (hb, ref lb) = self.recent[start + 1];
+            if ha != hb {
+                let matches_cycle = (0..cycle_len).all(|i| {
+                    let expected = if i % 2 == 0 { ha } else { hb };
+                    self.recent[start + i].0 == expected
+                });
+                if matches_cycle {
+                    return Some((cycle_len, format!("{la} ⇄ {lb}")));
+                }
+            }
+        }
+
+        None
+    }
+
+    pub fn record(&mut self, tool: &str, summary: &str) -> Option<(usize, String)> {
+        self.record_with_precision(tool, summary, summary, true)
+    }
+}
+
+#[cfg(test)]
+mod stuck_loop_tests {
+    use super::*;
+
+    #[test]
+    fn read_file_different_line_ranges_never_trip() {
+        let mut t = StuckLoopTracker::default();
+        for i in 0..8 {
+            let raw = format!(
+                r#"{{"Path":"H:\\agora\\crates\\agora-core\\src\\hub.rs","StartLine":{},"EndLine":{}}}"#,
+                i * 100 + 1,
+                (i + 1) * 100
+            );
+            assert!(
+                t.record_with_precision("read_file", &raw, "File crates/agora-core/src/hub.rs", true)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn coarse_title_readonly_tool_never_false_trips() {
+        let mut t = StuckLoopTracker::default();
+        for _ in 0..10 {
+            assert!(
+                t.record_with_precision(
+                    "read_file",
+                    "File crates/agora-core/src/hub.rs",
+                    "File crates/agora-core/src/hub.rs",
+                    false,
+                )
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn exact_five_repeat_and_two_step_cycle_trip() {
+        let mut t = StuckLoopTracker::default();
+        for i in 0..4 {
+            assert!(t.record("run_command", "cargo test --lib").is_none(), "step {i}");
+        }
+        let hit = t.record("run_command", "cargo test --lib");
+        assert!(hit.is_some());
+        assert_eq!(hit.unwrap().0, 5);
+
+        let mut cyc = StuckLoopTracker::default();
+        for i in 0..5 {
+            let (tool, arg) = if i % 2 == 0 {
+                ("edit_file", r#"{"Path":"a.rs","Target":"x","Replacement":"y"}"#)
+            } else {
+                ("run_command", "cargo check")
+            };
+            assert!(cyc.record(tool, arg).is_none(), "cycle step {i}");
+        }
+        let cyc_hit = cyc.record("run_command", "cargo check");
+        assert!(cyc_hit.is_some());
+        assert_eq!(cyc_hit.unwrap().0, 6);
+    }
+
+    #[test]
+    fn long_commands_differing_after_200_chars_do_not_collide() {
+        let prefix = "a".repeat(220);
+        let mut t = StuckLoopTracker::default();
+        for i in 0..6 {
+            let cmd = format!("{prefix} --case={i}");
+            assert!(t.record("run_command", &cmd).is_none());
+        }
     }
 }
 

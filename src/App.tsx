@@ -23,6 +23,7 @@ import {
   Send,
   Settings,
   Shield,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Square,
@@ -140,6 +141,7 @@ export default function App() {
   const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<RoomSnapshot | null>(null);
   const [artifacts, setArtifacts] = useState<Artifact[]>([]);
+  const [quotedArtifact, setQuotedArtifact] = useState<Artifact | null>(null);
   const iteratingArtifactIdRef = useRef<string | null>(null);
   const [skills, setSkills] = useState<SkillRecord[]>([]);
   const [mcpServers, setMcpServers] = useState<McpServerRecord[]>([]);
@@ -194,7 +196,7 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialSection, setSettingsInitialSection] = useState<SettingsSection>("general");
   const [settingsInitialScope, setSettingsInitialScope] = useState<SettingsScope>("global");
-  const [reviewMenuOpen, setReviewMenuOpen] = useState(false);
+  const [clearRoomConfirmOpen, setClearRoomConfirmOpen] = useState(false);
   const [contextMenuOpen, setContextMenuOpen] = useState(false);
   const [compactingRoomId, setCompactingRoomId] = useState<string | null>(null);
   const [summarizingRoomId, setSummarizingRoomId] = useState<string | null>(null);
@@ -213,6 +215,7 @@ export default function App() {
   const [draftRunBudgetSecs, setDraftRunBudgetSecs] = useState(1800);
   const [workingTick, setWorkingTick] = useState(0);
   const workingSinceRef = useRef<Record<string, number>>({});
+  const lastActivityAtRef = useRef<Record<string, number>>({});
   const [leftCollapsed, setLeftCollapsed] = useState(false);
   const [rightCollapsed, setRightCollapsed] = useState<boolean>(
     () => localStorage.getItem("agora-right-collapsed") === "1",
@@ -385,7 +388,7 @@ export default function App() {
   useEffect(() => {
     const anyOpen =
       mentionPickerOpen ||
-      reviewMenuOpen ||
+      clearRoomConfirmOpen ||
       contextMenuOpen ||
       stopMenuOpen ||
       scanHelpOpen ||
@@ -398,7 +401,7 @@ export default function App() {
       const target = e.target as HTMLElement | null;
       if (target?.closest("[data-popover]")) return;
       setMentionPickerOpen(false);
-      setReviewMenuOpen(false);
+      setClearRoomConfirmOpen(false);
       setContextMenuOpen(false);
       setStopMenuOpen(false);
       setScanHelpOpen(false);
@@ -408,7 +411,7 @@ export default function App() {
       if (e.key === "Escape") {
         const hadOverlay =
           mentionPickerOpen ||
-          reviewMenuOpen ||
+          clearRoomConfirmOpen ||
           contextMenuOpen ||
           stopMenuOpen ||
           scanHelpOpen ||
@@ -417,7 +420,7 @@ export default function App() {
           newRoomOpen ||
           addAgentOpen;
         setMentionPickerOpen(false);
-        setReviewMenuOpen(false);
+        setClearRoomConfirmOpen(false);
         setContextMenuOpen(false);
         setStopMenuOpen(false);
         setScanHelpOpen(false);
@@ -425,8 +428,12 @@ export default function App() {
         setGuideModalOpen(false);
         setNewRoomOpen(false);
         setAddAgentOpen(false);
-        if (!hadOverlay && replyTarget !== null) {
+        if (!hadOverlay && (replyTarget !== null || quotedArtifact !== null)) {
           setReplyTarget(null);
+          if (quotedArtifact !== null) {
+            setQuotedArtifact(null);
+            iteratingArtifactIdRef.current = null;
+          }
         }
       }
     };
@@ -436,7 +443,7 @@ export default function App() {
       window.removeEventListener("mousedown", onMouseDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [mentionPickerOpen, reviewMenuOpen, contextMenuOpen, stopMenuOpen, scanHelpOpen, modelPopover, guideModalOpen, newRoomOpen, addAgentOpen, replyTarget]);
+  }, [mentionPickerOpen, clearRoomConfirmOpen, contextMenuOpen, stopMenuOpen, scanHelpOpen, modelPopover, guideModalOpen, newRoomOpen, addAgentOpen, replyTarget]);
 
   useEffect(() => {
     if (!confirmKey) return;
@@ -806,6 +813,7 @@ export default function App() {
     setLiveTraces({});
     setLiveStreams({});
     setReplyTarget(null);
+    setQuotedArtifact(null);
     setAnchorWindow(null);
     setPastedImages([]);
     setConfirmKey(null);
@@ -853,6 +861,7 @@ export default function App() {
         }
         if (ev.type === "tool_trace") {
           if (ev.room_id === activeRoomIdRef.current) {
+            lastActivityAtRef.current[ev.agent_handle] = Date.now();
             setLiveTraces((prev) => {
               const list = prev[ev.agent_handle] ?? [];
               return {
@@ -865,6 +874,7 @@ export default function App() {
         }
         if (ev.type === "text_delta") {
           if (ev.room_id === activeRoomIdRef.current) {
+            lastActivityAtRef.current[ev.agent_handle] = Date.now();
             setLiveStreams((prev) => ({
               ...prev,
               [ev.agent_handle]: (prev[ev.agent_handle] ?? "") + ev.text,
@@ -1073,6 +1083,19 @@ export default function App() {
     [loadSnapshot],
   );
 
+  const handleContinuePendingTurn = useCallback(
+    async (
+      roomId: string,
+      agentHandle: string,
+      progressHint: string,
+      completedSteps: number,
+    ) => {
+      await api.continuePendingTurn(roomId, agentHandle, progressHint, completedSteps);
+      await loadSnapshot(roomId);
+    },
+    [loadSnapshot],
+  );
+
   const handleTransferPendingTurn = useCallback(
     async (roomId: string, fromHandle: string, toHandle: string) => {
       await api.transferPendingTurn(roomId, fromHandle, toHandle);
@@ -1163,43 +1186,85 @@ export default function App() {
     setReplyTarget(m);
     requestAnimationFrame(() => textareaRef.current?.focus());
   }, []);
+  const restoreToComposer = useCallback(
+    (
+      text: string,
+      images: string[],
+      replyToId: string | null,
+      mode: "replace" | "merge" = "merge",
+    ) => {
+      const cleanText = text ?? "";
+      if (cleanText.length > 0 || mode === "replace") {
+        setInput((prev) => {
+          if (mode === "replace" || !prev.trim()) return cleanText;
+          if (!cleanText.trim()) return prev;
+          return `${prev}\n${cleanText}`;
+        });
+      }
+      if (images.length > 0) {
+        const cleanImgs = images.filter((p) => typeof p === "string" && p.trim().length > 0);
+        if (cleanImgs.length > 0) {
+          setPastedImages((prev) => {
+            const base = mode === "replace" ? [] : prev;
+            const merged = [...base];
+            for (const p of cleanImgs) {
+              if (!merged.includes(p) && merged.length < 6) merged.push(p);
+            }
+            return merged;
+          });
+          for (const p of cleanImgs.slice(0, 6)) {
+            api
+              .readImageDataUrl(p)
+              .then((url) => setPastedPreviews((prev) => ({ ...prev, [p]: url })))
+              .catch(() => {});
+          }
+        }
+      }
+      if (replyToId) {
+        const found = messageById.get(replyToId) ?? null;
+        if (found) {
+          setReplyTarget((prev) => (mode === "replace" || !prev ? found : prev));
+        }
+      }
+      requestAnimationFrame(() => textareaRef.current?.focus());
+    },
+    [messageById],
+  );
   const handleRecallMessage = useCallback(
     async (roomId: string, msgId: string) => {
       try {
-        await api.recallMessage(roomId, msgId);
+        const recalled = await api.recallMessage(roomId, msgId);
+        const det = recalled?.detail;
+        const recalledText =
+          typeof det?.recalled_text === "string" ? det.recalled_text : "";
+        const recalledImages = Array.isArray(det?.recalled_images)
+          ? det.recalled_images.filter((x): x is string => typeof x === "string")
+          : [];
+        const recalledReplyToId =
+          typeof det?.recalled_reply_to_id === "string"
+            ? det.recalled_reply_to_id
+            : null;
+        if (recalledText || recalledImages.length > 0 || recalledReplyToId) {
+          restoreToComposer(recalledText, recalledImages, recalledReplyToId, "merge");
+        }
         if (activeRoomIdRef.current === roomId) {
           await loadSnapshot(roomId);
         }
         logUiSuccess(
-          tr("已撤回消息（点击「重新编辑」可快速改写重发）", "Message recalled (click Re-edit to restore)"),
+          tr("已撤回消息，内容已放回输入框", "Message recalled and restored to input"),
           { source: "Hub" },
         );
       } catch {
         // Logged by api.recallMessage
       }
     },
-    [loadSnapshot, tr],
+    [loadSnapshot, restoreToComposer, tr],
   );
   const handleReeditRecalled = useCallback(
     (text: string, images: string[], replyToId: string | null) => {
-      setInput(text);
-      if (images.length > 0) {
-        const capped = images.slice(0, 6);
-        setPastedImages(capped);
-        for (const p of capped) {
-          api
-            .readImageDataUrl(p)
-            .then((url) => setPastedPreviews((prev) => ({ ...prev, [p]: url })))
-            .catch(() => {});
-        }
-      }
-      if (replyToId) {
-        const found = messageById.get(replyToId) ?? null;
-        if (found) setReplyTarget(found);
-      }
-      requestAnimationFrame(() => textareaRef.current?.focus());
+      restoreToComposer(text, images, replyToId, "replace");
     },
-    [messageById],
+    [restoreToComposer],
   );
   const handleDeleteMessage = useCallback(
     async (roomId: string, msgId: string) => {
@@ -1557,6 +1622,7 @@ export default function App() {
 
   useEffect(() => {
     iteratingArtifactIdRef.current = null;
+    setQuotedArtifact(null);
     if (!activeRoomId) {
       setArtifacts([]);
       return;
@@ -1637,21 +1703,11 @@ export default function App() {
     [activeRoomId, artifacts, loadArtifacts, tr],
   );
 
-  const handleQuoteArtifactToChat = useCallback(
-    (artifact: Artifact) => {
-      iteratingArtifactIdRef.current = artifact.id;
-      const excerpt = artifact.latest_content.slice(0, 600);
-      setInput((prev) => {
-        const prefix = tr(
-          `基于产物「${artifact.title}」(v${artifact.active_version}) 继续修改：\n> ${excerpt.replace(/\n/g, "\n> ")}\n\n我的修改要求：`,
-          `Iterate on artifact "${artifact.title}" (v${artifact.active_version}):\n> ${excerpt.replace(/\n/g, "\n> ")}\n\nRequested changes: `,
-        );
-        return prev.trim() ? `${prefix}${prev.trim()}` : prefix;
-      });
-      requestAnimationFrame(() => textareaRef.current?.focus());
-    },
-    [tr],
-  );
+  const handleQuoteArtifactToChat = useCallback((artifact: Artifact) => {
+    iteratingArtifactIdRef.current = artifact.id;
+    setQuotedArtifact(artifact);
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  }, []);
 
   const handlePinArtifactToContext = useCallback(
     async (artifact: Artifact) => {
@@ -1965,13 +2021,21 @@ export default function App() {
     }
     if (!input.trim() && pastedImages.length === 0) return;
     const rawInput = input;
-    const text = input.trim() || tr("请看附带截图", "Please see attached image(s)");
+    const baseText = input.trim() || tr("请看附带截图", "Please see attached image(s)");
+    const qArt = quotedArtifact;
+    const text = qArt
+      ? tr(
+          `基于产物「${qArt.title}」(v${qArt.active_version}) 继续修改：\n> ${qArt.latest_content.slice(0, 600).replace(/\n/g, "\n> ")}\n\n我的修改要求：${baseText}`,
+          `Iterate on artifact "${qArt.title}" (v${qArt.active_version}):\n> ${qArt.latest_content.slice(0, 600).replace(/\n/g, "\n> ")}\n\nRequested changes: ${baseText}`,
+        )
+      : baseText;
     const imgs = [...pastedImages];
     const reply = replyTarget;
     const replyId = reply?.id ?? null;
     setInput("");
     setPastedImages([]);
     setReplyTarget(null);
+    setQuotedArtifact(null);
     setAnchorWindow(null);
     isNearBottomRef.current = true;
     setShowScrollBottom(false);
@@ -2000,6 +2064,10 @@ export default function App() {
       setInput(rawInput);
       setPastedImages(imgs);
       setReplyTarget(reply);
+      if (qArt) {
+        setQuotedArtifact(qArt);
+        iteratingArtifactIdRef.current = qArt.id;
+      }
     }
   }
 
@@ -2091,7 +2159,6 @@ export default function App() {
               {/* 1-Click Room Mode Toggle: Roundtable (All Online) <-> Lead Mode (no duplicate dropdown) */}
               <button
                 onClick={() => {
-                  setReviewMenuOpen(false);
                   if (room.collab_mode === "lead") {
                     updateSettings({ collab_mode: "peer", roundtable_all: true });
                   } else {
@@ -2162,167 +2229,65 @@ export default function App() {
                 </button>
               )}
 
-              {/* Unified Top-Bar Auto-Review Capsule (replaces legacy 常规审查 with fused Post-Edit Auto-Review + optional Strict Critique) */}
-              {(() => {
+              {/* Mode-separated 1-click top-bar toggles:
+                  - Roundtable (Peer): [Auto-Review] + [Strict Critique]
+                  - Lead mode: [Strict Critique] only (Auto-Review hidden, never morphs label) */}
+              {room.collab_mode !== "lead" && (() => {
                 const autoReviewOn = snapshot?.resolved_policy?.auto_review_enabled ?? true;
                 const autoReviewRounds = snapshot?.resolved_policy?.auto_review_rounds ?? 3;
-                const strictOn = room.anti_sycophancy;
-                const label = autoReviewOn
-                  ? strictOn
-                    ? tr("自动复检 · 严格", "Auto-Review · Strict")
-                    : tr("自动复检", "Auto-Review")
-                  : strictOn
-                    ? tr("复检已关 · 严格", "Review Off · Strict")
-                    : tr("复检已关", "Review Off");
                 return (
-                  <div className="relative" data-popover>
-                    <button
-                      onClick={() => setReviewMenuOpen((v) => !v)}
-                      title={tr(
-                        "改后保底自动复检与审查风格（融入圆桌模式：成员已主动 @ 同伴时引擎退让，未 @ 时保底拉复检）",
-                        "Post-edit auto-review safety net & critique tone for this chat",
-                      )}
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border font-medium transition ${
-                        autoReviewOn
-                          ? "border-[var(--primary)]/50 bg-[var(--primary)]/12 text-[var(--primary)]"
-                          : "border-[var(--border)] bg-[var(--bg)] text-[var(--muted)]"
-                      }`}
-                    >
-                      <Shield className="w-3.5 h-3.5" />
-                      <span>{label}</span>
-                    </button>
-                    {reviewMenuOpen && (
-                      <div className="absolute right-0 top-9 z-40 w-60 p-2 rounded-xl border border-[var(--border)] bg-[var(--card)] shadow-2xl space-y-1.5 text-xs">
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            const nextOv = {
-                              ...(room.policy_overrides ?? {}),
-                              auto_review_enabled: !autoReviewOn,
-                            };
-                            await api.updateRoomPolicyOverrides(room.id, nextOv);
-                            await loadSnapshot(room.id);
-                          }}
-                          className="w-full px-2 py-1.5 rounded-lg text-left hover:bg-[var(--bg)] flex items-center justify-between gap-2 transition"
-                        >
-                          <div className="min-w-0">
-                            <div className="font-medium text-[var(--fg)]">
-                              {tr("改后保底自动复检", "Post-Edit Auto-Review")}
-                            </div>
-                            <div className="text-[10px] text-[var(--muted)]">
-                              {tr(
-                                `每周期 ${autoReviewRounds} 轮 · 自主优先保底`,
-                                `${autoReviewRounds} rounds/cycle · autonomy first`,
-                              )}
-                            </div>
-                          </div>
-                          <span
-                            className={`px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0 ${
-                              autoReviewOn
-                                ? "bg-[var(--primary)]/15 text-[var(--primary)]"
-                                : "bg-[var(--bg)] border border-[var(--border)] text-[var(--muted)]"
-                            }`}
-                          >
-                            {autoReviewOn ? tr("已开", "On") : tr("已关", "Off")}
-                          </span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            await updateSettings({ anti_sycophancy: !strictOn });
-                          }}
-                          className="w-full px-2 py-1.5 rounded-lg text-left hover:bg-[var(--bg)] flex items-center justify-between gap-2 transition"
-                        >
-                          <div className="min-w-0">
-                            <div className="font-medium text-[var(--fg)]">
-                              {tr("严格挑刺风格", "Strict Anti-Sycophancy")}
-                            </div>
-                            <div className="text-[10px] text-[var(--muted)]">
-                              {tr("强化反附和、要求逐条举证反驳", "Stronger adversarial critique tone")}
-                            </div>
-                          </div>
-                          <span
-                            className={`px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0 ${
-                              strictOn
-                                ? "bg-[var(--primary)]/15 text-[var(--primary)]"
-                                : "bg-[var(--bg)] border border-[var(--border)] text-[var(--muted)]"
-                            }`}
-                          >
-                            {strictOn ? tr("已开", "On") : tr("关闭", "Off")}
-                          </span>
-                        </button>
-
-                        <div className="pt-1 border-t border-[var(--border)]/70">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setReviewMenuOpen(false);
-                              openCollabSettings("room");
-                            }}
-                            className="w-full px-2 py-1 rounded-md text-left text-[11px] text-[var(--primary)] hover:bg-[var(--primary)]/10 font-medium transition"
-                          >
-                            {tr("更多容错、备用模型与复检设置 →", "More resilience & fallback settings →")}
-                          </button>
-                        </div>
-                      </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const nextOv = {
+                        ...(room.policy_overrides ?? {}),
+                        auto_review_enabled: !autoReviewOn,
+                      };
+                      await api.updateRoomPolicyOverrides(room.id, nextOv);
+                      await loadSnapshot(room.id);
+                    }}
+                    title={tr(
+                      `改后保底自动复检（仅圆桌模式生效 · 每周期 ${autoReviewRounds} 轮）：成员改完代码未主动 @ 同伴时由引擎保底拉复检；点击一键切换`,
+                      `Post-edit auto-review safety net (Roundtable only · ${autoReviewRounds} rounds/cycle). Click to toggle.`,
                     )}
-                  </div>
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border font-medium transition ${
+                      autoReviewOn
+                        ? "border-[var(--primary)]/50 bg-[var(--primary)]/12 text-[var(--primary)]"
+                        : "border-[var(--border)] bg-[var(--bg)] text-[var(--muted)] hover:text-[var(--fg)]"
+                    }`}
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    <span>{autoReviewOn ? tr("自动复检", "Auto-Review") : tr("复检已关", "Review Off")}</span>
+                  </button>
                 );
               })()}
 
-              <div
-                className="inline-flex items-center rounded-md border border-[var(--border)] bg-[var(--bg)] overflow-hidden"
-                title={tr(
-                  "自动互辩/协作轮数（不限 = 自由互辩直至达成共识；0 = 每轮人工确认；点中间数值可一键切换不限）",
-                  "Auto-debate hop limit (Unlimited = debate until consensus; 0 = manual approval each turn; click value to toggle Unlimited)",
-                )}
+              <button
+                type="button"
+                onClick={async () => {
+                  await updateSettings({ anti_sycophancy: !room.anti_sycophancy });
+                }}
+                title={
+                  room.anti_sycophancy
+                    ? tr(
+                        "严格挑刺风格已开启（所有模式生效）：评审方案/代码时禁止空泛赞美、直接指出硬伤与风险；点击切换为温和语气",
+                        "Strict anti-sycophancy critique is ON (all modes). Click to switch to gentle tone.",
+                      )
+                    : tr(
+                        "当前为温和语气（所有模式生效）；点击开启严格挑刺风格（强化反附和、逐条指正风险）",
+                        "Gentle critique tone (all modes). Click to enable strict anti-sycophancy critique.",
+                      )
+                }
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border font-medium transition ${
+                  room.anti_sycophancy
+                    ? "border-[var(--primary)]/50 bg-[var(--primary)]/12 text-[var(--primary)]"
+                    : "border-[var(--border)] bg-[var(--bg)] text-[var(--muted)] hover:text-[var(--fg)]"
+                }`}
               >
-                <span className="px-2 text-[var(--muted)]">{tr("自动轮数", "Auto Hops")}</span>
-                <button
-                  onClick={() =>
-                    updateSettings({
-                      max_auto_hops:
-                        room.max_auto_hops < 0 ? 6 : Math.max(0, room.max_auto_hops - 1),
-                    })
-                  }
-                  className="px-1.5 py-1 hover:bg-[var(--card)] border-l border-[var(--border)] text-[var(--muted)] hover:text-[var(--fg)]"
-                >
-                  −
-                </button>
-                <button
-                  onClick={() =>
-                    updateSettings({
-                      max_auto_hops: room.max_auto_hops < 0 ? 4 : -1,
-                    })
-                  }
-                  title={
-                    room.max_auto_hops < 0
-                      ? tr("当前不限轮数（直至达成共识），点击切回有限轮数", "Unlimited rounds; click to set finite cap")
-                      : tr("点击切换为不限轮数（推荐圆桌互辩）", "Click to switch to Unlimited debate")
-                  }
-                  className={`px-2 py-1 font-semibold tabular-nums hover:bg-[var(--card)] border-l border-[var(--border)] ${
-                    room.max_auto_hops < 0 ? "text-[var(--primary)]" : ""
-                  }`}
-                >
-                  {room.max_auto_hops < 0 ? tr("不限", "∞") : room.max_auto_hops}
-                </button>
-                <button
-                  onClick={() =>
-                    updateSettings({
-                      max_auto_hops:
-                        room.max_auto_hops < 0
-                          ? -1
-                          : room.max_auto_hops >= 20
-                            ? -1
-                            : room.max_auto_hops + 1,
-                    })
-                  }
-                  className="px-1.5 py-1 hover:bg-[var(--card)] border-l border-[var(--border)] text-[var(--muted)] hover:text-[var(--fg)]"
-                >
-                  +
-                </button>
-              </div>
+                <Shield className="w-3.5 h-3.5" />
+                <span>{room.anti_sycophancy ? tr("严格挑刺", "Strict") : tr("温和语气", "Gentle")}</span>
+              </button>
+
             </>
           )}
 
@@ -2768,6 +2733,56 @@ export default function App() {
                               </button>
                             )}
                             <div className="hidden group-hover:flex items-center gap-0.5">
+                              {(() => {
+                                const memberStrict = a.adapter_config?.strict_review === true;
+                                return (
+                                  <button
+                                    type="button"
+                                    onPointerDown={(e) => e.stopPropagation()}
+                                    onClick={async (e) => {
+                                      e.stopPropagation();
+                                      try {
+                                        await api.setAgentStrictReview(
+                                          room.id,
+                                          a.id,
+                                          !memberStrict,
+                                        );
+                                        await loadSnapshot(room.id);
+                                      } catch {
+                                        // Logged by api.setAgentStrictReview
+                                      }
+                                    }}
+                                    title={
+                                      room.anti_sycophancy
+                                        ? memberStrict
+                                          ? tr(
+                                              "已为该成员单独开启严格挑刺（当前房间总开关也已开）",
+                                              "Individual strict critique enabled (room toggle is also on)",
+                                            )
+                                          : tr(
+                                              "当前房间总开关已开启严格挑刺；点击可单独标记该成员（关闭房间总开关后生效）",
+                                              "Room strict toggle is on; click to pre-enable for this member",
+                                            )
+                                        : memberStrict
+                                          ? tr(
+                                              "已单独开启严格挑刺（点击关闭）",
+                                              "Individual strict critique on (click to turn off)",
+                                            )
+                                          : tr(
+                                              "点击单独为该成员开启严格挑刺",
+                                              "Click to enable strict critique for this member only",
+                                            )
+                                    }
+                                    className={`p-0.5 rounded hover:bg-[var(--bg)] ${
+                                      memberStrict
+                                        ? "text-[var(--primary)] bg-[var(--primary)]/12"
+                                        : "text-[var(--muted)] hover:text-[var(--primary)]"
+                                    }`}
+                                  >
+                                    <Shield className="w-3 h-3" />
+                                  </button>
+                                );
+                              })()}
                               {!isGui && (
                                 <button
                                   type="button"
@@ -3423,11 +3438,14 @@ export default function App() {
                             {tr("单次任务总时长上限（双超时保护）", "Max Task Duration (Dual-Timeout Guard)")}
                           </span>
                           <span className="text-[var(--muted)] tabular-nums">
-                            {tr(`${Math.round(draftRunBudgetSecs / 60)} 分钟`, `${Math.round(draftRunBudgetSecs / 60)} min`)}
+                            {draftRunBudgetSecs === 0
+                              ? tr("不限", "Unlimited")
+                              : tr(`${Math.round(draftRunBudgetSecs / 60)} 分钟`, `${Math.round(draftRunBudgetSecs / 60)} min`)}
                           </span>
                         </div>
                         <div className="flex items-center gap-1">
                           {[
+                            { secs: 0, label: tr("不限", "None") },
                             { secs: 600, label: tr("10 分钟", "10 min") },
                             { secs: 1800, label: tr("30 分钟", "30 min") },
                             { secs: 3600, label: tr("60 分钟", "60 min") },
@@ -3505,42 +3523,76 @@ export default function App() {
                   <span>绑定目录</span>
                 </button>
               )}
-              {room && messages.length > 0 && (
-                <button
-                  onClick={async () => {
-                    const ck = `clear-room:${room.id}`;
-                    if (confirmKey !== ck) {
-                      setConfirmKey(ck);
-                      return;
+              {room &&
+                (messages.length > 0 ||
+                  Boolean(room.rolling_summary?.trim()) ||
+                  Boolean(room.compact_summary?.trim())) && (
+                <div className="relative shrink-0" data-popover>
+                  <button
+                    type="button"
+                    onClick={() => setClearRoomConfirmOpen((v) => !v)}
+                    title={tr(
+                      "永久清空本房间聊天记录、AI 总结及各成员本地会话（无法恢复），仅保留房间铁律",
+                      "Permanently clear chat messages, AI summaries, and member local sessions (cannot be undone). Pinned room rules are preserved.",
+                    )}
+                    className={
+                      clearRoomConfirmOpen
+                        ? "inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#ef4444]/15 text-[#ef4444] font-medium shrink-0 transition"
+                        : "inline-flex items-center gap-1 px-2 py-0.5 rounded text-[var(--muted)] hover:text-[#ef4444] hover:bg-[#ef4444]/10 shrink-0 transition"
                     }
-                    setConfirmKey(null);
-                    try {
-                      await api.clearRoomMessages(room.id);
-                      setClearedRoomIds((prev) => ({ ...prev, [room.id]: true }));
-                      setLiveTraces({});
-                      setLiveStreams({});
-                      setReplyTarget(null);
-                      setAnchorWindow(null);
-                      await loadSnapshot(room.id);
-                      logUiSuccess("已清空房间会话与上下文记忆", { source: "Hub" });
-                    } catch {
-                      // Logged by api.clearRoomMessages
-                    }
-                  }}
-                  title={
-                    confirmKey === `clear-room:${room.id}`
-                      ? "再次点击确认清空全部消息与上下文记忆"
-                      : "清空当前房间会话记录与上下文记忆"
-                  }
-                  className={
-                    confirmKey === `clear-room:${room.id}`
-                      ? "inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#ef4444]/15 text-[#ef4444] font-medium shrink-0 transition"
-                      : "inline-flex items-center gap-1 px-2 py-0.5 rounded text-[var(--muted)] hover:text-[#ef4444] hover:bg-[#ef4444]/10 shrink-0 transition"
-                  }
-                >
-                  <Trash2 className="w-3 h-3" />{" "}
-                  {confirmKey === `clear-room:${room.id}` ? "确认清空?" : "清空会话"}
-                </button>
+                  >
+                    <Trash2 className="w-3 h-3" /> {tr("清空会话", "Clear Chat")}
+                  </button>
+                  {clearRoomConfirmOpen && (
+                    <div className="absolute right-0 top-7 z-50 w-72 p-3 rounded-xl border border-[#ef4444]/40 bg-[var(--card)] shadow-2xl space-y-2.5 text-xs">
+                      <div className="font-semibold text-[#ef4444]">
+                        {tr("确认永久清空当前会话？", "Permanently clear this chat?")}
+                      </div>
+                      <p className="text-[11px] text-[var(--muted)] leading-relaxed">
+                        {tr(
+                          "将永久删除本房间聊天记录、AI 自动总结与压缩摘要，并同步清理支持删除的成员本地会话（Hermes / Antigravity 等）。此操作无法恢复，仅保留手动钉选的房间铁律。",
+                          "Permanently deletes chat history, AI rolling/compact summaries, and supported member local sessions (Hermes / Antigravity). This cannot be undone; only pinned room rules are kept.",
+                        )}
+                      </p>
+                      <div className="flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setClearRoomConfirmOpen(false)}
+                          className="px-2.5 py-1 rounded-md border border-[var(--border)] bg-[var(--bg)] text-[var(--muted)] hover:text-[var(--fg)] text-[11px] transition"
+                        >
+                          {tr("取消", "Cancel")}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setClearRoomConfirmOpen(false);
+                            try {
+                              await api.clearRoomMessages(room.id);
+                              setClearedRoomIds((prev) => ({ ...prev, [room.id]: true }));
+                              setDraftSummary("");
+                              setDraftCompactSummary("");
+                              setSummarizingRoomId((prev) => (prev === room.id ? null : prev));
+                              setContextMenuOpen(false);
+                              setLiveTraces({});
+                              setLiveStreams({});
+                              setReplyTarget(null);
+                              setAnchorWindow(null);
+                              await loadSnapshot(room.id);
+                              logUiSuccess("已永久清空房间会话、AI 总结与成员本地会话", {
+                                source: "Hub",
+                              });
+                            } catch {
+                              // Logged by api.clearRoomMessages
+                            }
+                          }}
+                          className="px-2.5 py-1 rounded-md bg-[#ef4444] text-white hover:bg-[#dc2626] font-medium text-[11px] transition"
+                        >
+                          {tr("确认清空（无法恢复）", "Clear Permanently")}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
               )}
             </div>
           </div>
@@ -4118,6 +4170,17 @@ export default function App() {
                         latestLegacyFailedMsgByHandle.set(h, mm.id);
                       }
                     }
+                    const chainTriggerByIdx = new Map<string, { idx: number; msg: Message }>();
+                    displayedMessages.forEach((mm, idx) => {
+                      if (
+                        mm.sender_handle === "human" &&
+                        mm.chain_id &&
+                        mm.detail?.recalled !== true &&
+                        !chainTriggerByIdx.has(mm.chain_id)
+                      ) {
+                        chainTriggerByIdx.set(mm.chain_id, { idx, msg: mm });
+                      }
+                    });
                     const runnableHandles = agents
                       .filter(
                         (a) =>
@@ -4125,7 +4188,7 @@ export default function App() {
                           (snapshot?.mcp_states?.[a.handle] ?? "offline") !== "offline",
                       )
                       .map((a) => a.handle);
-                    return displayedMessages.map((m) => {
+                    return displayedMessages.map((m, msgIdx) => {
                       const failedHandle =
                         typeof m.detail?.target_handle === "string"
                           ? m.detail.target_handle
@@ -4143,14 +4206,37 @@ export default function App() {
                       const transferPeers = runnableHandles.filter(
                         (h) => h.toLowerCase() !== failedHandle.toLowerCase(),
                       );
+                      let resolvedQuote: Message | null = m.reply_to_id
+                        ? (displayedMessageById.get(m.reply_to_id) ?? null)
+                        : null;
+                      if (
+                        !resolvedQuote &&
+                        m.msg_type === "chat" &&
+                        m.sender_handle !== "human" &&
+                        m.sender_handle !== "system" &&
+                        m.chain_id
+                      ) {
+                        const trigger = chainTriggerByIdx.get(m.chain_id);
+                        if (trigger && trigger.idx < msgIdx) {
+                          let interleaved = false;
+                          for (let j = trigger.idx + 1; j < msgIdx; j++) {
+                            const mid = displayedMessages[j];
+                            if (mid.chain_id && mid.chain_id !== m.chain_id) {
+                              interleaved = true;
+                              break;
+                            }
+                          }
+                          if (interleaved) {
+                            resolvedQuote = trigger.msg;
+                          }
+                        }
+                      }
                       return (
                         <div key={m.id} id={`msg-${m.id}`}>
                           <MessageItem
                             message={m}
                             roomId={room.id}
-                            quotedMessage={
-                              m.reply_to_id ? (displayedMessageById.get(m.reply_to_id) ?? null) : null
-                            }
+                            quotedMessage={resolvedQuote}
                             activeCompactSummary={
                               m.id === lastCompactingId ? (room.compact_summary ?? "") : undefined
                             }
@@ -4171,6 +4257,7 @@ export default function App() {
                             hasActivePendingTurn={hasPending}
                             transferPeerHandles={transferPeers}
                             onRetryPendingTurn={handleRetryPendingTurn}
+                            onContinuePendingTurn={handleContinuePendingTurn}
                             onTransferPendingTurn={handleTransferPendingTurn}
                             onPromoteFallbackModel={handlePromoteFallbackModel}
                             onOpenCollabSettings={() => openCollabSettings("room")}
@@ -4184,13 +4271,27 @@ export default function App() {
                   {/* Concurrent Multi-Agent Streaming Preview + Frameless Minimalist Working Rows */}
                   {workingAgents.length > 0 && (
                     <div className="space-y-2 pt-0.5" data-working-tick={workingTick}>
-                      {workingAgents.map((agent) => {
+                      {[...workingAgents]
+                        .sort((a, b) => {
+                          const ta = workingSinceRef.current[a.handle] ?? Number.MAX_SAFE_INTEGER;
+                          const tb = workingSinceRef.current[b.handle] ?? Number.MAX_SAFE_INTEGER;
+                          return ta - tb;
+                        })
+                        .map((agent) => {
                         const traces = liveTraces[agent.handle] ?? [];
                         const latest = traces[traces.length - 1];
                         const streamText = liveStreams[agent.handle] ?? "";
                         const hasStream = streamText.trim().length > 0;
                         const startedAt = workingSinceRef.current[agent.handle] ?? Date.now();
                         const elapsedSec = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+                        const lastActAt = lastActivityAtRef.current[agent.handle] ?? startedAt;
+                        const silentSec = Math.max(0, Math.floor((Date.now() - lastActAt) / 1000));
+                        const softWarnThreshold =
+                          traces.length > 0
+                            ? (snapshot?.resolved_policy?.tool_idle_timeout_secs || 900)
+                            : (snapshot?.resolved_policy?.idle_timeout_secs || 300);
+                        const isSilentLong =
+                          agent.adapter_type !== "mcp_client" && silentSec >= softWarnThreshold;
                         return (
                           <div key={agent.id} className="space-y-1.5">
                             {hasStream && (
@@ -4224,6 +4325,30 @@ export default function App() {
                               <span className="text-[11px] text-[var(--muted)]/60 tabular-nums shrink-0">
                                 {elapsedSec}s
                               </span>
+                              {isSilentLong && room && (
+                                <span className="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded border border-[#eab308]/50 bg-[#eab308]/12 text-[#b45309] dark:text-[#facc15] text-[10px] font-medium shrink-0">
+                                  <span>
+                                    {tr(
+                                      `已静默 ${Math.floor(silentSec / 60)}m${String(silentSec % 60).padStart(2, "0")}s · 等待后台任务中`,
+                                      `Silent ${Math.floor(silentSec / 60)}m${String(silentSec % 60).padStart(2, "0")}s · Waiting`,
+                                    )}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      try {
+                                        await api.stopAgent(room.id, agent.handle);
+                                        await loadSnapshot(room.id);
+                                      } catch {
+                                        // Logged by api.stopAgent
+                                      }
+                                    }}
+                                    className="underline hover:opacity-80"
+                                  >
+                                    {tr("中止", "Stop")}
+                                  </button>
+                                </span>
+                              )}
                               {agent.adapter_type === "mcp_client" &&
                                 elapsedSec >= 180 &&
                                 !hasStream &&
@@ -4488,9 +4613,27 @@ export default function App() {
                                   await loadSnapshot(room.id);
                                 }
                                 if (cancelled) {
-                                  logUiSuccess("已取消该条待发送消息", { source: "Hub" });
+                                  restoreToComposer(
+                                    q.text,
+                                    q.image_path ? [q.image_path] : [],
+                                    q.reply_to_id ?? null,
+                                    "merge",
+                                  );
+                                  logUiSuccess(
+                                    tr(
+                                      "已取消待发送消息，内容已放回输入框",
+                                      "Queued message removed and restored to input",
+                                    ),
+                                    { source: "Hub" },
+                                  );
                                 } else {
-                                  logUiWarn("该消息已进入发送流程或已被移除", { source: "Hub" });
+                                  logUiWarn(
+                                    tr(
+                                      "该消息已进入发送流程或已被移除",
+                                      "This message is already sending or removed",
+                                    ),
+                                    { source: "Hub" },
+                                  );
                                 }
                               } catch {
                                 // Logged by api.cancelQueuedMessage
@@ -4522,6 +4665,32 @@ export default function App() {
                 <button
                   onClick={() => setReplyTarget(null)}
                   title="取消引用"
+                  className="p-0.5 rounded hover:bg-[var(--card)] hover:text-[var(--fg)] shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+            {quotedArtifact && (
+              <div className="mb-2 px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--primary)]/40 text-xs flex items-center justify-between gap-2 text-[var(--muted)]">
+                <span className="inline-flex items-center gap-1.5 min-w-0">
+                  <CornerUpLeft className="w-3.5 h-3.5 text-[var(--primary)] shrink-0" />
+                  <span className="truncate">
+                    <span className="font-medium text-[var(--fg)]">
+                      {tr(
+                        `引用产物「${quotedArtifact.title}」 v${quotedArtifact.active_version}`,
+                        `Artifact "${quotedArtifact.title}" v${quotedArtifact.active_version}`,
+                      )}
+                    </span>
+                    ：{quotedArtifact.latest_content.replace(/\s+/g, " ").slice(0, 88)}
+                  </span>
+                </span>
+                <button
+                  onClick={() => {
+                    setQuotedArtifact(null);
+                    iteratingArtifactIdRef.current = null;
+                  }}
+                  title={tr("取消引用产物", "Remove artifact quote")}
                   className="p-0.5 rounded hover:bg-[var(--card)] hover:text-[var(--fg)] shrink-0"
                 >
                   <X className="w-3.5 h-3.5" />

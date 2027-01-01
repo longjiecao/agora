@@ -16,7 +16,8 @@
 //! - Idle & total-budget watchdogs apply strictly while a `session/prompt` turn is in-flight,
 //!   never while the persistent ACP server sits idle between turns.
 
-use crate::models::{adapter, parse_mentions, AgentStatus, WriteMode};
+use crate::image_mime_from_bytes;
+use crate::models::{adapter, parse_mentions, AgentStatus, DecisionOption, TimeoutAction, WriteMode};
 use crate::proc::hidden_tokio_command;
 use crate::runner::{
     append_rolling_tail, format_timeout_error, wait_for_cancel, AgentEvent, AgentRunner,
@@ -28,7 +29,7 @@ use crate::runners::models_probe::ModelOption;
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -220,10 +221,13 @@ struct ActiveTurnSink {
     tool_steps: usize,
     last_activity: Instant,
     last_activity_label: Option<String>,
-    in_tool_call: bool,
+    open_tool_calls: HashSet<String>,
+    anon_open_tool_calls: usize,
     usage: TurnUsage,
     emitted_thinking: bool,
     current_mode_out: Option<String>,
+    stuck_tracker: crate::runner::StuckLoopTracker,
+    stuck_tripped: Option<(usize, String)>,
 }
 
 impl ActiveTurnSink {
@@ -235,11 +239,18 @@ impl ActiveTurnSink {
             tool_steps: 0,
             last_activity: Instant::now(),
             last_activity_label: None,
-            in_tool_call: false,
+            open_tool_calls: HashSet::new(),
+            anon_open_tool_calls: 0,
             usage: TurnUsage::default(),
             emitted_thinking: false,
             current_mode_out: None,
+            stuck_tracker: crate::runner::StuckLoopTracker::default(),
+            stuck_tripped: None,
         }
+    }
+
+    fn is_in_tool_call(&self) -> bool {
+        !self.open_tool_calls.is_empty() || self.anon_open_tool_calls > 0
     }
 }
 
@@ -551,7 +562,8 @@ fn handle_session_update(params: &Value, sink_lock: &Mutex<Option<ActiveTurnSink
 
     match kind {
         "agent_message_chunk" => {
-            sink.in_tool_call = false;
+            // Do NOT clear active tool calls here: servers like `agy acp` may emit progress
+            // text while a long-running command tool call is still executing.
             let chunk = extract_acp_text(update.get("content"));
             if !chunk.is_empty() {
                 sink.reply_text.push_str(&chunk);
@@ -560,7 +572,6 @@ fn handle_session_update(params: &Value, sink_lock: &Mutex<Option<ActiveTurnSink
             }
         }
         "agent_thought_chunk" => {
-            sink.in_tool_call = false;
             sink.last_activity_label = Some("模型深度思考中".into());
             if !sink.emitted_thinking {
                 sink.emitted_thinking = true;
@@ -571,12 +582,41 @@ fn handle_session_update(params: &Value, sink_lock: &Mutex<Option<ActiveTurnSink
             }
         }
         "tool_call" => {
+            let call_id = update
+                .get("toolCallId")
+                .or_else(|| update.get("tool_call_id"))
+                .or_else(|| update.get("id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let status_lower = update
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
             let tool = update
                 .get("name")
                 .and_then(|v| v.as_str())
                 .or_else(|| update.get("kind").and_then(|v| v.as_str()))
                 .unwrap_or("tool")
                 .to_string();
+            let raw_input_fp = update
+                .get("rawInput")
+                .and_then(|v| {
+                    if v.is_null() {
+                        None
+                    } else if let Some(obj) = v.as_object() {
+                        if obj.is_empty() {
+                            None
+                        } else {
+                            serde_json::to_string(v).ok()
+                        }
+                    } else {
+                        serde_json::to_string(v).ok()
+                    }
+                })
+                .filter(|s| !s.trim().is_empty());
             let title = update
                 .get("title")
                 .and_then(|v| v.as_str())
@@ -584,17 +624,35 @@ fn handle_session_update(params: &Value, sink_lock: &Mutex<Option<ActiveTurnSink
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| {
-                    update
-                        .get("rawInput")
-                        .and_then(|v| serde_json::to_string(v).ok())
+                    raw_input_fp
+                        .as_deref()
                         .unwrap_or_default()
                         .chars()
                         .take(120)
                         .collect()
                 });
             sink.tool_steps += 1;
-            sink.in_tool_call = true;
+            let already_terminal = matches!(
+                status_lower.as_str(),
+                "completed" | "failed" | "cancelled" | "canceled" | "error" | "done"
+            );
+            if !already_terminal {
+                if let Some(cid) = call_id {
+                    sink.open_tool_calls.insert(cid);
+                } else {
+                    sink.anon_open_tool_calls += 1;
+                }
+            }
             sink.last_activity_label = Some(format!("工具 {tool}: {title}"));
+            let fp = raw_input_fp.as_deref().unwrap_or(&title);
+            if let Some(hit) = sink.stuck_tracker.record_with_precision(
+                &tool,
+                fp,
+                &title,
+                raw_input_fp.is_some(),
+            ) {
+                sink.stuck_tripped = Some(hit);
+            }
             let _ = sink.tx.send(AgentEvent::ToolUse {
                 tool: tool.clone(),
                 summary: title,
@@ -605,6 +663,14 @@ fn handle_session_update(params: &Value, sink_lock: &Mutex<Option<ActiveTurnSink
             });
         }
         "tool_call_update" => {
+            let call_id = update
+                .get("toolCallId")
+                .or_else(|| update.get("tool_call_id"))
+                .or_else(|| update.get("id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let status = update.get("status").and_then(|v| v.as_str()).unwrap_or("");
             let tool = update
                 .get("name")
@@ -616,12 +682,24 @@ fn handle_session_update(params: &Value, sink_lock: &Mutex<Option<ActiveTurnSink
                 status_lower.as_str(),
                 "completed" | "failed" | "cancelled" | "canceled" | "error" | "done"
             ) {
-                sink.in_tool_call = false;
+                if let Some(cid) = call_id {
+                    if !sink.open_tool_calls.remove(&cid) && sink.anon_open_tool_calls > 0 {
+                        sink.anon_open_tool_calls -= 1;
+                    }
+                } else if sink.anon_open_tool_calls > 0 {
+                    sink.anon_open_tool_calls -= 1;
+                } else {
+                    sink.open_tool_calls.clear();
+                }
             } else if matches!(
                 status_lower.as_str(),
                 "in_progress" | "running" | "pending" | "started"
             ) {
-                sink.in_tool_call = true;
+                if let Some(cid) = call_id {
+                    sink.open_tool_calls.insert(cid);
+                } else if sink.anon_open_tool_calls == 0 {
+                    sink.anon_open_tool_calls = 1;
+                }
             }
             if !status.is_empty() {
                 sink.last_activity_label = Some(format!("工具 {tool} ({status})"));
@@ -808,20 +886,6 @@ fn is_auth_required_error(msg: &str) -> bool {
     l.contains("auth") || l.contains("unauthenticated") || l.contains("sign in") || l.contains("-32000")
 }
 
-fn image_mime_for_path(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("jpg") | Some("jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        Some("gif") => "image/gif",
-        _ => "image/png",
-    }
-}
-
 /// Persistent multi-agent ACP runner pool stored inside `AgoraHub`.
 #[derive(Default)]
 pub struct AcpRunner {
@@ -936,7 +1000,7 @@ impl AcpRunner {
         spawn_key: SpawnKey,
         resume_method: &str,
         resume_session_id: Option<&str>,
-    ) -> Result<(AcpConnection, bool)> {
+    ) -> Result<(AcpConnection, bool, Option<String>)> {
         let mut cmd = hidden_tokio_command(&spawn_key.bin);
         cmd.args(&spawn_key.args)
             .current_dir(&spawn_key.cwd)
@@ -1166,6 +1230,7 @@ impl AcpRunner {
         // 5. Session activation: try `session/resume` or `session/load` if an external session
         //    already exists, otherwise create a fresh session with `session/new`.
         let mut resumed_existing = false;
+        let mut fallback_reason: Option<String> = None;
         let session_result = if let Some(prev_sid) = resume_session_id.filter(|s| !s.trim().is_empty())
         {
             let try_method = if resume_method == "resume" && conn.caps.supports_resume {
@@ -1190,9 +1255,9 @@ impl AcpRunner {
                         Ok(v)
                     }
                     Err(e) => {
-                        tracing::warn!(
-                            "ACP {m} 恢复旧会话 {prev_sid} 失败，自动新建会话: {e}"
-                        );
+                        let reason = format!("{m} 恢复旧会话 {prev_sid} 失败: {e}");
+                        tracing::warn!("ACP {reason}，自动新建会话");
+                        fallback_reason = Some(reason);
                         conn.call_rpc(
                             "session/new",
                             json!({ "cwd": spawn_key.cwd, "mcpServers": [] }),
@@ -1202,6 +1267,11 @@ impl AcpRunner {
                     }
                 }
             } else {
+                let reason = format!(
+                    "服务端未宣告 session/load 或 session/resume 能力，无法恢复旧会话 {prev_sid}"
+                );
+                tracing::warn!("ACP {reason}，自动新建会话");
+                fallback_reason = Some(reason);
                 conn.call_rpc(
                     "session/new",
                     json!({ "cwd": spawn_key.cwd, "mcpServers": [] }),
@@ -1270,7 +1340,7 @@ impl AcpRunner {
             spawn_key.cwd
         );
 
-        Ok((conn, resumed_existing))
+        Ok((conn, resumed_existing, fallback_reason))
     }
 
     async fn sync_mode_and_model(&self, conn: &mut AcpConnection, req: &RunRequest) {
@@ -1414,15 +1484,18 @@ fn build_acp_prompt_blocks(req: &RunRequest, text: String, supports_image: bool)
         let p = Path::new(img);
         if supports_image && p.is_file() {
             if let Ok(bytes) = std::fs::read(p) {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                let mime = image_mime_for_path(p);
-                blocks.push(json!({
-                    "type": "image",
-                    "data": b64,
-                    "mimeType": mime,
-                }));
-                blocks.push(json!({ "type": "text", "text": text }));
-                return blocks;
+                // Only embed formats the model accepts; BMP and unknown formats
+                // fall through to the text-path fallback below.
+                if let Some(mime) = image_mime_from_bytes(&bytes) {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    blocks.push(json!({
+                        "type": "image",
+                        "data": b64,
+                        "mimeType": mime,
+                    }));
+                    blocks.push(json!({ "type": "text", "text": text }));
+                    return blocks;
+                }
             }
         }
         blocks.push(json!({
@@ -1508,15 +1581,26 @@ impl AgentRunner for AcpRunner {
                 };
 
                 match init_result {
-                    Ok((conn, resumed_existing)) => {
+                    Ok((conn, resumed_existing, fallback_reason)) => {
                         let new_sid = conn.session.session_id.clone();
                         let _ = tx.send(AgentEvent::SessionId {
-                            session_id: new_sid,
+                            session_id: new_sid.clone(),
                         });
                         // If Hub thought we had a warm session (`had_prev_session`) but resume/load
                         // couldn't restore it, upgrade this turn to the full cold-start context!
                         if had_prev_session && !resumed_existing {
                             use_cold_fallback = true;
+                            let detail = fallback_reason.unwrap_or_else(|| {
+                                "未提供明确失败原因".to_string()
+                            });
+                            tracing::warn!(
+                                "@{} ACP 旧会话恢复失败，已新建会话 {new_sid}: {detail}",
+                                req.agent.handle
+                            );
+                            let _ = tx.send(AgentEvent::StatusChanged {
+                                status: AgentStatus::Thinking,
+                                label: format!("旧会话恢复失败，已自动新建会话（{detail}）"),
+                            });
                         }
                         *slot_guard = Some(conn);
                     }
@@ -1571,17 +1655,12 @@ impl AgentRunner for AcpRunner {
             };
 
             let turn_start = Instant::now();
-            let budget_secs = req.run_budget_secs.max(30);
-            let idle_secs = req.idle_timeout_secs.max(30).min(budget_secs);
-            let tool_idle_secs = if req.tool_idle_timeout_secs == 0 {
-                crate::models::DEFAULT_TOOL_IDLE_TIMEOUT_SECS
-            } else {
-                req.tool_idle_timeout_secs
-            }
-            .max(idle_secs)
-            .min(budget_secs);
-            let budget_deadline = tokio::time::sleep(Duration::from_secs(budget_secs));
-            tokio::pin!(budget_deadline);
+            // `0` = unlimited (no automatic wall-clock kill).
+            let budget_secs = req.run_budget_secs;
+            let idle_secs = req.idle_timeout_secs;
+            let tool_idle_secs = req.tool_idle_timeout_secs;
+            let mut warned_idle = false;
+            let mut warned_budget = false;
 
             let mut idle_tick = tokio::time::interval(Duration::from_secs(2));
             idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1592,6 +1671,7 @@ impl AgentRunner for AcpRunner {
                 Cancelled,
                 BudgetTimeout,
                 IdleTimeout(u64, u64),
+                StuckLoop(usize, String),
             }
 
             let outcome = loop {
@@ -1606,22 +1686,76 @@ impl AgentRunner for AcpRunner {
                             Err(_) => break TurnOutcome::RpcDropped,
                         }
                     }
-                    _ = &mut budget_deadline => {
-                        break TurnOutcome::BudgetTimeout;
-                    }
                     _ = idle_tick.tick() => {
-                        let (silent_secs, active_limit) = conn
+                        let snapshot = conn
                             .active_turn
                             .lock()
                             .unwrap()
                             .as_ref()
                             .map(|s| {
-                                let lim = if s.in_tool_call { tool_idle_secs } else { idle_secs };
-                                (s.last_activity.elapsed().as_secs(), lim)
-                            })
-                            .unwrap_or((0, idle_secs));
-                        if silent_secs >= active_limit {
-                            break TurnOutcome::IdleTimeout(silent_secs, active_limit);
+                                let in_work = s.is_in_tool_call() || s.tool_steps > 0;
+                                let lim = if in_work { tool_idle_secs } else { idle_secs };
+                                (
+                                    s.last_activity.elapsed().as_secs(),
+                                    lim,
+                                    in_work,
+                                    s.stuck_tripped.clone(),
+                                )
+                            });
+                        let Some((silent_secs, active_limit, in_work, stuck)) = snapshot else {
+                            continue;
+                        };
+                        if let Some((streak, desc)) = stuck {
+                            break TurnOutcome::StuckLoop(streak, desc);
+                        }
+                        if silent_secs < active_limit {
+                            warned_idle = false;
+                        }
+                        // 1. Optional total wall-clock budget check (0 = unlimited).
+                        if budget_secs > 0 && turn_start.elapsed().as_secs() >= budget_secs {
+                            if req.timeout_action == TimeoutAction::HardAbort {
+                                break TurnOutcome::BudgetTimeout;
+                            } else if !warned_budget {
+                                warned_budget = true;
+                                tracing::warn!(
+                                    agent = %req.agent.handle,
+                                    budget_secs,
+                                    "ACP 长任务已超过参考预算（软提醒模式，不强杀子进程）"
+                                );
+                                let _ = tx.send(AgentEvent::StatusChanged {
+                                    status: AgentStatus::Working,
+                                    label: format!(
+                                        "已运行超过 {} 分钟（软提醒 · 未中止，可随时手动停止）",
+                                        budget_secs / 60
+                                    ),
+                                });
+                            }
+                        }
+                        // 2. Optional silence check (0 = unlimited).
+                        if active_limit > 0 && silent_secs >= active_limit {
+                            let should_hard_abort = match req.timeout_action {
+                                TimeoutAction::HardAbort => true,
+                                TimeoutAction::FirstTokenOnly => !in_work,
+                                TimeoutAction::SoftWarn => false,
+                            };
+                            if should_hard_abort {
+                                break TurnOutcome::IdleTimeout(silent_secs, active_limit);
+                            } else if !warned_idle {
+                                warned_idle = true;
+                                tracing::warn!(
+                                    agent = %req.agent.handle,
+                                    silent_secs,
+                                    active_limit,
+                                    "ACP 任务静默等待中（软提醒模式，不强杀子进程）"
+                                );
+                                let _ = tx.send(AgentEvent::StatusChanged {
+                                    status: AgentStatus::Working,
+                                    label: format!(
+                                        "已静默 {}s · 可能正在等待后台任务（未中止）",
+                                        silent_secs
+                                    ),
+                                });
+                            }
                         }
                     }
                 }
@@ -1664,6 +1798,39 @@ impl AgentRunner for AcpRunner {
                             });
                         }
                     }
+                }
+                TurnOutcome::StuckLoop(streak, desc) => {
+                    let _ = conn.send_notification(
+                        "session/cancel",
+                        json!({ "sessionId": conn.session.session_id }),
+                    );
+                    let settled =
+                        tokio::time::timeout(TIMEOUT_CANCEL_GRACE, &mut prompt_rx).await;
+                    let _ = conn.active_turn.lock().unwrap().take();
+                    if settled.is_err() {
+                        conn.pending_rpc.lock().unwrap().remove(&prompt_id);
+                        let _ = slot_guard.take();
+                    }
+                    let _ = tx.send(AgentEvent::DecisionRequested {
+                        reason: format!(
+                            "检测到 @{} 连续 {streak} 次重复执行相同工具操作，已暂停防空转：{desc}",
+                            req.agent.handle
+                        ),
+                        options: vec![
+                            DecisionOption {
+                                id: "retry".to_string(),
+                                label: "人工补充提示后继续".to_string(),
+                                detail: "在下方输入框给出新的排查方向或约束".to_string(),
+                                recommended: true,
+                            },
+                            DecisionOption {
+                                id: "stop".to_string(),
+                                label: "中止当前任务".to_string(),
+                                detail: "保持现状交由人工接管".to_string(),
+                                recommended: false,
+                            },
+                        ],
+                    });
                 }
                 TurnOutcome::BudgetTimeout | TurnOutcome::IdleTimeout(_, _) => {
                     let is_idle = matches!(outcome, TurnOutcome::IdleTimeout(_, _));
@@ -1940,8 +2107,25 @@ mod tests {
         let s = guard.as_ref().unwrap();
         assert_eq!(s.reply_text, "hello world");
         assert_eq!(s.tool_steps, 1);
+        assert!(
+            s.is_in_tool_call(),
+            "streaming progress text must not clear an open tool call"
+        );
         assert_eq!(s.usage.input_tokens, 1200);
         assert_eq!(s.usage.cached_read_tokens, 900);
+        drop(guard);
+
+        handle_session_update(
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "status": "completed",
+                    "name": "read_file"
+                }
+            }),
+            &sink,
+        );
+        assert!(!sink.lock().unwrap().as_ref().unwrap().is_in_tool_call());
 
         let mut saw_tool = false;
         let mut delta_acc = String::new();
@@ -2076,6 +2260,7 @@ for line in sys.stdin:
             run_budget_secs: 60,
             idle_timeout_secs: 30,
             tool_idle_timeout_secs: 60,
+            timeout_action: TimeoutAction::HardAbort,
             anti_sycophancy: false,
             cold_start_fallback_prompt: None,
         };
@@ -2217,6 +2402,7 @@ for line in sys.stdin:
             run_budget_secs: 60,
             idle_timeout_secs: 45,
             tool_idle_timeout_secs: 60,
+            timeout_action: TimeoutAction::HardAbort,
             anti_sycophancy: false,
             cold_start_fallback_prompt: None,
         };

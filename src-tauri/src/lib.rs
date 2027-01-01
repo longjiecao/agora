@@ -7,6 +7,7 @@
 use agora_core::assets::{self, DetectedGuiIde, SkillCompareResult, SkillDiffItem};
 use agora_core::db::{Db, McpServerRecord, SkillRecord};
 use agora_core::hub::{AgoraHub, HubEvent};
+use agora_core::image_mime_from_bytes;
 use agora_core::ipc;
 use agora_core::log_bus::{LogBus, LogBusLayer, LogEntry};
 use agora_core::mcp_gateway::{
@@ -497,6 +498,25 @@ async fn cmd_retry_pending_turn(
 }
 
 #[tauri::command]
+async fn cmd_continue_pending_turn(
+    state: State<'_, AppState>,
+    room_id: String,
+    agent_handle: String,
+    progress_hint: Option<String>,
+    completed_steps: Option<usize>,
+) -> Result<bool, String> {
+    state
+        .hub
+        .continue_pending_turn(
+            &room_id,
+            &agent_handle,
+            progress_hint.as_deref(),
+            completed_steps,
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn cmd_transfer_pending_turn(
     state: State<'_, AppState>,
     room_id: String,
@@ -588,7 +608,7 @@ fn cmd_update_room_context(
     compact_summary: Option<String>,
 ) -> Result<Room, String> {
     let clamped = cold_start_context_limit.clamp(2, 30);
-    let clamped_budget = run_budget_secs.map(|v| v.clamp(120, 7200));
+    let clamped_budget = run_budget_secs.map(|v| if v == 0 { 0 } else { v.clamp(120, 14400) });
     state
         .hub
         .db
@@ -2275,7 +2295,17 @@ async fn cmd_inject_all_gui_ides(
 
 #[tauri::command]
 fn cmd_save_pasted_image(bytes: Vec<u8>) -> Result<String, String> {
-    let path = std::env::temp_dir().join(format!("agora_paste_{}.png", new_id()));
+    // Name the file by its real format, not a hard-coded `.png`: pasted JPEG
+    // screenshots were previously saved as `.png` files, which then mislabeled
+    // the image as `image/png` and made the model reject it with `-32602`.
+    let ext = match image_mime_from_bytes(&bytes) {
+        Some("image/png") => "png",
+        Some("image/jpeg") => "jpg",
+        Some("image/webp") => "webp",
+        Some("image/gif") => "gif",
+        _ => return Err("unsupported image format".to_string()),
+    };
+    let path = std::env::temp_dir().join(format!("agora_paste_{}.{}", new_id(), ext));
     std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
     Ok(path.to_string_lossy().to_string())
 }
@@ -2308,23 +2338,13 @@ fn encode_base64(bytes: &[u8]) -> String {
 async fn cmd_read_image_data_url(path: String) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
         let p = std::path::Path::new(&path);
-        let ext = p
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-        let mime = match ext.as_str() {
-            "png" => "image/png",
-            "jpg" | "jpeg" => "image/jpeg",
-            "webp" => "image/webp",
-            "gif" => "image/gif",
-            _ => return Err("unsupported image extension".to_string()),
-        };
         let meta = std::fs::metadata(p).map_err(|e| e.to_string())?;
         if meta.len() > 8 * 1024 * 1024 {
             return Err("image exceeds 8MB preview limit".to_string());
         }
         let bytes = std::fs::read(p).map_err(|e| e.to_string())?;
+        let mime = image_mime_from_bytes(&bytes)
+            .ok_or_else(|| "unsupported image format".to_string())?;
         Ok(format!("data:{mime};base64,{}", encode_base64(&bytes)))
     })
     .await
@@ -2614,6 +2634,7 @@ pub fn run() {
             cmd_update_room_policy_overrides,
             cmd_set_agent_fallback_models,
             cmd_retry_pending_turn,
+            cmd_continue_pending_turn,
             cmd_transfer_pending_turn,
             cmd_dismiss_pending_turn,
             cmd_list_agent_models,
